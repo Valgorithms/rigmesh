@@ -62,6 +62,10 @@ use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\LocalChunkStore;
 use Valgorithms\Rigmesh\Storage\StorageServer;
 use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
+use Valgorithms\Rigmesh\Stream\Capture\CaptureEncoderInterface;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\StreamServer;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
@@ -103,6 +107,7 @@ final class Node
     private ?NbdBlockServer $ramNbdServer = null;
     private ?IscsiBlockServer $ramIscsiServer = null;
     private ?PeripheralServer $peripheralServer = null;
+    private ?StreamServer $streamServer = null;
     public readonly ?FocusRouter $focusRouter;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
@@ -135,6 +140,8 @@ final class Node
         private readonly ?InputInjectorInterface $peripheralInjector = null,
         ?FocusRouter $focusRouter = null,
         ?PeripheralServer $peripheralServer = null,
+        private readonly ?CaptureEncoderInterface $streamEncoder = null,
+        ?StreamServer $streamServer = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -152,6 +159,16 @@ final class Node
                     policy: $this->policy,
                     trustStore: $this->trustStore,
                     localPeerId: $this->identity->peerId,
+                )
+                : null
+        );
+        $this->streamServer = $streamServer ?? (
+            $streamEncoder !== null
+                ? new StreamServer(
+                    encoder: $streamEncoder,
+                    policy: $this->policy,
+                    trustStore: $this->trustStore,
+                    osEnv: $this->osEnv,
                 )
                 : null
         );
@@ -622,6 +639,66 @@ final class Node
                     }
                 } elseif ($op === 'peripherals-release-all') {
                     $conn->end($codec->encode(new Frame(['ok' => true, 'released_events' => $this->releaseAllPeripherals()])));
+                } elseif ($op === 'stream-status') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->streamStatus()])));
+                } elseif ($op === 'stream-open') {
+                    if ($this->streamServer === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+
+                        return;
+                    }
+                    try {
+                        $appId = (string) ($req->header['application_id'] ?? '');
+                        $peerId = (string) ($req->header['peer_id'] ?? $this->identity->peerId);
+                        $profile = isset($req->header['profile']) && is_array($req->header['profile'])
+                            ? StreamProfile::fromArray($req->header['profile'])
+                            : null;
+                        $desc = $this->streamServer->openSessionDirect($peerId, $appId, $profile, NetworkScope::Loopback);
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'stream-feedback') {
+                    if ($this->streamServer === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+
+                        return;
+                    }
+                    try {
+                        $rawFb = $req->header['feedback'] ?? null;
+                        if (!is_array($rawFb)) {
+                            throw new RuntimeException('missing feedback object');
+                        }
+                        $res = $this->streamServer->applyFeedbackDirect(ReceiverFeedback::fromArray($rawFb));
+                        $conn->end($codec->encode(new Frame([
+                            'ok' => true,
+                            'action' => $res['action'],
+                            'idr_requested' => $res['idr_requested'],
+                            'session' => $res['session']->toArray(),
+                        ])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'stream-request-idr') {
+                    if ($this->streamServer === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+
+                        return;
+                    }
+                    try {
+                        $desc = $this->streamServer->requestIdrDirect((string) ($req->header['session_id'] ?? ''));
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'stream-close') {
+                    if ($this->streamServer === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+
+                        return;
+                    }
+                    $closed = $this->streamServer->closeSessionDirect((string) ($req->header['session_id'] ?? ''));
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'closed' => $closed])));
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -747,6 +824,8 @@ final class Node
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
+            'stream_attached' => $this->streamServer !== null,
+            'stream_listening' => $this->streamServer !== null && $this->streamServer->isListening(),
         ]);
     }
 
@@ -1186,6 +1265,48 @@ final class Node
         return $this->peripheralServer?->releaseAllPeers() ?? 0;
     }
 
+    public function startStreamNetworkListener(string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->streamServer === null) {
+            throw new RuntimeException('No StreamServer is attached to this node.');
+        }
+
+        return $this->streamServer->listenTcp($this->identity, $uri, $this->loop);
+    }
+
+    public function startStreamUdpListener(string $uri = '127.0.0.1:0', bool $enableStunResponder = false): string
+    {
+        if ($this->streamServer === null) {
+            throw new RuntimeException('No StreamServer is attached to this node.');
+        }
+
+        return $this->streamServer->listenUdp($this->identity, $uri, $this->loop, $enableStunResponder);
+    }
+
+    /**
+     * @param list<IceCandidate> $candidates
+     * @return PromiseInterface<void>
+     */
+    public function connectStreamToBlindRelay(string $relayUri, array $candidates = []): PromiseInterface
+    {
+        if ($this->streamServer === null) {
+            throw new RuntimeException('No StreamServer is attached to this node.');
+        }
+
+        return $this->streamServer->connectRelay($relayUri, $this->identity, $candidates, $this->loop);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function streamStatus(): array
+    {
+        return [
+            'attached' => $this->streamServer !== null,
+            'server' => $this->streamServer?->status(),
+        ];
+    }
+
     public function stop(): void
     {
         if ($this->stopped) {
@@ -1194,6 +1315,11 @@ final class Node
         $this->stopped = true;
         $this->policy->triggerEmergencyStop();
         $this->guestSessions->kickAllGuests($this->trustStore);
+        if ($this->streamServer !== null) {
+            $this->streamServer->close();
+            $this->streamServer = null;
+        }
+        $this->streamEncoder?->close();
         if ($this->peripheralServer !== null) {
             $this->peripheralServer->close();
             $this->peripheralServer = null;

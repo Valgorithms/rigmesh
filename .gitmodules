@@ -50,3 +50,7 @@
 	path = components/rigmesh-peripherals
 	url = https://github.com/Valgorithms/rigmesh-peripherals.git
 	branch = master
+[submodule "components/rigmesh-stream"]
+	path = components/rigmesh-stream
+	url = https://github.com/Valgorithms/rigmesh-stream.git
+	branch = master
