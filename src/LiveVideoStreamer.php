@@ -55,6 +55,7 @@ final class LiveVideoStreamer
     private bool $triedEncoderFallback = false;
     private string $activeEncoder;
     private string $captureSource;
+    private bool $drawMouse = true;
     private ?StreamProfile $activeProfile = null;
     private int $frameSeq = 0;
     private int $framesEmitted = 0;
@@ -349,6 +350,7 @@ final class LiveVideoStreamer
         OsEnvironment $osEnv,
         string $encoder,
         string $captureSource,
+        bool $drawMouse = true,
     ): array {
         $w = max(160, $profile->width - ($profile->width % 2));
         $h = max(120, $profile->height - ($profile->height % 2));
@@ -356,7 +358,9 @@ final class LiveVideoStreamer
         $kbps = max(500, $profile->bitrateKbps);
         $bufKbps = max(500, (int) ($kbps / 4));
         $gop = (string) max(15, $fps);
-        $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease:flags=bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+        $pixFmt = in_array($encoder, ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_vaapi'], true) ? 'nv12' : 'yuv420p';
+        $scaleFilter = "scale=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear,format={$pixFmt}";
+        $mouseFlag = $drawMouse ? '1' : '0';
 
         $cmd = [
             'ffmpeg',
@@ -367,13 +371,17 @@ final class LiveVideoStreamer
         ];
 
         if ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
-            $cmd = [...$cmd, '-filter_complex', "ddagrab=framerate={$fps},hwdownload,format=bgra,{$scaleFilter}"];
+            $cmd = [
+                ...$cmd,
+                '-filter_complex_threads', '4',
+                '-filter_complex', "ddagrab=framerate={$fps}:draw_mouse={$mouseFlag},hwdownload,format=bgra,{$scaleFilter}",
+            ];
         } else {
-            $cmd = [...$cmd, '-probesize', '32', '-analyzeduration', '0'];
+            $cmd = [...$cmd, '-filter_threads', '4', '-probesize', '32', '-analyzeduration', '0'];
             if ($captureSource === 'lavfi') {
                 $cmd = [...$cmd, '-f', 'lavfi', '-re', '-i', "testsrc2=size={$w}x{$h}:rate={$fps}", '-vf', $scaleFilter];
             } elseif ($captureSource === 'gdigrab' || $osEnv === OsEnvironment::Windows) {
-                $cmd = [...$cmd, '-f', 'gdigrab', '-framerate', (string) $fps, '-draw_mouse', '1', '-i', 'desktop', '-vf', $scaleFilter];
+                $cmd = [...$cmd, '-f', 'gdigrab', '-framerate', (string) $fps, '-draw_mouse', $mouseFlag, '-i', 'desktop', '-vf', $scaleFilter];
             } else {
                 $display = getenv('DISPLAY');
                 $targetDisplay = is_string($display) && trim($display) !== '' ? trim($display) : ':0.0';
@@ -485,10 +493,13 @@ final class LiveVideoStreamer
         return $this->activeProfile;
     }
 
-    public function profileMatches(StreamProfile $profile): bool
+    public function profileMatches(StreamProfile $profile, ?bool $drawMouse = null): bool
     {
         $active = $this->activeProfile;
         if ($active === null) {
+            return false;
+        }
+        if ($drawMouse !== null && $this->drawMouse !== $drawMouse) {
             return false;
         }
 
@@ -496,6 +507,16 @@ final class LiveVideoStreamer
             && $active->height === $profile->height
             && $active->fps === $profile->fps
             && $active->bitrateKbps === $profile->bitrateKbps;
+    }
+
+    public function setDrawMouse(bool $drawMouse): void
+    {
+        $this->drawMouse = $drawMouse;
+    }
+
+    public function drawMouse(): bool
+    {
+        return $this->drawMouse;
     }
 
     public function lastError(): string
@@ -604,7 +625,7 @@ final class LiveVideoStreamer
         if (!str_contains($tcpUri, '?')) {
             $tcpUri .= '?tcp_nodelay=1';
         }
-        $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource);
+        $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource, $this->drawMouse);
         $nullDev = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $tmpErr = @tempnam(sys_get_temp_dir(), 'rigmesh-ff-');
         $stderrTarget = is_string($tmpErr) && $tmpErr !== '' ? $tmpErr : $nullDev;

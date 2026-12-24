@@ -594,6 +594,23 @@ final class ViewerWebBridgeTest extends TestCase
         self::assertSame(['type' => 'mouse_rel', 'dx' => 5, 'dy' => 5], $out[4]);
     }
 
+    public function testIsPrivateLanHostClassification(): void
+    {
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('127.0.0.1'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('localhost'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('::1'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('192.0.2.1') === false);
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('10.1.2.3'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('172.16.0.10'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('172.31.255.254'));
+        self::assertFalse(ViewerWebBridge::isPrivateLanHost('172.32.0.1'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('192.168.1.42'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('[fe80::1]'));
+        self::assertTrue(ViewerWebBridge::isPrivateLanHost('fd00::1234'));
+        self::assertFalse(ViewerWebBridge::isPrivateLanHost('203.0.113.5'));
+        self::assertFalse(ViewerWebBridge::isPrivateLanHost('example.com'));
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";

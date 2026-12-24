@@ -93,12 +93,19 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertSame('1', $x264Cmd[array_search('-flush_packets', $x264Cmd, true) + 1] ?? null);
         self::assertSame('0', $x264Cmd[array_search('-max_delay', $x264Cmd, true) + 1] ?? null);
         self::assertSame('baseline', $x264Cmd[array_search('-profile:v', $x264Cmd, true) + 1] ?? null);
-        self::assertStringContainsString('flags=bilinear', (string) ($x264Cmd[array_search('-vf', $x264Cmd, true) + 1] ?? ''));
+        $x264Vf = (string) ($x264Cmd[array_search('-vf', $x264Cmd, true) + 1] ?? '');
+        self::assertSame(1, substr_count($x264Vf, 'scale='));
+        self::assertStringContainsString('force_divisible_by=2:flags=bilinear,format=yuv420p', $x264Vf);
+        self::assertSame('4', $x264Cmd[array_search('-filter_threads', $x264Cmd, true) + 1] ?? null);
         self::assertSame('ddagrab', LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true));
 
         $highProfile = new StreamProfile(1280, 720, 30, 12000, VideoCodec::H264);
         $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
         self::assertSame('baseline', $nvencCmd[array_search('-profile:v', $nvencCmd, true) + 1] ?? null);
+        $nvencVf = (string) ($nvencCmd[array_search('-vf', $nvencCmd, true) + 1] ?? '');
+        self::assertSame(1, substr_count($nvencVf, 'scale='));
+        self::assertStringContainsString('force_divisible_by=2:flags=bilinear,format=nv12', $nvencVf);
+        self::assertSame('4', $nvencCmd[array_search('-filter_threads', $nvencCmd, true) + 1] ?? null);
         $audIdx = array_search('-aud', $nvencCmd, true);
         self::assertIsInt($audIdx);
         self::assertSame('1', $nvencCmd[$audIdx + 1] ?? null);
@@ -113,12 +120,20 @@ final class LiveVideoStreamerTest extends TestCase
         $ddaCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $ddaProfile, OsEnvironment::Windows, 'h264_nvenc', 'ddagrab');
         $fcIdx = array_search('-filter_complex', $ddaCmd, true);
         self::assertIsInt($fcIdx);
-        self::assertStringContainsString('ddagrab=framerate=60,hwdownload,format=bgra,scale=', (string) ($ddaCmd[$fcIdx + 1] ?? ''));
-        self::assertStringContainsString('flags=bilinear', (string) ($ddaCmd[$fcIdx + 1] ?? ''));
+        $ddaFc = (string) ($ddaCmd[$fcIdx + 1] ?? '');
+        self::assertSame(1, substr_count($ddaFc, 'scale='));
+        self::assertStringContainsString('ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=', $ddaFc);
+        self::assertStringContainsString('force_divisible_by=2:flags=bilinear,format=nv12', $ddaFc);
+        self::assertSame('4', $ddaCmd[array_search('-filter_complex_threads', $ddaCmd, true) + 1] ?? null);
         self::assertFalse(array_search('-probesize', $ddaCmd, true));
         self::assertFalse(array_search('-analyzeduration', $ddaCmd, true));
         self::assertSame('nobuffer', $ddaCmd[array_search('-fflags', $ddaCmd, true) + 1] ?? null);
         self::assertSame('low_delay', $ddaCmd[array_search('-flags', $ddaCmd, true) + 1] ?? null);
+
+        $ddaNoMouseCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $ddaProfile, OsEnvironment::Windows, 'h264_nvenc', 'ddagrab', drawMouse: false);
+        self::assertStringContainsString('ddagrab=framerate=60:draw_mouse=0,', (string) ($ddaNoMouseCmd[array_search('-filter_complex', $ddaNoMouseCmd, true) + 1] ?? ''));
+        $gdiNoMouseCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab', drawMouse: false);
+        self::assertSame('0', $gdiNoMouseCmd[array_search('-draw_mouse', $gdiNoMouseCmd, true) + 1] ?? null);
     }
 
     public function testDdagrabFailureFallsBackToGdigrabKeepingEncoderThenLibx264(): void
