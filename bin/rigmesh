@@ -61,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.8.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.9.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -241,6 +241,47 @@ $promise = match ($cmd) {
     'ram-pool' => React\Promise\resolve($node->ramPoolDescriptor()?->toArray() ?? ['available' => false]),
     'peripherals-status' => React\Promise\resolve($node->peripheralStatus()),
     'stream-status' => React\Promise\resolve($node->streamStatus()),
+    'capabilities' => (static function () use ($node, $osEnv, $argv): React\Promise\PromiseInterface {
+        $verifyEncoders = in_array('--verify-encoders', array_slice($argv, 2), true);
+        $verifiedEncoders = [];
+        $untestedEncoders = [];
+        $failedEncoders = [];
+
+        if ($verifyEncoders) {
+            $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
+            $benchmarks = is_array($bench['benchmarks'] ?? null) ? $bench['benchmarks'] : [];
+            foreach ($benchmarks as $enc => $entry) {
+                if (!is_string($enc) || $enc === '' || !is_array($entry)) {
+                    continue;
+                }
+                if (($entry['passed'] ?? false) === true) {
+                    $verifiedEncoders[] = $enc;
+                    $node->addLocalFeature($enc);
+                } else {
+                    $failedEncoders[] = $enc;
+                }
+            }
+            $encoderProvenance = $verifiedEncoders !== [] ? Provenance::Measured->value : Provenance::Untested->value;
+        } else {
+            $probe = \Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe::probeHost($osEnv);
+            $encoders = is_array($probe['video_encoders'] ?? null) ? $probe['video_encoders'] : [];
+            foreach ($encoders as $enc) {
+                if (is_string($enc) && $enc !== '') {
+                    $untestedEncoders[] = $enc;
+                }
+            }
+            $encoderProvenance = Provenance::Untested->value;
+        }
+
+        return $node->localCapabilityProfile()->then(static fn ($p): array => [
+            'profile' => $p->toArray(),
+            'encoders_verified' => $verifyEncoders,
+            'verified_encoders' => $verifiedEncoders,
+            'untested_ffmpeg_encoders' => $untestedEncoders,
+            'failed_or_unavailable_encoders' => $failedEncoders,
+            'encoder_probe_provenance' => $encoderProvenance,
+        ]);
+    })(),
     'vgpu-switch' => (static function () use ($pool, $node, $argv): React\Promise\PromiseInterface {
         $target = $argv[2] ?? 'local:cpu.0';
         $reason = $argv[3] ?? 'cli_switch';
