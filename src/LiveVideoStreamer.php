@@ -10,6 +10,7 @@ use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
 use Throwable;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
 use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
@@ -28,9 +29,14 @@ final class LiveVideoStreamer
     /** @var callable(EncodedFrame): void */
     private $onFrame;
 
+    /** @var (callable(string): void)|null */
+    private $onLog;
+
+    private readonly string $preferredEncoder;
+
     private ?SocketServer $tcpServer = null;
     private ?ConnectionInterface $activeConn = null;
-    private ?TimerInterface $startupTimer = null;
+    private ?TimerInterface $watchdogTimer = null;
     private ?TimerInterface $flushTimer = null;
 
     /** @var resource|null */
@@ -38,6 +44,10 @@ final class LiveVideoStreamer
 
     /** @var resource|null */
     private $stdinPipe = null;
+
+    private ?string $stderrFile = null;
+    private float $startedAt = 0.0;
+    private string $lastError = '';
 
     private bool $running = false;
     private bool $triedFallback = false;
@@ -54,6 +64,7 @@ final class LiveVideoStreamer
 
     /**
      * @param callable(EncodedFrame): void $onFrame
+     * @param (callable(string): void)|null $onLog
      */
     public function __construct(
         private readonly LoopInterface $loop,
@@ -62,10 +73,18 @@ final class LiveVideoStreamer
         string $captureSource,
         callable $onFrame,
         private readonly bool $allowLibx264Fallback = true,
+        ?callable $onLog = null,
     ) {
-        $this->activeEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
+        $this->preferredEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
+        $this->activeEncoder = $this->preferredEncoder;
         $this->captureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
         $this->onFrame = $onFrame;
+        $this->onLog = $onLog;
+    }
+
+    public function __destruct()
+    {
+        $this->stop();
     }
 
     /**
@@ -292,10 +311,18 @@ final class LiveVideoStreamer
 
     public function start(StreamProfile $profile): void
     {
-        if ($this->running) {
+        if ($this->running && $this->isHealthy() && $this->profileMatches($profile)) {
             return;
         }
+        $this->restart($profile);
+    }
+
+    public function restart(StreamProfile $profile): void
+    {
+        $this->stop();
+        $this->activeEncoder = $this->preferredEncoder;
         $this->triedFallback = false;
+        $this->lastError = '';
         $this->activeProfile = $profile;
         $this->startInternal($profile);
     }
@@ -303,9 +330,9 @@ final class LiveVideoStreamer
     public function stop(): void
     {
         $this->running = false;
-        if ($this->startupTimer !== null) {
-            $this->loop->cancelTimer($this->startupTimer);
-            $this->startupTimer = null;
+        if ($this->watchdogTimer !== null) {
+            $this->loop->cancelTimer($this->watchdogTimer);
+            $this->watchdogTimer = null;
         }
         if ($this->flushTimer !== null) {
             $this->loop->cancelTimer($this->flushTimer);
@@ -320,8 +347,6 @@ final class LiveVideoStreamer
             $this->tcpServer = null;
         }
         if (is_resource($this->stdinPipe)) {
-            @fwrite($this->stdinPipe, "q\n");
-            @fflush($this->stdinPipe);
             @fclose($this->stdinPipe);
             $this->stdinPipe = null;
         }
@@ -329,6 +354,10 @@ final class LiveVideoStreamer
             @proc_terminate($this->proc);
             @proc_close($this->proc);
             $this->proc = null;
+        }
+        if ($this->stderrFile !== null) {
+            @unlink($this->stderrFile);
+            $this->stderrFile = null;
         }
         $this->buffer = '';
         $this->cachedSps = '';
@@ -340,6 +369,39 @@ final class LiveVideoStreamer
     public function isRunning(): bool
     {
         return $this->running;
+    }
+
+    public function isHealthy(): bool
+    {
+        if (!$this->running || !is_resource($this->proc)) {
+            return false;
+        }
+        $status = @proc_get_status($this->proc);
+
+        return is_array($status) && ($status['running'] ?? false) === true;
+    }
+
+    public function activeProfile(): ?StreamProfile
+    {
+        return $this->activeProfile;
+    }
+
+    public function profileMatches(StreamProfile $profile): bool
+    {
+        $active = $this->activeProfile;
+        if ($active === null) {
+            return false;
+        }
+
+        return $active->width === $profile->width
+            && $active->height === $profile->height
+            && $active->fps === $profile->fps
+            && $active->bitrateKbps === $profile->bitrateKbps;
+    }
+
+    public function lastError(): string
+    {
+        return $this->lastError;
     }
 
     public function framesEmitted(): int
@@ -373,6 +435,7 @@ final class LiveVideoStreamer
         $server = new SocketServer('127.0.0.1:0', [], $this->loop);
         $this->tcpServer = $server;
         $this->running = true;
+        $this->startedAt = microtime(true);
 
         $server->on('connection', function (ConnectionInterface $conn) use ($profile): void {
             if ($this->activeConn !== null) {
@@ -427,13 +490,16 @@ final class LiveVideoStreamer
         $tcpUri = 'tcp://' . preg_replace('#^tcp://#i', '', $rawAddr);
         $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource);
         $nullDev = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+        $tmpErr = @tempnam(sys_get_temp_dir(), 'rigmesh-ff-');
+        $stderrTarget = is_string($tmpErr) && $tmpErr !== '' ? $tmpErr : $nullDev;
+        $this->stderrFile = ($stderrTarget !== $nullDev) ? $stderrTarget : null;
         $pipes = [];
         $proc = @proc_open(
             $cmd,
             [
                 0 => ['pipe', 'r'],
                 1 => ['file', $nullDev, 'w'],
-                2 => ['file', $nullDev, 'w'],
+                2 => ['file', $stderrTarget, 'w'],
             ],
             $pipes,
             null,
@@ -441,21 +507,35 @@ final class LiveVideoStreamer
             ['bypass_shell' => true],
         );
         if (!is_resource($proc)) {
-            $this->handleUnexpectedExitOrClose();
+            $this->handleUnexpectedExitOrClose("Failed to spawn ffmpeg ({$this->activeEncoder}).");
 
             return;
         }
         $this->proc = $proc;
         $this->stdinPipe = $pipes[0] ?? null;
 
-        $this->startupTimer = $this->loop->addTimer(2.0, function (): void {
-            $this->startupTimer = null;
-            if (!$this->running || $this->framesEmitted > 0 || !is_resource($this->proc)) {
+        $this->watchdogTimer = $this->loop->addPeriodicTimer(1.0, function (): void {
+            if (!$this->running) {
+                if ($this->watchdogTimer !== null) {
+                    $this->loop->cancelTimer($this->watchdogTimer);
+                    $this->watchdogTimer = null;
+                }
+
+                return;
+            }
+            if (!is_resource($this->proc)) {
+                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}) process handle closed unexpectedly.");
+
                 return;
             }
             $status = @proc_get_status($this->proc);
             if (is_array($status) && ($status['running'] ?? true) === false) {
                 $this->handleUnexpectedExitOrClose();
+
+                return;
+            }
+            if ($this->framesEmitted === 0 && (microtime(true) - $this->startedAt) >= 4.0) {
+                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}) produced no frames within 4s");
             }
         });
     }
@@ -480,11 +560,18 @@ final class LiveVideoStreamer
         ($this->onFrame)($frame);
     }
 
-    private function handleUnexpectedExitOrClose(): void
+    private function handleUnexpectedExitOrClose(string $fallbackReason = ''): void
     {
         if (!$this->running) {
             return;
         }
+        $failedEncoder = $this->activeEncoder;
+        $stderrTail = $this->readStderrTail();
+        $errMsg = $stderrTail !== ''
+            ? $stderrTail
+            : ($fallbackReason !== '' ? $fallbackReason : "ffmpeg ({$failedEncoder}) stopped unexpectedly.");
+        $this->lastError = $errMsg;
+
         $canFallback = $this->framesEmitted === 0
             && $this->activeEncoder !== 'libx264'
             && $this->allowLibx264Fallback
@@ -495,13 +582,43 @@ final class LiveVideoStreamer
         $this->stop();
 
         if ($canFallback && $profile !== null) {
+            $this->logWarning("Encoder {$failedEncoder} failed ({$errMsg}); falling back to libx264.");
             $this->triedFallback = true;
             $this->activeEncoder = 'libx264';
             try {
                 $this->startInternal($profile);
-            } catch (Throwable) {
+            } catch (Throwable $e) {
+                $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->logWarning("Fallback encoder libx264 failed: {$this->lastError}");
                 $this->stop();
             }
+        } else {
+            $this->logWarning("Video capture stopped ({$failedEncoder}): {$errMsg}");
+        }
+    }
+
+    private function readStderrTail(): string
+    {
+        if ($this->stderrFile === null || !is_file($this->stderrFile)) {
+            return '';
+        }
+        $raw = @file_get_contents($this->stderrFile);
+        if (!is_string($raw)) {
+            return '';
+        }
+        $lines = array_values(array_filter(array_map('trim', preg_split('/\r?\n/', $raw) ?: []), static fn (string $l): bool => $l !== ''));
+        if ($lines === []) {
+            return '';
+        }
+        $last = PrivacySanitizer::sanitizeString((string) end($lines));
+
+        return strlen($last) > 300 ? substr($last, 0, 297) . '...' : $last;
+    }
+
+    private function logWarning(string $message): void
+    {
+        if ($this->onLog !== null) {
+            ($this->onLog)($message);
         }
     }
 
