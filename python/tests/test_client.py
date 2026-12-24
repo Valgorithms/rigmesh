@@ -191,6 +191,57 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_guest_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            guests: dict[str, dict[str, object]] = {}
+            for _ in range(4):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    if p_len:
+                        conn.recv(p_len)
+                    op = hdr.get("op")
+                    if op == "guest-invite":
+                        sid = "guest_abc"
+                        guests[sid] = {"session_id": sid, "wan_allowed": bool(hdr.get("wan_allowed", False))}
+                        out_h = {"ok": True, "grant": {"session_id": sid, "invite_code": "AAAA-BBBB-CCCC-DDDD"}}
+                    elif op == "guest-list":
+                        out_h = {"ok": True, "guests": list(guests.values())}
+                    elif op == "guest-kick" and not hdr.get("all"):
+                        sid = str(hdr.get("session_id", ""))
+                        out_h = {"ok": True, "kicked": guests.pop(sid, None) is not None}
+                    elif op == "guest-kick" and hdr.get("all"):
+                        count = len(guests)
+                        guests.clear()
+                        out_h = {"ok": True, "kicked_count": count}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), 0) + hdr_raw)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            inv = c.guest_invite(scopes=["stream_view", "input_gamepad"], allowed_applications=["demo"], wan_allowed=True)
+            self.assertEqual(inv["grant"]["session_id"], "guest_abc")
+            self.assertEqual(len(c.guest_list()["guests"]), 1)
+            self.assertTrue(c.guest_kick("guest_abc")["kicked"])
+            self.assertEqual(c.guest_kick(all_guests=True)["kicked_count"], 0)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

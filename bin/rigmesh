@@ -61,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.3.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.4.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -122,6 +122,19 @@ $node = new Node(
 );
 
 $cmd = $argv[1] ?? 'status';
+
+if ($cmd === 'serve-relay') {
+    $uri = $argv[2] ?? '127.0.0.1:0';
+    $relay = new \Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer($node->identity);
+    $address = $relay->listen($uri);
+    echo json_encode([
+        'schema' => 'rigmesh.relay.ready.v1',
+        'address' => $address,
+        'relay_peer_id' => $relay->relayPeerId(),
+    ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    Loop::run();
+    exit(0);
+}
 
 if ($cmd === 'serve-vgpu') {
     $uri = $argv[2] ?? '127.0.0.1:0';

@@ -27,6 +27,8 @@ use Valgorithms\Rigmesh\Placement\MigrationPlanner;
 use Valgorithms\Rigmesh\Placement\PlacementEngine;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
 use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
+use Valgorithms\Rigmesh\Protocol\Dto\GuestSessionDescriptor;
+use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
 use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
 use Valgorithms\Rigmesh\Protocol\Dto\RamPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\StoragePoolDescriptor;
@@ -34,7 +36,9 @@ use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
@@ -46,6 +50,8 @@ use Valgorithms\Rigmesh\Ram\LocalRamSlab;
 use Valgorithms\Rigmesh\Ram\RamServer;
 use Valgorithms\Rigmesh\Ram\VirtualRamPool;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\GuestSessionGrant;
+use Valgorithms\Rigmesh\Security\GuestSessionManager;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
@@ -55,6 +61,9 @@ use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
+use Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer;
+use Valgorithms\Rigmesh\Transport\Wan\RelayPeerEndpoint;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
 use Valgorithms\Rigmesh\Vgpu\IcdBridgeServer;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
@@ -76,9 +85,13 @@ final class Node
     public readonly PlacementEngine $placement;
     public readonly MigrationPlanner $migration;
     public readonly SignalController $signals;
+    public readonly GuestSessionManager $guestSessions;
 
     private bool $stopped = false;
     private ?TcpTransportServer $networkServer = null;
+    private ?UdpTransportServer $udpServer = null;
+    private ?BlindRelayServer $relayServer = null;
+    private ?RelayPeerEndpoint $relayEndpoint = null;
     private ?SocketServer $ipcServer = null;
     private ?IcdBridgeServer $vgpuBridgeServer = null;
     private ?StorageServer $storageServer = null;
@@ -112,6 +125,7 @@ final class Node
         private readonly ?VirtualStoragePool $storagePool = null,
         private readonly ?VirtualRamPool $ramPool = null,
         private readonly ?LocalRamSlab $ramSlab = null,
+        ?GuestSessionManager $guestSessions = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -120,6 +134,7 @@ final class Node
         $this->policy = $policy ?? SharePolicy::localOnly();
         $this->placement = $placement ?? new PlacementEngine();
         $this->migration = $migration ?? new MigrationPlanner();
+        $this->guestSessions = $guestSessions ?? new GuestSessionManager();
         $this->signals = new SignalController();
         $this->signals->onShutdown(function (string $reason): void {
             $this->logger->info("Shutdown triggered ({$reason}).");
@@ -487,6 +502,62 @@ final class Node
                     } catch (Throwable $e) {
                         $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
+                } elseif ($op === 'guest-invite') {
+                    try {
+                        $tier = PeerTrustTier::tryFrom((string) ($req->header['trust_tier'] ?? 'time_boxed_guest')) ?? PeerTrustTier::TimeBoxedGuest;
+                        $scopes = [];
+                        $rawScopes = $req->header['scopes'] ?? [CapabilityScope::StreamView->value, CapabilityScope::InputGamepad->value];
+                        if (is_array($rawScopes)) {
+                            foreach ($rawScopes as $sv) {
+                                $parsed = CapabilityScope::tryFrom((string) $sv);
+                                if ($parsed !== null) {
+                                    $scopes[] = $parsed;
+                                }
+                            }
+                        }
+                        $apps = [];
+                        if (isset($req->header['allowed_applications']) && is_array($req->header['allowed_applications'])) {
+                            foreach ($req->header['allowed_applications'] as $app) {
+                                $apps[] = (string) $app;
+                            }
+                        }
+                        $grant = $this->issueGuestInvite(
+                            trustTier: $tier,
+                            requestedScopes: $scopes,
+                            allowedApplications: $apps,
+                            ttlSeconds: (int) ($req->header['ttl_seconds'] ?? 3_600),
+                            idleTimeoutSeconds: (int) ($req->header['idle_timeout_seconds'] ?? 900),
+                            maxBitrateKbps: (int) ($req->header['max_bitrate_kbps'] ?? $this->policy->maxWanBitrateKbps),
+                            wanAllowed: (bool) ($req->header['wan_allowed'] ?? false),
+                        );
+                        $conn->end($codec->encode(new Frame([
+                            'ok' => true,
+                            'grant' => [
+                                'invite_code' => $grant->inviteCode,
+                                'session_id' => $grant->sessionId,
+                                'trust_tier' => $grant->trustTier->value,
+                                'granted_scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $grant->grantedScopes),
+                                'allowed_applications' => $grant->allowedApplications,
+                                'issued_at_unix' => $grant->issuedAtUnix,
+                                'expires_at_unix' => $grant->expiresAtUnix,
+                                'idle_timeout_seconds' => $grant->idleTimeoutSeconds,
+                                'max_bitrate_kbps' => $grant->maxBitrateKbps,
+                                'wan_allowed' => $grant->wanAllowed,
+                            ],
+                        ])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'guest-list') {
+                    $guests = array_map(static fn (GuestSessionDescriptor $d): array => $d->toArray(), $this->guestSessions->activeSessions());
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'guests' => $guests])));
+                } elseif ($op === 'guest-kick') {
+                    if ((bool) ($req->header['all'] ?? false)) {
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'kicked_count' => $this->kickAllGuests()])));
+                    } else {
+                        $sid = (string) ($req->header['session_id'] ?? '');
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'kicked' => $this->kickGuestSession($sid)])));
+                    }
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -575,6 +646,10 @@ final class Node
     {
         return [
             'network_enabled' => $this->policy->networkEnabled,
+            'wan_enabled' => $this->policy->wanEnabled,
+            'guest_sharing_enabled' => $this->policy->allowGuestSharing,
+            'max_concurrent_guests' => $this->policy->maxConcurrentGuests,
+            'max_wan_bitrate_kbps' => $this->policy->maxWanBitrateKbps,
             'emergency_stopped' => $this->policy->isEmergencyStopped(),
             'max_duty_cycle_percent' => $this->policy->maxDutyCyclePercent,
             'allow_on_battery' => $this->policy->allowOnBattery,
@@ -594,6 +669,11 @@ final class Node
             'os_env' => $this->osEnv->value,
             'provenance' => $this->provenance->value,
             'network_exposed' => $this->isNetworkListening(),
+            'udp_listening' => $this->udpServer !== null && $this->udpServer->address() !== null,
+            'relay_listening' => $this->relayServer !== null && $this->relayServer->address() !== null,
+            'wan_enabled' => $this->policy->wanEnabled,
+            'guest_sharing_enabled' => $this->policy->allowGuestSharing,
+            'active_guest_sessions' => count($this->guestSessions->activeSessions()),
             'stopped' => $this->stopped,
             'php_version' => PHP_VERSION,
             'vgpu_pool_attached' => $this->vgpuPool !== null,
@@ -823,6 +903,175 @@ final class Node
         ];
     }
 
+    /**
+     * @param list<CapabilityScope> $requestedScopes
+     * @param list<string> $allowedApplications
+     */
+    public function issueGuestInvite(
+        PeerTrustTier $trustTier = PeerTrustTier::TimeBoxedGuest,
+        array $requestedScopes = [CapabilityScope::StreamView, CapabilityScope::InputGamepad],
+        array $allowedApplications = [],
+        int $ttlSeconds = 3_600,
+        int $idleTimeoutSeconds = 900,
+        int $maxBitrateKbps = 25_000,
+        bool $wanAllowed = false,
+        ?int $nowUnix = null,
+    ): GuestSessionGrant {
+        if (!$this->policy->allowGuestSharing) {
+            throw new RuntimeException('Guest sharing is disabled by SharePolicy.');
+        }
+        if ($wanAllowed && !$this->policy->wanEnabled) {
+            throw new RuntimeException('Cannot issue WAN guest invite: SharePolicy disables WAN sharing.');
+        }
+
+        return $this->guestSessions->issueInvite(
+            trustTier: $trustTier,
+            requestedScopes: $requestedScopes,
+            allowedApplications: $allowedApplications,
+            ttlSeconds: $ttlSeconds,
+            idleTimeoutSeconds: $idleTimeoutSeconds,
+            maxBitrateKbps: min($maxBitrateKbps, $this->policy->maxWanBitrateKbps),
+            wanAllowed: $wanAllowed,
+            nowUnix: $nowUnix,
+        );
+    }
+
+    public function redeemGuestInvite(
+        string $inviteCode,
+        string $guestPublicKey,
+        string $guestLabel,
+        ?int $nowUnix = null,
+    ): GuestSessionDescriptor {
+        if (!$this->policy->allowGuestSharing) {
+            throw new RuntimeException('Guest sharing is disabled by SharePolicy.');
+        }
+        if (count($this->guestSessions->activeSessions($nowUnix)) >= $this->policy->maxConcurrentGuests) {
+            throw new RuntimeException('Maximum concurrent guest limit reached.');
+        }
+
+        return $this->guestSessions->redeemInvite($inviteCode, $guestPublicKey, $guestLabel, $this->trustStore, $nowUnix);
+    }
+
+    public function kickGuestSession(string $sessionId): bool
+    {
+        return $this->guestSessions->kickSession($sessionId, $this->trustStore);
+    }
+
+    public function kickAllGuests(): int
+    {
+        return $this->guestSessions->kickAllGuests($this->trustStore);
+    }
+
+    /**
+     * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $workloadHandler
+     * @param (callable(string, string): void)|null $datagramHandler
+     */
+    public function startUdpNetworkListener(
+        callable $workloadHandler,
+        string $uri = '127.0.0.1:0',
+        ?callable $datagramHandler = null,
+        bool $enableStunResponder = false,
+        CapabilityScope $requiredScope = CapabilityScope::Compute,
+    ): string {
+        if (!$this->policy->networkEnabled || !$this->policy->wanEnabled) {
+            throw new RuntimeException('Cannot start UDP listener: SharePolicy disables WAN/network sharing.');
+        }
+
+        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler, $requiredScope): Frame|PromiseInterface {
+            $peer = $this->trustStore->get($remotePeerId);
+            if ($peer === null) {
+                return new Frame(['error' => 'untrusted peer']);
+            }
+            $context = [
+                'network_scope' => NetworkScope::WanDirect,
+                'active_guest_count' => count($this->guestSessions->activeSessions()),
+            ];
+            if (isset($frame->header['workload_id'])) {
+                $context['workload_id'] = (string) $frame->header['workload_id'];
+            }
+            if (isset($frame->header['application_id'])) {
+                $context['application_id'] = (string) $frame->header['application_id'];
+            }
+            $decision = $this->policy->authorize($peer, $requiredScope, $context);
+            if (!$decision->allowed) {
+                return new Frame(['error' => $decision->reason]);
+            }
+
+            return $workloadHandler($frame, $remotePeerId);
+        };
+
+        $server = new UdpTransportServer(
+            identity: $this->identity,
+            trustStore: $this->trustStore,
+            handler: $guarded,
+            loop: $this->loop,
+            codec: null,
+            datagramHandler: $datagramHandler,
+            enableStunResponder: $enableStunResponder,
+        );
+        $addr = $server->listen($uri);
+        $this->udpServer = $server;
+
+        return $addr;
+    }
+
+    public function startBlindRelayServer(string $uri = '127.0.0.1:0'): string
+    {
+        if (!$this->policy->networkEnabled || !$this->policy->wanEnabled) {
+            throw new RuntimeException('Cannot start blind relay server: SharePolicy disables WAN/network sharing.');
+        }
+
+        $relay = new BlindRelayServer($this->identity, $this->loop);
+        $addr = $relay->listen($uri);
+        $this->relayServer = $relay;
+
+        return $addr;
+    }
+
+    /**
+     * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $workloadHandler
+     * @param list<IceCandidate> $candidates
+     * @return PromiseInterface<void>
+     */
+    public function connectToBlindRelay(
+        string $relayUri,
+        callable $workloadHandler,
+        array $candidates = [],
+        CapabilityScope $requiredScope = CapabilityScope::Compute,
+    ): PromiseInterface {
+        if (!$this->policy->networkEnabled || !$this->policy->wanEnabled) {
+            throw new RuntimeException('Cannot connect to blind relay: SharePolicy disables WAN/network sharing.');
+        }
+
+        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler, $requiredScope): Frame|PromiseInterface {
+            $peer = $this->trustStore->get($remotePeerId);
+            if ($peer === null) {
+                return new Frame(['error' => 'untrusted peer']);
+            }
+            $context = [
+                'network_scope' => NetworkScope::WanRelayed,
+                'active_guest_count' => count($this->guestSessions->activeSessions()),
+            ];
+            if (isset($frame->header['workload_id'])) {
+                $context['workload_id'] = (string) $frame->header['workload_id'];
+            }
+            if (isset($frame->header['application_id'])) {
+                $context['application_id'] = (string) $frame->header['application_id'];
+            }
+            $decision = $this->policy->authorize($peer, $requiredScope, $context);
+            if (!$decision->allowed) {
+                return new Frame(['error' => $decision->reason]);
+            }
+
+            return $workloadHandler($frame, $remotePeerId);
+        };
+
+        $endpoint = new RelayPeerEndpoint($relayUri, $this->identity, $this->trustStore, $guarded, 5.0, $this->loop);
+        $this->relayEndpoint = $endpoint;
+
+        return $endpoint->connect($candidates);
+    }
+
     public function stop(): void
     {
         if ($this->stopped) {
@@ -830,9 +1079,22 @@ final class Node
         }
         $this->stopped = true;
         $this->policy->triggerEmergencyStop();
+        $this->guestSessions->kickAllGuests($this->trustStore);
         if ($this->networkServer !== null) {
             $this->networkServer->close();
             $this->networkServer = null;
+        }
+        if ($this->udpServer !== null) {
+            $this->udpServer->close();
+            $this->udpServer = null;
+        }
+        if ($this->relayEndpoint !== null) {
+            $this->relayEndpoint->close();
+            $this->relayEndpoint = null;
+        }
+        if ($this->relayServer !== null) {
+            $this->relayServer->close();
+            $this->relayServer = null;
         }
         if ($this->ipcServer !== null) {
             $this->ipcServer->close();
