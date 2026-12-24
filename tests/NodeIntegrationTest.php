@@ -7,6 +7,7 @@ namespace Valgorithms\Rigmesh\Tests;
 use PHPUnit\Framework\TestCase;
 use React\EventLoop\StreamSelectLoop;
 use React\Promise\PromiseInterface;
+use RuntimeException;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\MessagePublisherInterface;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
@@ -19,15 +20,22 @@ use Valgorithms\Rigmesh\Hardware\Backend\LoopbackWorkerClient;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
+use Valgorithms\Rigmesh\Placement\CandidateMetrics;
+use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 
 use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllEightComponentSubmodulesAreMounted(): void
+    public function testAllEightComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
         $expected = [
@@ -42,12 +50,17 @@ final class NodeIntegrationTest extends TestCase
         ];
 
         foreach ($expected as $component) {
-            self::assertDirectoryExists($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component);
-            self::assertFileExists($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component . DIRECTORY_SEPARATOR . 'LICENSE');
+            $dir = $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component;
+            self::assertDirectoryExists($dir);
+            self::assertFileExists($dir . DIRECTORY_SEPARATOR . 'LICENSE');
+            self::assertFileExists($dir . DIRECTORY_SEPARATOR . 'composer.json');
+            $composer = json_decode((string) file_get_contents($dir . DIRECTORY_SEPARATOR . 'composer.json'), true);
+            self::assertIsArray($composer);
+            self::assertSame('^8.6', $composer['require']['php'] ?? null, "{$component} must target PHP ^8.6");
         }
     }
 
-    public function testNodeComposesEnvHardwareAndDiscordManagementOffline(): void
+    public function testNodeComposesEnvHardwareDiscordAndDefaultClosedPolicy(): void
     {
         $loop = new StreamSelectLoop();
         $logs = [];
@@ -99,10 +112,26 @@ final class NodeIntegrationTest extends TestCase
             provenance: Provenance::Simulated,
         );
 
+        // Default-closed networking guard
+        try {
+            $node->startNetworkListener(static fn (Frame $f, string $p): Frame => new Frame(['ok' => true]));
+            self::fail('Expected default-closed SharePolicy to block startNetworkListener().');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('disables network sharing', $e->getMessage());
+        }
+
+        $policySummary = $node->policySummary();
+        self::assertFalse($policySummary['network_enabled']);
+        self::assertFalse($policySummary['emergency_stopped']);
+
         $inv = null;
         $doc = null;
+        $st = null;
         $stopped = null;
 
+        $node->commands->dispatch('owner-1', 'status')->then(static function (array $r) use (&$st): void {
+            $st = $r;
+        });
         $node->commands->dispatch('owner-1', 'inventory')->then(static function (array $r) use (&$inv): void {
             $inv = $r;
         });
@@ -113,17 +142,122 @@ final class NodeIntegrationTest extends TestCase
             $stopped = $r;
         });
 
+        self::assertTrue($st['ok']);
+        self::assertFalse($st['data']['network_exposed']);
         self::assertTrue($inv['ok']);
         self::assertSame(1, $inv['data']['device_count']);
         self::assertTrue($doc['ok']);
         self::assertTrue($doc['data']['healthy']);
         self::assertTrue($stopped['ok']);
         self::assertTrue($node->isStopped());
+        self::assertTrue($node->policySummary()['emergency_stopped']);
         self::assertCount(1, $logs);
         self::assertStringContainsString('graceful stop', $logs[0]);
     }
 
-    public function testPhpLoopbackClientTalksToRealPythonWorkerOverRm01(): void
+    public function testEncryptedTwoNodeWorkloadOffloadAndLocalFallback(): void
+    {
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::Windows, Provenance::Simulated);
+        $hw = new HardwareRegistry([new PhpCpuBackend(OsEnvironment::Windows, Provenance::Simulated)]);
+
+        $callerId = DeviceIdentity::generate();
+        $workerId = DeviceIdentity::generate();
+
+        $workerTrust = new TrustStore();
+        $workerTrust->trust($callerId->publicKey, 'aurora', [CapabilityScope::Compute]);
+
+        $callerTrust = new TrustStore();
+        $callerTrust->trust($workerId->publicKey, 'x16', [CapabilityScope::Compute]);
+
+        $workerPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Compute],
+            allowedWorkloads: ['ml.small_rt'],
+            maxDutyCyclePercent: 80,
+        );
+
+        $worker = new Node(
+            doctor: $doctor,
+            hardware: $hw,
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            provenance: Provenance::Simulated,
+            identity: $workerId,
+            trustStore: $workerTrust,
+            policy: $workerPolicy,
+        );
+
+        $caller = new Node(
+            doctor: $doctor,
+            hardware: $hw,
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            provenance: Provenance::Simulated,
+            identity: $callerId,
+            trustStore: $callerTrust,
+        );
+
+        $uri = $worker->startNetworkListener(
+            static fn (Frame $req, string $peerId): Frame => new Frame(['ok' => true], 'remote:' . strtoupper($req->payload)),
+            '127.0.0.1:0',
+        );
+
+        $transport = new TcpTransportClient($uri, $callerId, $callerTrust, 3.0, $loop);
+        $spec = new WorkloadSpec('ml.small_rt', maxP95Ms: 25.0, maxMissRate: 0.02, accuracyTolerance: 0.02);
+
+        $localBase = new CandidateMetrics('local:dgpu', null, false, sampleCount: 20, accuracyPassed: true, computeP50Ms: 12.0, computeP95Ms: 14.0, hostGpuPercent: 20.0, localContentionGpuPercent: 90.0, provenance: Provenance::Simulated);
+        $remoteBenefits = new CandidateMetrics('peer:npu', $workerId->peerId, true, sampleCount: 20, accuracyPassed: true, wireRttP50Ms: 3.6, wireRttP95Ms: 4.8, computeP50Ms: 12.0, computeP95Ms: 14.0, hostGpuPercent: 2.5, localContentionGpuPercent: 90.0, provenance: Provenance::Simulated);
+        $remoteTooSlow = new CandidateMetrics('peer:npu', $workerId->peerId, true, sampleCount: 20, accuracyPassed: true, wireRttP50Ms: 18.0, wireRttP95Ms: 24.0, computeP50Ms: 12.0, computeP95Ms: 14.0, hostGpuPercent: 2.5, localContentionGpuPercent: 90.0, provenance: Provenance::Simulated);
+
+        $remoteRes = null;
+        $localRes = null;
+        $fallbackRes = null;
+
+        $caller->runWorkload($spec, 'frame1', static fn (string $p): string => 'local:' . $p, $transport, $localBase, $remoteBenefits)
+            ->then(static function (array $r) use (&$remoteRes, $caller, $spec, $transport, $localBase, $remoteTooSlow, $worker, &$localRes, &$fallbackRes, $remoteBenefits, $loop): void {
+                $remoteRes = $r;
+
+                // Does-not-benefit stays local without sending over the wire
+                $caller->runWorkload($spec, 'frame2', static fn (string $p): string => 'local:' . $p, $transport, $localBase, $remoteTooSlow)
+                    ->then(static function (array $r2) use (&$localRes, $worker, $caller, $spec, $transport, $localBase, $remoteBenefits, &$fallbackRes, $loop): void {
+                        $localRes = $r2;
+
+                        // Stopping worker causes automatic local fallback
+                        $worker->stop();
+                        $caller->runWorkload($spec, 'frame3', static fn (string $p): string => 'local:' . $p, $transport, $localBase, $remoteBenefits)
+                            ->then(static function (array $r3) use (&$fallbackRes, $loop): void {
+                                $fallbackRes = $r3;
+                                $loop->stop();
+                            });
+                    });
+            });
+
+        $loop->addTimer(5.0, static function () use ($loop): void {
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertIsArray($remoteRes);
+        self::assertSame('remote', $remoteRes['executed_on']);
+        self::assertSame('remote:FRAME1', $remoteRes['result']);
+
+        self::assertIsArray($localRes);
+        self::assertSame('local', $localRes['executed_on']);
+        self::assertSame('local:frame2', $localRes['result']);
+
+        self::assertIsArray($fallbackRes);
+        self::assertSame('local-fallback', $fallbackRes['executed_on']);
+        self::assertSame('local:frame3', $fallbackRes['result']);
+    }
+
+    public function testPhpLocalIpcServerTalksToPythonRigmeshClientAndWorker(): void
     {
         $python = self::findPython();
         if ($python === null) {
@@ -133,8 +267,10 @@ final class NodeIntegrationTest extends TestCase
         $root = dirname(__DIR__);
         $workerScript = $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-hardware' . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'worker.py';
         $protocolPy = $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-protocol' . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+        $clientPy = $root . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
         $token = bin2hex(random_bytes(16));
 
+        // 1. Test PHP -> Python worker discovery
         $env = array_merge($_ENV, getenv() ?: [], [
             'PYTHONPATH' => $protocolPy,
             'RIGMESH_WORKER_TOKEN' => $token,
@@ -204,6 +340,56 @@ final class NodeIntegrationTest extends TestCase
         self::assertIsArray($devices);
         self::assertNotEmpty($devices);
         self::assertTrue((bool) ($shutdownAck['stopping'] ?? false));
+
+        // 2. Test Python rigmesh_client -> PHP Node::startLocalIpcServer()
+        $ipcLoop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::Windows, Provenance::Simulated);
+        $node = new Node($doctor, new HardwareRegistry([new PhpCpuBackend(OsEnvironment::Windows, Provenance::Simulated)]), loop: $ipcLoop);
+        $ipcAddr = $node->startLocalIpcServer($token, '127.0.0.1:0', static fn (string $wid, string $p): string => strtoupper($p));
+        $parsedPort = (int) parse_url($ipcAddr, PHP_URL_PORT);
+
+        $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=3.0)
+res, where = c.run_with_fallback("ml.small_rt", b"hello-ipc", lambda b: b"local")
+print(json.dumps({"res": res.decode("utf-8"), "where": where}))
+PY;
+
+        $pyProc = proc_open(
+            [$python, '-c', $pyCode, $clientPy, (string) $parsedPort, $token],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pyPipes,
+            $root,
+            null,
+            ['bypass_shell' => true],
+        );
+        self::assertIsResource($pyProc);
+        fclose($pyPipes[0]);
+
+        $ipcLoop->addTimer(0.5, static function () use ($node, $ipcLoop): void {
+            $node->stop();
+            $ipcLoop->stop();
+        });
+        $ipcLoop->run();
+
+        $pyOut = trim((string) stream_get_contents($pyPipes[1]));
+        $pyErr = trim((string) stream_get_contents($pyPipes[2]));
+        fclose($pyPipes[1]);
+        fclose($pyPipes[2]);
+        $pyExit = proc_close($pyProc);
+
+        self::assertSame(0, $pyExit, "Python rigmesh_client failed: {$pyErr}");
+        $decoded = json_decode($pyOut, true);
+        self::assertSame('HELLO-IPC', $decoded['res'] ?? null);
+        self::assertSame('rigmesh', $decoded['where'] ?? null);
     }
 
     private static function findPython(): ?string
