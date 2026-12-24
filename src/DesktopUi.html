@@ -841,8 +841,36 @@
   let currentCodecString = '';
   let waitingForKeyframe = true;
   let lastDecodedCount = 0;
+  let lastDecoderError = '';
+  let idrRetryTimer = null;
+  let profileApplyTimer = null;
 
   const $ = (id) => document.getElementById(id);
+
+  function resetDecoder(clearCanvas = false) {
+    if (idrRetryTimer) {
+      clearTimeout(idrRetryTimer);
+      idrRetryTimer = null;
+    }
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+    }
+    currentCodecString = '';
+    waitingForKeyframe = true;
+    lastDecodedCount = 0;
+    lastDecoderError = '';
+    if (clearCanvas) {
+      const c = $('videoCanvas');
+      if (c) {
+        const g = c.getContext('2d');
+        if (g) {
+          g.fillStyle = '#000';
+          g.fillRect(0, 0, c.width, c.height);
+        }
+      }
+    }
+  }
 
   function esc(val) {
     return String(val ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -906,13 +934,18 @@
       showToast('Select a paired device or enter host:port first.');
       return;
     }
+    if (profileApplyTimer) {
+      clearTimeout(profileApplyTimer);
+      profileApplyTimer = null;
+    }
+    autoModeSetForSession = false;
     switchTab('viewer');
     $('targetInput').value = clean;
     $('peerSelect').value = clean;
-    lastDecodedCount = 0;
-    waitingForKeyframe = true;
-    showViewerBanner(`Connecting encrypted UDP stream to ${clean}...`);
-    sendJson({ type: 'connect', target: clean, ...selectedViewerProfile() });
+    resetDecoder(true);
+    const prof = selectedViewerProfile();
+    showViewerBanner(`Connecting encrypted UDP stream to ${clean} (${prof.width}x${prof.height} @ ${prof.fps} fps, ${Math.round(prof.bitrate / 1000)} Mbps)...`);
+    sendJson({ type: 'connect', target: clean, ...prof });
   }
 
   function renderDesktopState(st) {
@@ -1209,11 +1242,17 @@
           ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
           frame.close();
           lastDecodedCount += 1;
+          lastDecoderError = '';
+          if (idrRetryTimer) {
+            clearTimeout(idrRetryTimer);
+            idrRetryTimer = null;
+          }
           if (lastDecodedCount === 1) showViewerBanner('');
         },
         error: (err) => {
           waitingForKeyframe = true;
-          showViewerBanner(`VideoDecoder error: ${err && err.message ? err.message : err}`, true);
+          lastDecoderError = `VideoDecoder error: ${err && err.message ? err.message : err}`;
+          showViewerBanner(lastDecoderError, true);
           sendJson({ type: 'request_idr' });
         },
       });
@@ -1222,7 +1261,8 @@
       waitingForKeyframe = true;
       return true;
     } catch (err) {
-      showViewerBanner(`VideoDecoder init failed: ${err && err.message ? err.message : err}`);
+      lastDecoderError = `VideoDecoder init failed: ${err && err.message ? err.message : err}`;
+      showViewerBanner(lastDecoderError, true);
       return false;
     }
   }
@@ -1282,8 +1322,7 @@
     viewerConnected = Boolean(st.connected);
     if (!viewerConnected) {
       autoModeSetForSession = false;
-      lastDecodedCount = 0;
-      waitingForKeyframe = true;
+      resetDecoder(true);
       $('viewerStats').textContent = st.error ? `Error: ${st.error}` : 'Disconnected';
       showViewerBanner(st.error ? `Connection error: ${st.error}` : 'Select a paired device and click Connect.');
     } else {
@@ -1292,11 +1331,18 @@
         if (!$('targetInput').value && st.target_label) $('targetInput').value = st.target_label;
         setInputMode(st.os_env === 'android' ? 'touch' : 'pc');
         if (lastDecodedCount === 0) sendJson({ type: 'request_idr' });
+        if (idrRetryTimer) clearTimeout(idrRetryTimer);
+        idrRetryTimer = setTimeout(() => {
+          idrRetryTimer = null;
+          if (viewerConnected && lastDecodedCount === 0) sendJson({ type: 'request_idr' });
+        }, 1500);
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • kf=${esc(st.keyframes ?? 0)} • drop=${esc(st.dropped)}`;
       if (lastDecodedCount === 0) {
-        if (st.video_warning) {
+        if (lastDecoderError) {
+          showViewerBanner(lastDecoderError, true);
+        } else if (st.video_warning) {
           let warnText = st.video_warning;
           if (!st.hid_live && st.hid_driver && String(st.hid_driver).includes('dry-run')) {
             warnText += ' Also click OFF (Dry-Run) in that remote PC\'s bottom-left This PC Host panel to enable live mouse/keyboard.';
@@ -1646,7 +1692,19 @@
 
   // Viewer controls
   ['resSelect', 'fpsSelect', 'bitrateSelect'].forEach((id) => {
-    $(id).addEventListener('change', () => sendJson({ type: 'update_viewer_prefs', ...selectedViewerProfile() }));
+    $(id).addEventListener('change', () => {
+      const prof = selectedViewerProfile();
+      sendJson({ type: 'update_viewer_prefs', ...prof });
+      const activeTarget = ($('targetInput').value || $('peerSelect').value || '').trim();
+      if (viewerConnected && activeTarget) {
+        if (profileApplyTimer) clearTimeout(profileApplyTimer);
+        showViewerBanner(`Applying ${prof.width}x${prof.height} @ ${prof.fps} fps (${Math.round(prof.bitrate / 1000)} Mbps)...`);
+        profileApplyTimer = setTimeout(() => {
+          profileApplyTimer = null;
+          if (viewerConnected) connectToPeer(activeTarget);
+        }, 180);
+      }
+    });
   });
   $('peerSelect').addEventListener('change', () => {
     if ($('peerSelect').value) $('targetInput').value = $('peerSelect').value;

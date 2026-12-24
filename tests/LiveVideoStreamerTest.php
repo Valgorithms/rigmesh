@@ -167,4 +167,62 @@ final class LiveVideoStreamerTest extends TestCase
             @unlink($stderrFile);
         }
     }
+
+    public function testRestartReconfiguresProfileAndTracksHealth(): void
+    {
+        $probe = NativeCaptureProbe::probeHost(HostOsDetector::detect());
+        if (!$probe['ffmpeg_available']) {
+            self::markTestSkipped('ffmpeg is not installed in this environment.');
+        }
+
+        $loop = LoopFactory::create();
+        /** @var list<EncodedFrame> $frames */
+        $frames = [];
+        $streamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: HostOsDetector::detect(),
+            encoder: 'libx264',
+            captureSource: 'lavfi',
+            onFrame: static function (EncodedFrame $frame) use (&$frames): void {
+                $frames[] = $frame;
+            },
+        );
+
+        $prof1 = new StreamProfile(640, 360, 30, 2000, VideoCodec::H264);
+        $prof2 = new StreamProfile(1280, 720, 60, 4000, VideoCodec::H264);
+
+        $firstCount = 0;
+        $firstHealthy = false;
+        $firstMatched = false;
+
+        $streamer->start($prof1);
+        $loop->addTimer(0.6, static function () use ($streamer, $prof1, $prof2, &$frames, &$firstCount, &$firstHealthy, &$firstMatched): void {
+            $firstCount = count($frames);
+            $firstHealthy = $streamer->isHealthy();
+            $firstMatched = $streamer->profileMatches($prof1);
+            $streamer->restart($prof2);
+        });
+        $loop->addTimer(1.4, static function () use ($streamer, $loop): void {
+            $loop->stop();
+        });
+        $loop->run();
+
+        $afterHealthy = $streamer->isHealthy();
+        $afterProfile = $streamer->activeProfile();
+        $afterFrames = array_slice($frames, $firstCount);
+        $streamer->stop();
+
+        self::assertTrue($firstHealthy);
+        self::assertTrue($firstMatched);
+        self::assertGreaterThan(0, $firstCount);
+        self::assertTrue($afterHealthy);
+        self::assertNotNull($afterProfile);
+        self::assertSame(1280, $afterProfile->width);
+        self::assertSame(720, $afterProfile->height);
+        self::assertSame(60, $afterProfile->fps);
+        self::assertGreaterThan(0, count($afterFrames));
+        self::assertSame(1280, $afterFrames[count($afterFrames) - 1]->width);
+        self::assertSame(720, $afterFrames[count($afterFrames) - 1]->height);
+        self::assertFalse($streamer->isHealthy());
+    }
 }

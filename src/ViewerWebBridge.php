@@ -7,6 +7,7 @@ namespace Valgorithms\Rigmesh;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
+use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
@@ -56,6 +57,7 @@ final class ViewerWebBridge
     private ?string $sessionId = null;
     private ?TimerInterface $feedbackTimer = null;
 
+    private int $connectGeneration = 0;
     private bool $connected = false;
     private string $targetLabel = '';
     private string $targetEndpoint = '';
@@ -266,7 +268,13 @@ final class ViewerWebBridge
             return resolve($this->statusPayload());
         }
 
-        return $this->disconnect()->then(function () use ($resolved): PromiseInterface {
+        $gen = ++$this->connectGeneration;
+
+        return $this->disconnectInternal(broadcast: false)->then(function () use ($resolved, $gen): PromiseInterface {
+            if ($gen !== $this->connectGeneration) {
+                return resolve($this->statusPayload());
+            }
+
             $this->state->syncTrustStoreInto($this->trustStore);
             [$host] = StunCodec::splitHostPort($resolved['endpoint']);
             $bindUri = self::isLoopbackHost($host) ? '127.0.0.1:0' : '0.0.0.0:0';
@@ -311,8 +319,8 @@ final class ViewerWebBridge
                 videoCodec: VideoCodec::H264,
             );
 
-            $stream->onFrame(function (EncodedFrame $frame): void {
-                if ($frame->track !== MediaTrack::Video) {
+            $stream->onFrame(function (EncodedFrame $frame) use ($gen): void {
+                if ($gen !== $this->connectGeneration || $frame->track !== MediaTrack::Video) {
                     return;
                 }
                 $this->handleIncomingVideoFrame($frame);
@@ -320,20 +328,43 @@ final class ViewerWebBridge
 
             return $udp->probeRttMs(1.0)
                 ->then(
-                    function (float $rtt): float {
+                    function (float $rtt) use ($gen, $udp): float {
+                        if ($gen !== $this->connectGeneration) {
+                            $udp->close();
+
+                            return 0.0;
+                        }
                         $this->rttMs = round($rtt, 2);
 
                         return $this->rttMs;
                     },
-                    function (): float {
+                    function () use ($gen, $udp): float {
+                        if ($gen !== $this->connectGeneration) {
+                            $udp->close();
+
+                            return 0.0;
+                        }
                         $this->rttMs = 0.0;
 
                         return 0.0;
                     }
                 )
-                ->then(fn (): PromiseInterface => $stream->openSession('desktop', $profile))
-                ->then(function ($desc) use ($peripherals): PromiseInterface {
-                    if ($this->streamClient === null) {
+                ->then(function () use ($gen, $udp, $stream, $profile): PromiseInterface {
+                    if ($gen !== $this->connectGeneration) {
+                        $udp->close();
+
+                        return resolve(null);
+                    }
+
+                    return $stream->openSession('desktop', $profile);
+                })
+                ->then(function ($desc) use ($gen, $udp, $peripherals): PromiseInterface {
+                    if ($gen !== $this->connectGeneration) {
+                        $udp->close();
+
+                        return resolve(null);
+                    }
+                    if ($desc === null || $this->streamClient === null) {
                         return resolve(null);
                     }
                     $this->sessionId = $desc->sessionId;
@@ -344,21 +375,34 @@ final class ViewerWebBridge
 
                     return $this->acquireBestPeripheralLease($peripherals);
                 })
-                ->then(function () use ($stream): PromiseInterface {
+                ->then(function () use ($gen, $udp, $stream): PromiseInterface {
+                    if ($gen !== $this->connectGeneration) {
+                        $udp->close();
+
+                        return resolve(null);
+                    }
                     if ($this->streamClient === null) {
                         return resolve(null);
                     }
 
                     return $stream->status()->then(
-                        function (array $st): null {
+                        function (array $st) use ($gen): null {
+                            if ($gen !== $this->connectGeneration) {
+                                return null;
+                            }
                             $captureSource = strtolower(trim((string) ($st['capture_source'] ?? '')));
                             $ffmpegAvail = $st['ffmpeg_available'] ?? null;
+                            $streamLastError = trim((string) ($st['stream_last_error'] ?? ''));
                             if ($ffmpegAvail === false || $captureSource === 'synthetic') {
                                 $this->remoteVideoMode = 'synthetic';
                                 $this->videoWarning = "Remote host '{$this->targetLabel}' is missing ffmpeg for desktop video capture. Run install-windows.ps1 on that PC (or install ffmpeg on PATH) and restart Rigmesh.";
-                            } elseif (isset($st['stream_video_mode']) && is_string($st['stream_video_mode']) && trim($st['stream_video_mode']) !== '') {
-                                $this->remoteVideoMode = trim($st['stream_video_mode']);
-                                $this->videoWarning = '';
+                            } else {
+                                if (isset($st['stream_video_mode']) && is_string($st['stream_video_mode']) && trim($st['stream_video_mode']) !== '') {
+                                    $this->remoteVideoMode = trim($st['stream_video_mode']);
+                                }
+                                $this->videoWarning = $streamLastError !== ''
+                                    ? "Remote host '{$this->targetLabel}' capture warning: {$streamLastError}"
+                                    : '';
                             }
 
                             return null;
@@ -366,13 +410,23 @@ final class ViewerWebBridge
                         static fn (): null => null
                     );
                 })
-                ->then(function (): array {
+                ->then(function () use ($gen, $udp): array {
+                    if ($gen !== $this->connectGeneration) {
+                        $udp->close();
+
+                        return $this->statusPayload();
+                    }
                     $this->startFeedbackTimer();
                     $this->broadcastStatus();
 
                     return $this->statusPayload();
                 })
-                ->then(null, function (Throwable $e): array {
+                ->then(null, function (Throwable $e) use ($gen, $udp): array {
+                    if ($gen !== $this->connectGeneration) {
+                        $udp->close();
+
+                        return $this->statusPayload();
+                    }
                     $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
                     $this->cleanupTransportOnly();
                     $this->broadcastStatus();
@@ -386,6 +440,16 @@ final class ViewerWebBridge
      * @return PromiseInterface<void>
      */
     public function disconnect(): PromiseInterface
+    {
+        $this->connectGeneration++;
+
+        return $this->disconnectInternal(broadcast: true);
+    }
+
+    /**
+     * @return PromiseInterface<void>
+     */
+    private function disconnectInternal(bool $broadcast): PromiseInterface
     {
         if ($this->feedbackTimer !== null) {
             $this->loop->cancelTimer($this->feedbackTimer);
@@ -413,26 +477,70 @@ final class ViewerWebBridge
         $this->videoWarning = '';
 
         if ($udp === null) {
-            $this->broadcastStatus();
+            if ($broadcast) {
+                $this->broadcastStatus();
+            }
 
             return resolve(null);
         }
 
-        $p = resolve(null);
+        $tasks = [];
         if ($peripherals !== null) {
-            $p = $p->then(static fn (): PromiseInterface => $peripherals->releaseAll()->then(static fn () => null, static fn () => null));
+            $tasks[] = $peripherals->releaseAll()->then(static fn () => null, static fn () => null);
         }
         if ($stream !== null && $sessionId !== null && $sessionId !== '') {
-            $p = $p->then(static fn (): PromiseInterface => $stream->closeSession($sessionId)->then(static fn () => null, static fn () => null));
+            $tasks[] = $stream->closeSession($sessionId)->then(static fn () => null, static fn () => null);
         }
 
-        return $p->then(function () use ($udp): void {
+        if ($tasks === []) {
             $udp->close();
-            $this->broadcastStatus();
-        }, function () use ($udp): void {
+            if ($broadcast) {
+                $this->broadcastStatus();
+            }
+
+            return resolve(null);
+        }
+
+        $deferred = new Deferred();
+        $done = false;
+        $remaining = count($tasks);
+        $capTimer = null;
+
+        $finish = function () use (&$done, &$capTimer, $udp, $broadcast, $deferred): void {
+            if ($done) {
+                return;
+            }
+            $done = true;
+            if ($capTimer !== null) {
+                $this->loop->cancelTimer($capTimer);
+                $capTimer = null;
+            }
             $udp->close();
-            $this->broadcastStatus();
-        });
+            if ($broadcast) {
+                $this->broadcastStatus();
+            }
+            $deferred->resolve(null);
+        };
+
+        $capTimer = $this->loop->addTimer(0.6, $finish);
+        foreach ($tasks as $task) {
+            $task->then(
+                static function () use (&$remaining, $finish): void {
+                    $remaining--;
+                    if ($remaining <= 0) {
+                        $finish();
+                    }
+                },
+                static function () use (&$remaining, $finish): void {
+                    $remaining--;
+                    if ($remaining <= 0) {
+                        $finish();
+                    }
+                },
+            );
+        }
+
+        return $deferred->promise();
     }
 
     public function close(): void

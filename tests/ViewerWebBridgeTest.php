@@ -493,6 +493,85 @@ final class ViewerWebBridgeTest extends TestCase
         }
     }
 
+    public function testReconnectWithNewProfileSupersedesPreviousSessionAndRespectsFastDisconnect(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-viewer-reconn-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        try {
+            $loop = LoopFactory::create();
+            $viewerState = new PersistentNodeState($stateDir);
+            $viewerId = DeviceIdentity::generate();
+            $hostId = DeviceIdentity::generate();
+
+            $allScopes = [
+                CapabilityScope::Observe,
+                CapabilityScope::StreamView,
+                CapabilityScope::InputPointer,
+                CapabilityScope::InputKeyboard,
+            ];
+            $hostTrust = new TrustStore();
+            $hostTrust->trust($viewerId->publicKey, 'viewer-pc', $allScopes);
+            $viewerTrust = new TrustStore();
+            $viewerTrust->trust($hostId->publicKey, 'host-pc', $allScopes);
+            $viewerState->saveTrustStore($viewerTrust);
+
+            $policy = new SharePolicy(
+                networkEnabled: true,
+                enabledScopes: $allScopes,
+                wanEnabled: true,
+                allowGuestSharing: true,
+                maxWanBitrateKbps: 25_000,
+            );
+            $streamServer = new StreamServer(new SyntheticCaptureEncoder(), $policy, $hostTrust, OsEnvironment::Windows);
+            $udpServer = new UdpTransportServer(
+                identity: $hostId,
+                trustStore: $hostTrust,
+                handler: static function (Frame $frame, string $remotePeerId) use ($streamServer): Frame {
+                    $op = (string) ($frame->header['op'] ?? '');
+                    if (str_starts_with($op, 'stream_')) {
+                        return $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                    }
+
+                    return new Frame(['ok' => true]);
+                },
+                loop: $loop,
+                enableStunResponder: false,
+            );
+            $udpAddr = $udpServer->listen('127.0.0.1:0');
+            [, $udpPort] = StunCodec::splitHostPort($udpAddr);
+            $viewerState->savePeerEndpoint($hostId->peerId, "127.0.0.1:{$udpPort}");
+
+            $bridge = new ViewerWebBridge($viewerId, $viewerTrust, $viewerState, $loop, OsEnvironment::LinuxNative, sessionToken: 'reconn-tok');
+            $finalStatus = null;
+
+            $loop->addTimer(4.0, static fn () => $loop->stop());
+
+            $bridge->updateStreamProfile(1280, 720, 30, 4000);
+            $bridge->connect('host-pc')->then(static function () use ($bridge, &$finalStatus, $loop): void {
+                // Fire two overlapping reconnects with different profiles; latest (1920x1080@60) must win.
+                $bridge->updateStreamProfile(1600, 900, 30, 8000);
+                $bridge->connect('host-pc');
+                $bridge->updateStreamProfile(1920, 1080, 60, 12000);
+                $bridge->connect('host-pc')->then(static function (array $status) use (&$finalStatus, $loop): void {
+                    $finalStatus = $status;
+                    $loop->stop();
+                });
+            });
+
+            $loop->run();
+            $bridge->close();
+            $udpServer->close();
+
+            self::assertIsArray($finalStatus);
+            self::assertTrue($finalStatus['connected'] ?? false);
+            self::assertSame('', $finalStatus['error'] ?? null);
+            self::assertSame(1920, $finalStatus['width'] ?? null);
+            self::assertSame(1080, $finalStatus['height'] ?? null);
+        } finally {
+            $this->removeDir($stateDir);
+        }
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";

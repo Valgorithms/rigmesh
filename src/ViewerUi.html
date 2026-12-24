@@ -201,6 +201,27 @@
   let currentCodecString = '';
   let waitingForKeyframe = true;
   let lastDecodedCount = 0;
+  let lastDecoderError = '';
+  let idrRetryTimer = null;
+
+  function resetDecoder(clearCanvas = false) {
+    if (idrRetryTimer) {
+      clearTimeout(idrRetryTimer);
+      idrRetryTimer = null;
+    }
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+    }
+    currentCodecString = '';
+    waitingForKeyframe = true;
+    lastDecodedCount = 0;
+    lastDecoderError = '';
+    if (clearCanvas) {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+  }
 
   function showBanner(text, isWarning = false) {
     if (!text) {
@@ -289,13 +310,19 @@
           ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
           frame.close();
           lastDecodedCount += 1;
+          lastDecoderError = '';
+          if (idrRetryTimer) {
+            clearTimeout(idrRetryTimer);
+            idrRetryTimer = null;
+          }
           if (lastDecodedCount === 1) {
             showBanner('');
           }
         },
         error: (err) => {
           waitingForKeyframe = true;
-          showBanner(`VideoDecoder error: ${err && err.message ? err.message : err}`, true);
+          lastDecoderError = `VideoDecoder error: ${err && err.message ? err.message : err}`;
+          showBanner(lastDecoderError, true);
           sendJson({ type: 'request_idr' });
         },
       });
@@ -307,7 +334,8 @@
       waitingForKeyframe = true;
       return true;
     } catch (err) {
-      showBanner(`VideoDecoder init failed: ${err && err.message ? err.message : err}`);
+      lastDecoderError = `VideoDecoder init failed: ${err && err.message ? err.message : err}`;
+      showBanner(lastDecoderError, true);
       return false;
     }
   }
@@ -416,8 +444,7 @@
     connected = Boolean(st.connected);
     if (!connected) {
       autoModeSetForSession = false;
-      lastDecodedCount = 0;
-      waitingForKeyframe = true;
+      resetDecoder(true);
       statsEl.textContent = st.error ? `Error: ${st.error}` : 'Disconnected';
       showBanner(st.error ? `Connection error: ${st.error}` : 'Select a paired peer or enter host:port and click Connect.');
     } else {
@@ -434,11 +461,18 @@
         if (lastDecodedCount === 0) {
           sendJson({ type: 'request_idr' });
         }
+        if (idrRetryTimer) clearTimeout(idrRetryTimer);
+        idrRetryTimer = setTimeout(() => {
+          idrRetryTimer = null;
+          if (connected && lastDecodedCount === 0) sendJson({ type: 'request_idr' });
+        }, 1500);
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms • ${hidLabel} • kf=${st.keyframes ?? 0} • drop=${st.dropped}`;
       if (lastDecodedCount === 0) {
-        if (st.video_warning) {
+        if (lastDecoderError) {
+          showBanner(lastDecoderError, true);
+        } else if (st.video_warning) {
           let warnText = st.video_warning;
           if (!st.hid_live && st.hid_driver && String(st.hid_driver).includes('dry-run')) {
             warnText += ' Also click OFF (Dry-Run) in that remote PC\'s bottom-left This PC Host panel to enable live mouse/keyboard.';
@@ -500,8 +534,8 @@
       showBanner('Choose a paired peer or enter host:port first.');
       return;
     }
-    lastDecodedCount = 0;
-    waitingForKeyframe = true;
+    autoModeSetForSession = false;
+    resetDecoder(true);
     showBanner(`Connecting encrypted UDP stream to ${target}...`);
     sendJson({ type: 'connect', target });
   });

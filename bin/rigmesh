@@ -714,18 +714,21 @@ if ($cmd === 'serve') {
 
                     return;
                 }
-                $tokens = $udpServer->activeSessionTokens();
-                if ($tokens === []) {
+                $tokens = [];
+                foreach ($activeStreamSessions as $meta) {
+                    $tok = $meta['udp_token'] ?? null;
+                    if (is_string($tok) && strlen($tok) === 16) {
+                        $tokens[bin2hex($tok)] = $tok;
+                    }
+                }
+                $targetTokens = $tokens !== [] ? array_values($tokens) : $udpServer->activeSessionTokens();
+                if ($targetTokens === []) {
                     return;
                 }
                 $fragments = MediaPacketCodec::fragment($frame, 1170);
-                $fragTotal = count($fragments);
-                foreach ($tokens as $token) {
-                    foreach ($fragments as $idx => $frag) {
+                foreach ($targetTokens as $token) {
+                    foreach ($fragments as $frag) {
                         $udpServer->sendDatagram($token, $frag);
-                        if ($idx > 0 && (($idx + 1) % 12 === 0) && ($idx + 1) < $fragTotal) {
-                            usleep(250);
-                        }
                     }
                 }
             },
@@ -933,12 +936,14 @@ if ($cmd === 'serve') {
             $rpcHandler,
             $matcher,
             $captureSource,
+            $streamEncoderName,
             $streamWidth,
             $streamHeight,
             $streamFps,
             $streamBitrate,
             &$activeStreamSessions,
             &$liveVideoStreamer,
+            &$udpServer,
             $updateWatcher,
             $triggerUpdateRestart,
             $loop,
@@ -951,9 +956,9 @@ if ($cmd === 'serve') {
             if (str_starts_with($op, 'stream_')) {
                 if ($op === 'stream_open' && $captureSource !== 'synthetic') {
                     $reqProf = is_array($frame->header['profile'] ?? null) ? $frame->header['profile'] : [];
-                    $effWidth = max(160, (int) ($reqProf['width'] ?? $streamWidth));
-                    $effHeight = max(120, (int) ($reqProf['height'] ?? $streamHeight));
-                    $effFps = isset($reqProf['fps']) ? max(5, min($streamFps, (int) $reqProf['fps'])) : $streamFps;
+                    $effWidth = max(160, min(3840, (int) ($reqProf['width'] ?? $streamWidth)));
+                    $effHeight = max(120, min(2160, (int) ($reqProf['height'] ?? $streamHeight)));
+                    $effFps = isset($reqProf['fps']) ? max(5, min(120, (int) $reqProf['fps'])) : $streamFps;
                     $effBitrate = min($servePolicy->maxWanBitrateKbps, max(500, (int) ($reqProf['bitrate_kbps'] ?? $streamBitrate)));
                     $effectiveProfile = new StreamProfile(
                         width: $effWidth,
@@ -968,10 +973,21 @@ if ($cmd === 'serve') {
                     if (($reply->header['ok'] ?? false) === true) {
                         $sid = (string) ($reply->header['session']['session_id'] ?? '');
                         if ($sid !== '') {
-                            $activeStreamSessions[$sid] = ['peer_id' => $remotePeerId, 'last_seen_unix' => time()];
+                            foreach ($activeStreamSessions as $oldSid => $oldMeta) {
+                                if ($oldSid !== $sid && ($oldMeta['peer_id'] ?? '') === $remotePeerId) {
+                                    $streamServer->closeSessionDirect($oldSid);
+                                    unset($activeStreamSessions[$oldSid]);
+                                }
+                            }
+                            $activeStreamSessions[$sid] = [
+                                'peer_id' => $remotePeerId,
+                                'last_seen_unix' => time(),
+                                'udp_token' => $udpServer?->currentRequestSessionToken(),
+                                'profile' => $effectiveProfile,
+                            ];
                         }
-                        if ($liveVideoStreamer !== null && !$liveVideoStreamer->isRunning()) {
-                            $liveVideoStreamer->start($effectiveProfile);
+                        if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile) || count($activeStreamSessions) === 1)) {
+                            $liveVideoStreamer->restart($effectiveProfile);
                         }
                     }
 
@@ -988,6 +1004,10 @@ if ($cmd === 'serve') {
                     $sid = (string) ($frame->header['session_id'] ?? '');
                     if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                         $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                        $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
+                        if ($liveVideoStreamer !== null && !$liveVideoStreamer->isHealthy() && $storedProf instanceof StreamProfile) {
+                            $liveVideoStreamer->restart($storedProf);
+                        }
                     }
                 } elseif ($op === 'stream_close') {
                     $sid = (string) ($frame->header['session_id'] ?? '');
@@ -1004,11 +1024,15 @@ if ($cmd === 'serve') {
                         });
                     }
                 } elseif ($op === 'stream_status') {
+                    $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
+
                     return new Frame([
                         ...$reply->header,
                         'capture_source' => $captureSource,
                         'ffmpeg_available' => $captureSource !== 'synthetic',
-                        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                        'stream_running' => $liveVideoStreamer?->isHealthy() ?? false,
+                        'stream_last_error' => $liveVideoStreamer?->lastError() ?? '',
+                        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$captureSource}",
                     ], $reply->payload);
                 }
 
@@ -1461,6 +1485,8 @@ if ($cmd === 'desktop') {
     $hostError = null;
     /** @var array<string, array{peer_id: string, last_seen_unix: int}> $activeStreamSessions */
     $activeStreamSessions = [];
+    /** @var \Valgorithms\Rigmesh\DesktopAppBridge|null $desktopBridge */
+    $desktopBridge = null;
     /** @var LiveVideoStreamer|null $liveVideoStreamer */
     $liveVideoStreamer = null;
     $rebuildLiveVideoStreamer = static function () use (
@@ -1472,6 +1498,7 @@ if ($cmd === 'desktop') {
         $servePolicy,
         &$activeStreamSessions,
         &$liveVideoStreamer,
+        &$desktopBridge,
     ): void {
         if ($liveVideoStreamer !== null) {
             $liveVideoStreamer->stop();
@@ -1491,20 +1518,26 @@ if ($cmd === 'desktop') {
 
                     return;
                 }
-                $tokens = $udpServer->activeSessionTokens();
-                if ($tokens === []) {
+                $tokens = [];
+                foreach ($activeStreamSessions as $meta) {
+                    $tok = $meta['udp_token'] ?? null;
+                    if (is_string($tok) && strlen($tok) === 16) {
+                        $tokens[bin2hex($tok)] = $tok;
+                    }
+                }
+                $targetTokens = $tokens !== [] ? array_values($tokens) : $udpServer->activeSessionTokens();
+                if ($targetTokens === []) {
                     return;
                 }
                 $fragments = MediaPacketCodec::fragment($frame, 1170);
-                $fragTotal = count($fragments);
-                foreach ($tokens as $token) {
-                    foreach ($fragments as $idx => $frag) {
+                foreach ($targetTokens as $token) {
+                    foreach ($fragments as $frag) {
                         $udpServer->sendDatagram($token, $frag);
-                        if ($idx > 0 && (($idx + 1) % 12 === 0) && ($idx + 1) < $fragTotal) {
-                            usleep(250);
-                        }
                     }
                 }
+            },
+            onLog: static function (string $msg) use (&$desktopBridge): void {
+                $desktopBridge?->pushLog('warn', $msg);
             },
         );
     };
@@ -1524,8 +1557,6 @@ if ($cmd === 'desktop') {
 
     $exitCode = 0;
     $shutdownRequested = false;
-    /** @var \Valgorithms\Rigmesh\DesktopAppBridge|null $desktopBridge */
-    $desktopBridge = null;
 
     $watchedRepos = [
         'Valgorithms/rigmesh' => $componentVersions['Valgorithms/rigmesh'],
@@ -1696,6 +1727,8 @@ if ($cmd === 'desktop') {
                 $streamBitrate,
                 &$activeStreamSessions,
                 &$liveVideoStreamer,
+                &$udpServer,
+                &$desktopBridge,
                 $viewerBridge,
                 $updateWatcher,
                 $triggerUpdateRestart,
@@ -1709,9 +1742,9 @@ if ($cmd === 'desktop') {
                 if (str_starts_with($op, 'stream_')) {
                     if ($op === 'stream_open' && $captureSource !== 'synthetic') {
                         $reqProf = is_array($frame->header['profile'] ?? null) ? $frame->header['profile'] : [];
-                        $effWidth = max(160, (int) ($reqProf['width'] ?? $streamWidth));
-                        $effHeight = max(120, (int) ($reqProf['height'] ?? $streamHeight));
-                        $effFps = isset($reqProf['fps']) ? max(5, min($streamFps, (int) $reqProf['fps'])) : $streamFps;
+                        $effWidth = max(160, min(3840, (int) ($reqProf['width'] ?? $streamWidth)));
+                        $effHeight = max(120, min(2160, (int) ($reqProf['height'] ?? $streamHeight)));
+                        $effFps = isset($reqProf['fps']) ? max(5, min(120, (int) $reqProf['fps'])) : $streamFps;
                         $effBitrate = min($servePolicy->maxWanBitrateKbps, max(500, (int) ($reqProf['bitrate_kbps'] ?? $streamBitrate)));
                         $effectiveProfile = new StreamProfile(
                             width: $effWidth,
@@ -1726,11 +1759,24 @@ if ($cmd === 'desktop') {
                         if (($reply->header['ok'] ?? false) === true) {
                             $sid = (string) ($reply->header['session']['session_id'] ?? '');
                             if ($sid !== '') {
-                                $activeStreamSessions[$sid] = ['peer_id' => $remotePeerId, 'last_seen_unix' => time()];
+                                foreach ($activeStreamSessions as $oldSid => $oldMeta) {
+                                    if ($oldSid !== $sid && ($oldMeta['peer_id'] ?? '') === $remotePeerId) {
+                                        $streamServer->closeSessionDirect($oldSid);
+                                        unset($activeStreamSessions[$oldSid]);
+                                    }
+                                }
+                                $activeStreamSessions[$sid] = [
+                                    'peer_id' => $remotePeerId,
+                                    'last_seen_unix' => time(),
+                                    'udp_token' => $udpServer?->currentRequestSessionToken(),
+                                    'profile' => $effectiveProfile,
+                                ];
                             }
-                            if ($liveVideoStreamer !== null && !$liveVideoStreamer->isRunning()) {
-                                $liveVideoStreamer->start($effectiveProfile);
+                            if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile) || count($activeStreamSessions) === 1)) {
+                                $liveVideoStreamer->restart($effectiveProfile);
                             }
+                            $desktopBridge?->pushLog('info', "Streaming {$effWidth}x{$effHeight} @ {$effFps} fps ({$effBitrate} kbps) to peer");
+                            $desktopBridge?->broadcastDesktopStatus();
                         }
 
                         return $reply;
@@ -1746,6 +1792,10 @@ if ($cmd === 'desktop') {
                         $sid = (string) ($frame->header['session_id'] ?? '');
                         if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                             $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                            $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
+                            if ($liveVideoStreamer !== null && !$liveVideoStreamer->isHealthy() && $storedProf instanceof StreamProfile) {
+                                $liveVideoStreamer->restart($storedProf);
+                            }
                         }
                     } elseif ($op === 'stream_close') {
                         $sid = (string) ($frame->header['session_id'] ?? '');
@@ -1755,6 +1805,7 @@ if ($cmd === 'desktop') {
                         if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
                             $liveVideoStreamer->stop();
                         }
+                        $desktopBridge?->broadcastDesktopStatus();
                         if ($activeStreamSessions === [] && !$viewerBridge->isConnected() && $updateWatcher->hasPendingUpdate()) {
                             $pending = $updateWatcher->pendingUpdate() ?? [];
                             $loop->addTimer(1.0, static function () use ($triggerUpdateRestart, $pending): void {
@@ -1762,11 +1813,15 @@ if ($cmd === 'desktop') {
                             });
                         }
                     } elseif ($op === 'stream_status') {
+                        $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
+
                         return new Frame([
                             ...$reply->header,
                             'capture_source' => $captureSource,
                             'ffmpeg_available' => $captureSource !== 'synthetic',
-                            'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                            'stream_running' => $liveVideoStreamer?->isHealthy() ?? false,
+                            'stream_last_error' => $liveVideoStreamer?->lastError() ?? '',
+                            'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$captureSource}",
                         ], $reply->payload);
                     }
 
