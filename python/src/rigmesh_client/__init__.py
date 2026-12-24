@@ -188,6 +188,41 @@ class RigmeshClient:
     def stream_close(self, session_id: str) -> dict[str, Any]:
         return self.request("stream-close", {"session_id": session_id}).header
 
+    def capabilities(self) -> dict[str, Any]:
+        return self.request("capabilities").header
+
+    def delegate(
+        self,
+        workload_id: str,
+        payload: bytes,
+        capability_requirement: dict[str, Any] | None = None,
+        prefer_higher_score: bool = False,
+        local_fallback: Callable[[bytes], bytes] | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Delegate a capability-constrained workload to a capable rigmesh peer.
+
+        Only runs local_fallback if explicitly supplied AND allow_degraded_local_fallback
+        is enabled on capability_requirement (never masks a hard capability miss).
+        """
+        params: dict[str, Any] = {
+            "workload_id": workload_id,
+            "prefer_higher_score": prefer_higher_score,
+        }
+        if capability_requirement is not None:
+            params["capability_requirement"] = capability_requirement
+        allow_degraded = bool((capability_requirement or {}).get("allow_degraded_local_fallback", False))
+        try:
+            reply = self.request("delegate", params, payload)
+            return reply.payload, dict(reply.header)
+        except (OSError, ValueError, RuntimeError, PermissionError) as exc:
+            if local_fallback is not None and allow_degraded:
+                return local_fallback(payload), {
+                    "ok": True,
+                    "executed_on": "degraded-local-fallback",
+                    "error": str(exc),
+                }
+            raise
+
     def run_with_fallback(
         self,
         workload_id: str,

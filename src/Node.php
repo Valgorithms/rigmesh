@@ -27,12 +27,16 @@ use Valgorithms\Rigmesh\Peripherals\FocusRouter;
 use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
 use Valgorithms\Rigmesh\Peripherals\PeripheralServer;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
+use Valgorithms\Rigmesh\Placement\CapabilityDelegationPlanner;
+use Valgorithms\Rigmesh\Placement\CapabilityMatcher;
 use Valgorithms\Rigmesh\Placement\MigrationPlanner;
 use Valgorithms\Rigmesh\Placement\PlacementEngine;
+use Valgorithms\Rigmesh\Protocol\Dto\CapabilityRequirement;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
 use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
 use Valgorithms\Rigmesh\Protocol\Dto\GuestSessionDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
+use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
 use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
 use Valgorithms\Rigmesh\Protocol\Dto\RamPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\StoragePoolDescriptor;
@@ -94,6 +98,11 @@ final class Node
     public readonly MigrationPlanner $migration;
     public readonly SignalController $signals;
     public readonly GuestSessionManager $guestSessions;
+    public readonly PeerCapabilityDirectory $peerDirectory;
+    public readonly CapabilityDelegationPlanner $delegationPlanner;
+    private readonly CapabilityMatcher $capabilityMatcher;
+    /** @var list<string> */
+    private array $localFeatures = [];
 
     private bool $stopped = false;
     private ?TcpTransportServer $networkServer = null;
@@ -114,6 +123,7 @@ final class Node
 
     /**
      * @param array<string, string> $componentVersions map of owner/repo => installed SemVer
+     * @param list<string>|null $localFeatures
      */
     public function __construct(
         private readonly EnvDoctor $doctor,
@@ -142,6 +152,9 @@ final class Node
         ?PeripheralServer $peripheralServer = null,
         private readonly ?CaptureEncoderInterface $streamEncoder = null,
         ?StreamServer $streamServer = null,
+        ?PeerCapabilityDirectory $peerDirectory = null,
+        ?CapabilityDelegationPlanner $delegationPlanner = null,
+        ?array $localFeatures = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -151,6 +164,10 @@ final class Node
         $this->placement = $placement ?? new PlacementEngine();
         $this->migration = $migration ?? new MigrationPlanner();
         $this->guestSessions = $guestSessions ?? new GuestSessionManager();
+        $this->peerDirectory = $peerDirectory ?? new PeerCapabilityDirectory();
+        $this->capabilityMatcher = new CapabilityMatcher();
+        $this->delegationPlanner = $delegationPlanner ?? new CapabilityDelegationPlanner($this->capabilityMatcher);
+        $this->localFeatures = $localFeatures !== null ? array_values($localFeatures) : [];
         $this->focusRouter = $focusRouter;
         $this->peripheralServer = $peripheralServer ?? (
             $peripheralInjector !== null
@@ -222,20 +239,8 @@ final class Node
             throw new RuntimeException('Cannot start network listener: SharePolicy disables network sharing.');
         }
 
-        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler): Frame|PromiseInterface {
-            $peer = $this->trustStore->get($remotePeerId);
-            if ($peer === null) {
-                return new Frame(['error' => 'untrusted peer']);
-            }
-            $decision = $this->policy->authorize($peer, CapabilityScope::Compute, [
-                'workload_id' => (string) ($frame->header['workload_id'] ?? ''),
-            ]);
-            if (!$decision->allowed) {
-                return new Frame(['error' => $decision->reason]);
-            }
-
-            return $workloadHandler($frame, $remotePeerId);
-        };
+        $guarded = fn (Frame $frame, string $remotePeerId): Frame|PromiseInterface =>
+            $this->guardIncomingNetworkFrame($frame, $remotePeerId, $workloadHandler, NetworkScope::Lan, CapabilityScope::Compute);
 
         $server = new TcpTransportServer($this->identity, $this->trustStore, $guarded, $this->loop);
         $addr = $server->listen($uri);
@@ -699,6 +704,44 @@ final class Node
                     }
                     $closed = $this->streamServer->closeSessionDirect((string) ($req->header['session_id'] ?? ''));
                     $conn->end($codec->encode(new Frame(['ok' => true, 'closed' => $closed])));
+                } elseif ($op === 'capabilities') {
+                    $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($conn, $codec): void {
+                        $conn->end($codec->encode(new Frame([
+                            'ok' => true,
+                            'local' => $profile->toArray(),
+                            'peers' => $this->peerDirectory->summary(),
+                        ])));
+                    });
+                } elseif ($op === 'delegate') {
+                    $wid = (string) ($req->header['workload_id'] ?? '');
+                    $rawReq = $req->header['capability_requirement'] ?? null;
+                    $capReq = is_array($rawReq) ? CapabilityRequirement::fromArray($rawReq) : new CapabilityRequirement();
+                    $spec = new WorkloadSpec(id: $wid, capabilityRequirement: $capReq);
+                    $localRunner = $runHandler !== null
+                        ? static fn (string $bytes): string => $runHandler($wid, $bytes)
+                        : null;
+                    $preferScore = (bool) ($req->header['prefer_higher_score'] ?? false);
+                    $this->delegateWorkload($spec, $req->payload, $localRunner, $capReq, null, $preferScore)->then(
+                        static function (array $res) use ($conn, $codec): void {
+                            $header = [
+                                'ok' => $res['ok'],
+                                'executed_on' => $res['executed_on'],
+                                'executed_peer_id' => $res['executed_peer_id'],
+                                'delegated_due_to_local_incapability' => $res['delegated_due_to_local_incapability'],
+                                'local_failed_at_runtime' => $res['local_failed_at_runtime'],
+                                'degraded_local_fallback' => $res['degraded_local_fallback'],
+                                'attempts' => $res['attempts'],
+                                'plan' => $res['plan'],
+                            ];
+                            if (isset($res['error'])) {
+                                $header['error'] = $res['error'];
+                            }
+                            $conn->end($codec->encode(new Frame($header, (string) $res['result'])));
+                        },
+                        static function (Throwable $e) use ($conn, $codec): void {
+                            $conn->end($codec->encode(new Frame(['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        }
+                    );
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -1122,28 +1165,8 @@ final class Node
             throw new RuntimeException('Cannot start UDP listener: SharePolicy disables WAN/network sharing.');
         }
 
-        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler, $requiredScope): Frame|PromiseInterface {
-            $peer = $this->trustStore->get($remotePeerId);
-            if ($peer === null) {
-                return new Frame(['error' => 'untrusted peer']);
-            }
-            $context = [
-                'network_scope' => NetworkScope::WanDirect,
-                'active_guest_count' => count($this->guestSessions->activeSessions()),
-            ];
-            if (isset($frame->header['workload_id'])) {
-                $context['workload_id'] = (string) $frame->header['workload_id'];
-            }
-            if (isset($frame->header['application_id'])) {
-                $context['application_id'] = (string) $frame->header['application_id'];
-            }
-            $decision = $this->policy->authorize($peer, $requiredScope, $context);
-            if (!$decision->allowed) {
-                return new Frame(['error' => $decision->reason]);
-            }
-
-            return $workloadHandler($frame, $remotePeerId);
-        };
+        $guarded = fn (Frame $frame, string $remotePeerId): Frame|PromiseInterface =>
+            $this->guardIncomingNetworkFrame($frame, $remotePeerId, $workloadHandler, NetworkScope::WanDirect, $requiredScope);
 
         $server = new UdpTransportServer(
             identity: $this->identity,
@@ -1188,33 +1211,384 @@ final class Node
             throw new RuntimeException('Cannot connect to blind relay: SharePolicy disables WAN/network sharing.');
         }
 
-        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler, $requiredScope): Frame|PromiseInterface {
-            $peer = $this->trustStore->get($remotePeerId);
-            if ($peer === null) {
-                return new Frame(['error' => 'untrusted peer']);
-            }
-            $context = [
-                'network_scope' => NetworkScope::WanRelayed,
-                'active_guest_count' => count($this->guestSessions->activeSessions()),
-            ];
-            if (isset($frame->header['workload_id'])) {
-                $context['workload_id'] = (string) $frame->header['workload_id'];
-            }
-            if (isset($frame->header['application_id'])) {
-                $context['application_id'] = (string) $frame->header['application_id'];
-            }
-            $decision = $this->policy->authorize($peer, $requiredScope, $context);
-            if (!$decision->allowed) {
-                return new Frame(['error' => $decision->reason]);
-            }
-
-            return $workloadHandler($frame, $remotePeerId);
-        };
+        $guarded = fn (Frame $frame, string $remotePeerId): Frame|PromiseInterface =>
+            $this->guardIncomingNetworkFrame($frame, $remotePeerId, $workloadHandler, NetworkScope::WanRelayed, $requiredScope);
 
         $endpoint = new RelayPeerEndpoint($relayUri, $this->identity, $this->trustStore, $guarded, 5.0, $this->loop);
         $this->relayEndpoint = $endpoint;
 
         return $endpoint->connect($candidates);
+    }
+
+    public function addLocalFeature(string $feature): void
+    {
+        $norm = CapabilityRequirement::normalizeToken($feature);
+        if ($norm === '') {
+            return;
+        }
+        foreach ($this->localFeatures as $existing) {
+            if (CapabilityRequirement::normalizeToken($existing) === $norm) {
+                return;
+            }
+        }
+        $this->localFeatures[] = $norm;
+    }
+
+    /**
+     * @param list<string> $features
+     */
+    public function setLocalFeatures(array $features): void
+    {
+        $this->localFeatures = [];
+        foreach ($features as $feature) {
+            $this->addLocalFeature($feature);
+        }
+    }
+
+    /**
+     * Build a sanitized NodeCapabilityProfile representing this node's hardware and advertised features.
+     *
+     * @return PromiseInterface<NodeCapabilityProfile>
+     */
+    public function localCapabilityProfile(): PromiseInterface
+    {
+        return $this->hardware->discoverAll()->then(fn (array $devices): NodeCapabilityProfile => new NodeCapabilityProfile(
+            peerId: $this->identity->peerId,
+            label: 'local',
+            osEnv: $this->osEnv,
+            devices: $devices,
+            features: array_values($this->localFeatures),
+            offeredScopes: array_values($this->policy->enabledScopes),
+            healthy: !$this->stopped && !$this->policy->isEmergencyStopped(),
+            isLocal: true,
+            estimatedRttMs: 0.0,
+            provenance: $this->provenance,
+        ));
+    }
+
+    /**
+     * Delegate a capability-constrained workload locally when capable or across ranked capable
+     * trusted peers with deterministic multi-peer runtime failover.
+     *
+     * @param (callable(string): string)|null $localRunner
+     * @return PromiseInterface<array<string, mixed>>
+     */
+    public function delegateWorkload(
+        WorkloadSpec $spec,
+        string $payload,
+        ?callable $localRunner = null,
+        ?CapabilityRequirement $requirement = null,
+        ?NodeCapabilityProfile $localProfileOverride = null,
+        bool $preferHigherCapabilityScore = false,
+        ?float $nowSeconds = null,
+    ): PromiseInterface {
+        $now = $nowSeconds ?? microtime(true);
+        $req = $requirement ?? $spec->capabilityRequirement ?? new CapabilityRequirement();
+        $effectiveSpec = $spec->capabilityRequirement === $req
+            ? $spec
+            : new WorkloadSpec(
+                id: $spec->id,
+                version: $spec->version,
+                inputCodec: $spec->inputCodec,
+                outputCodec: $spec->outputCodec,
+                maxP95Ms: $spec->maxP95Ms,
+                maxMissRate: $spec->maxMissRate,
+                stateful: $spec->stateful,
+                requiresLocalFallback: $spec->requiresLocalFallback,
+                accuracyTolerance: $spec->accuracyTolerance,
+                capabilityRequirement: $req,
+            );
+
+        $localPromise = $localProfileOverride !== null
+            ? resolve($localProfileOverride)
+            : $this->localCapabilityProfile();
+
+        return $localPromise->then(function (NodeCapabilityProfile $localProfile) use (
+            $effectiveSpec,
+            $payload,
+            $localRunner,
+            $req,
+            $preferHigherCapabilityScore,
+            $now
+        ): PromiseInterface {
+            $excluded = $this->peerDirectory->excludedPeerIds($now);
+            $trustedRemotes = [];
+            foreach ($this->peerDirectory->profiles() as $profile) {
+                if (!$this->trustStore->isTrusted($profile->peerId)) {
+                    $excluded[] = $profile->peerId;
+                }
+                $trustedRemotes[] = $profile;
+            }
+            $excluded = array_values(array_unique($excluded));
+
+            $plan = $this->delegationPlanner->plan(
+                spec: $effectiveSpec,
+                localProfile: $localProfile,
+                remoteProfiles: $trustedRemotes,
+                excludedPeerIds: $excluded,
+                localFailedAtRuntime: false,
+                requiredScope: CapabilityScope::Compute,
+                preferHigherCapabilityScore: $preferHigherCapabilityScore,
+            );
+
+            $attempts = [];
+            $localFailed = false;
+            $activePlan = $plan;
+
+            if ($plan->executeLocally && !$plan->degradedLocalFallback && $localRunner !== null) {
+                try {
+                    $out = $localRunner($payload);
+                    $attempts[] = [
+                        'peer_id' => $localProfile->peerId,
+                        'target' => 'local',
+                        'ok' => true,
+                    ];
+
+                    return resolve([
+                        'ok' => true,
+                        'result' => $out,
+                        'executed_on' => 'local',
+                        'executed_peer_id' => $localProfile->peerId,
+                        'delegated_due_to_local_incapability' => false,
+                        'local_failed_at_runtime' => false,
+                        'degraded_local_fallback' => false,
+                        'attempts' => $attempts,
+                        'plan' => $plan->toArray(),
+                    ]);
+                } catch (Throwable $e) {
+                    $localFailed = true;
+                    $attempts[] = [
+                        'peer_id' => $localProfile->peerId,
+                        'target' => 'local',
+                        'ok' => false,
+                        'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                    ];
+                    $activePlan = $this->delegationPlanner->plan(
+                        spec: $effectiveSpec,
+                        localProfile: $localProfile,
+                        remoteProfiles: $trustedRemotes,
+                        excludedPeerIds: $excluded,
+                        localFailedAtRuntime: true,
+                        requiredScope: CapabilityScope::Compute,
+                        preferHigherCapabilityScore: $preferHigherCapabilityScore,
+                    );
+                }
+            }
+
+            $targets = $activePlan->rankedPeerIds;
+            $tryNext = function (int $idx) use (
+                &$tryNext,
+                &$attempts,
+                $targets,
+                $effectiveSpec,
+                $req,
+                $payload,
+                $localRunner,
+                $localProfile,
+                $plan,
+                $activePlan,
+                $localFailed,
+                $now
+            ): PromiseInterface {
+                if ($idx >= count($targets)) {
+                    if ($req->allowDegradedLocalFallback && $localRunner !== null && !$localFailed) {
+                        try {
+                            $out = $localRunner($payload);
+                            $attempts[] = [
+                                'peer_id' => $localProfile->peerId,
+                                'target' => 'degraded-local-fallback',
+                                'ok' => true,
+                            ];
+
+                            return resolve([
+                                'ok' => true,
+                                'result' => $out,
+                                'executed_on' => 'degraded-local-fallback',
+                                'executed_peer_id' => $localProfile->peerId,
+                                'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
+                                'local_failed_at_runtime' => false,
+                                'degraded_local_fallback' => true,
+                                'attempts' => $attempts,
+                                'plan' => $activePlan->toArray(),
+                            ]);
+                        } catch (Throwable $e) {
+                            $attempts[] = [
+                                'peer_id' => $localProfile->peerId,
+                                'target' => 'degraded-local-fallback',
+                                'ok' => false,
+                                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                            ];
+                        }
+                    }
+
+                    return resolve([
+                        'ok' => false,
+                        'result' => '',
+                        'executed_on' => 'none',
+                        'executed_peer_id' => null,
+                        'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
+                        'local_failed_at_runtime' => $localFailed,
+                        'degraded_local_fallback' => false,
+                        'error' => PrivacySanitizer::sanitizeString(
+                            $targets === [] ? $activePlan->reason : 'All capable remote peers failed during execution.'
+                        ),
+                        'attempts' => $attempts,
+                        'plan' => $activePlan->toArray(),
+                    ]);
+                }
+
+                $peerId = $targets[$idx];
+                if (!$this->trustStore->isTrusted($peerId)) {
+                    $attempts[] = [
+                        'peer_id' => $peerId,
+                        'target' => 'remote',
+                        'ok' => false,
+                        'error' => 'peer untrusted or revoked',
+                    ];
+
+                    return $tryNext($idx + 1);
+                }
+
+                $transport = $this->peerDirectory->transportFor($peerId);
+                if ($transport === null) {
+                    $attempts[] = [
+                        'peer_id' => $peerId,
+                        'target' => 'remote',
+                        'ok' => false,
+                        'error' => 'missing peer transport',
+                    ];
+
+                    return $tryNext($idx + 1);
+                }
+
+                $header = [
+                    'op' => 'run',
+                    'workload_id' => $effectiveSpec->id,
+                ];
+                if (!$req->isEmpty()) {
+                    $header['capability_requirement'] = $req->toArray();
+                }
+
+                return $transport->sendFrame(new Frame($header, $payload))->then(
+                    function (Frame $reply) use (
+                        &$attempts,
+                        $tryNext,
+                        $idx,
+                        $peerId,
+                        $plan,
+                        $activePlan,
+                        $localFailed,
+                        $now
+                    ): PromiseInterface {
+                        if (isset($reply->header['error'])) {
+                            $err = PrivacySanitizer::sanitizeString((string) $reply->header['error']);
+                            $attempts[] = [
+                                'peer_id' => $peerId,
+                                'target' => 'remote',
+                                'ok' => false,
+                                'error' => $err,
+                            ];
+                            $this->peerDirectory->markPeerFailure($peerId, 30.0, $now);
+
+                            return $tryNext($idx + 1);
+                        }
+
+                        $this->peerDirectory->clearPeerCooldown($peerId);
+                        $attempts[] = [
+                            'peer_id' => $peerId,
+                            'target' => 'remote',
+                            'ok' => true,
+                        ];
+
+                        return resolve([
+                            'ok' => true,
+                            'result' => $reply->payload,
+                            'executed_on' => 'remote',
+                            'executed_peer_id' => $peerId,
+                            'delegated_due_to_local_incapability' => $plan->delegatedDueToLocalIncapability,
+                            'local_failed_at_runtime' => $localFailed,
+                            'degraded_local_fallback' => false,
+                            'attempts' => $attempts,
+                            'plan' => $activePlan->toArray(),
+                        ]);
+                    },
+                    function (Throwable $e) use (&$attempts, $tryNext, $idx, $peerId, $now): PromiseInterface {
+                        $attempts[] = [
+                            'peer_id' => $peerId,
+                            'target' => 'remote',
+                            'ok' => false,
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                        ];
+                        $this->peerDirectory->markPeerFailure($peerId, 30.0, $now);
+
+                        return $tryNext($idx + 1);
+                    }
+                );
+            };
+
+            return $tryNext(0);
+        });
+    }
+
+    /**
+     * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $workloadHandler
+     * @return Frame|PromiseInterface<Frame>
+     */
+    private function guardIncomingNetworkFrame(
+        Frame $frame,
+        string $remotePeerId,
+        callable $workloadHandler,
+        NetworkScope $networkScope,
+        CapabilityScope $requiredScope,
+    ): Frame|PromiseInterface {
+        $peer = $this->trustStore->get($remotePeerId);
+        if ($peer === null) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+
+        $op = (string) ($frame->header['op'] ?? '');
+        $effectiveScope = $op === 'capabilities' ? CapabilityScope::Observe : $requiredScope;
+        $context = [
+            'network_scope' => $networkScope,
+            'active_guest_count' => count($this->guestSessions->activeSessions()),
+        ];
+        if (isset($frame->header['workload_id'])) {
+            $context['workload_id'] = (string) $frame->header['workload_id'];
+        }
+        if (isset($frame->header['application_id'])) {
+            $context['application_id'] = (string) $frame->header['application_id'];
+        }
+        $decision = $this->policy->authorize($peer, $effectiveScope, $context);
+        if (!$decision->allowed) {
+            return new Frame(['error' => $decision->reason]);
+        }
+
+        if ($op === 'capabilities') {
+            return $this->localCapabilityProfile()->then(
+                static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
+            );
+        }
+
+        if ($op === 'run' && isset($frame->header['capability_requirement']) && is_array($frame->header['capability_requirement'])) {
+            $req = CapabilityRequirement::fromArray($frame->header['capability_requirement']);
+            if (!$req->isEmpty()) {
+                return $this->localCapabilityProfile()->then(
+                    function (NodeCapabilityProfile $profile) use ($req, $workloadHandler, $frame, $remotePeerId): Frame|PromiseInterface {
+                        $match = $this->capabilityMatcher->evaluate($profile, $req, CapabilityScope::Compute);
+                        if (!$match->capable) {
+                            return new Frame([
+                                'error' => 'capability_unsupported',
+                                'missing_requirements' => $match->missingRequirements,
+                            ]);
+                        }
+
+                        return $workloadHandler($frame, $remotePeerId);
+                    }
+                );
+            }
+        }
+
+        return $workloadHandler($frame, $remotePeerId);
     }
 
     public function startPeripheralNetworkListener(string $uri = '127.0.0.1:0'): string

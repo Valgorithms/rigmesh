@@ -20,6 +20,7 @@ use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Env\Updater\ReleaseFetcherInterface;
 use Valgorithms\Rigmesh\Hardware\Backend\LoopbackWorkerClient;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
+use Valgorithms\Rigmesh\Hardware\BackendInterface;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
@@ -30,8 +31,10 @@ use Valgorithms\Rigmesh\Peripherals\Model\ScreenNode;
 use Valgorithms\Rigmesh\Peripherals\PeripheralClient;
 use Valgorithms\Rigmesh\Peripherals\PeripheralServer;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
+use Valgorithms\Rigmesh\Protocol\Dto\CapabilityRequirement;
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
 use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
+use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
 use Valgorithms\Rigmesh\Protocol\Dto\ReleaseInfo;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
@@ -1620,6 +1623,408 @@ PY;
             $afterStream = $r;
         });
         self::assertSame(0, $afterStream['data']['server']['active_sessions']);
+    }
+
+    public function testCapabilityAwareDelegationAndMultiPeerFailover(): void
+    {
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $makeRegistry = static fn (DeviceInfo $device): HardwareRegistry => new HardwareRegistry([
+            new class ($device) implements BackendInterface {
+                public function __construct(private readonly DeviceInfo $device)
+                {
+                }
+
+                public function name(): string
+                {
+                    return 'stub:' . $this->device->id;
+                }
+
+                public function discover(): PromiseInterface
+                {
+                    return resolve([$this->device]);
+                }
+            },
+        ]);
+
+        $callerId = DeviceIdentity::generate();
+        $amdId = DeviceIdentity::generate();
+        $rtxPrimaryId = DeviceIdentity::generate();
+        $rtxBackupId = DeviceIdentity::generate();
+
+        $callerTrust = new TrustStore();
+        $callerTrust->trust($amdId->publicKey, 'amd-peer', [CapabilityScope::Observe, CapabilityScope::Compute]);
+        $callerTrust->trust($rtxPrimaryId->publicKey, 'rtx-primary', [CapabilityScope::Observe, CapabilityScope::Compute]);
+        $callerTrust->trust($rtxBackupId->publicKey, 'rtx-backup', [CapabilityScope::Observe, CapabilityScope::Compute]);
+
+        $workerTrust = new TrustStore();
+        $workerTrust->trust($callerId->publicKey, 'intel-caller', [CapabilityScope::Observe, CapabilityScope::Compute]);
+
+        $workerPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Compute],
+        );
+
+        $caller = new Node(
+            doctor: $doctor,
+            hardware: $makeRegistry(new DeviceInfo('igpu.0', DeviceKind::Igpu, 'Intel Iris Xe', 'vulkan', 'Intel', null, 4_294_967_296, Provenance::Simulated, OsEnvironment::Windows)),
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            provenance: Provenance::Simulated,
+            identity: $callerId,
+            trustStore: $callerTrust,
+            localFeatures: ['hevc_qsv'],
+        );
+
+        $amdNode = new Node(
+            doctor: $doctor,
+            hardware: $makeRegistry(new DeviceInfo('dgpu.amd', DeviceKind::Dgpu, 'Radeon RX 7900 XTX', 'vulkan', 'AMD', null, 25_769_803_776, Provenance::Simulated, OsEnvironment::LinuxNative)),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $amdId,
+            trustStore: $workerTrust,
+            policy: $workerPolicy,
+            localFeatures: ['av1_amf', 'hevc_amf'],
+        );
+
+        $rtxPrimaryNode = new Node(
+            doctor: $doctor,
+            hardware: $makeRegistry(new DeviceInfo('dgpu.4090', DeviceKind::Dgpu, 'GeForce RTX 4090', 'cuda', 'NVIDIA', null, 25_769_803_776, Provenance::Simulated, OsEnvironment::Windows)),
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            provenance: Provenance::Simulated,
+            identity: $rtxPrimaryId,
+            trustStore: $workerTrust,
+            policy: $workerPolicy,
+            localFeatures: ['av1_nvenc', 'hevc_nvenc'],
+        );
+
+        $rtxBackupNode = new Node(
+            doctor: $doctor,
+            hardware: $makeRegistry(new DeviceInfo('dgpu.4070', DeviceKind::Dgpu, 'GeForce RTX 4070', 'cuda', 'NVIDIA', null, 12_884_901_888, Provenance::Simulated, OsEnvironment::Windows)),
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            provenance: Provenance::Simulated,
+            identity: $rtxBackupId,
+            trustStore: $workerTrust,
+            policy: $workerPolicy,
+            localFeatures: ['av1_nvenc', 'hevc_nvenc'],
+        );
+
+        $rtxPrimaryShouldFail = false;
+        $amdUri = $amdNode->startNetworkListener(
+            static fn (Frame $req, string $peerId): Frame => new Frame(['ok' => true], 'amd:' . $req->payload),
+            '127.0.0.1:0',
+        );
+        $rtxPrimaryUri = $rtxPrimaryNode->startNetworkListener(
+            static function (Frame $req, string $peerId) use (&$rtxPrimaryShouldFail): Frame {
+                if ($rtxPrimaryShouldFail) {
+                    return new Frame(['error' => 'gpu_device_lost']);
+                }
+
+                return new Frame(['ok' => true], 'rtx4090:' . $req->payload);
+            },
+            '127.0.0.1:0',
+        );
+        $rtxBackupUri = $rtxBackupNode->startNetworkListener(
+            static fn (Frame $req, string $peerId): Frame => new Frame(['ok' => true], 'rtx4070:' . $req->payload),
+            '127.0.0.1:0',
+        );
+
+        $amdTransport = new TcpTransportClient($amdUri, $callerId, $callerTrust, 3.0, $loop);
+        $rtxPrimaryTransport = new TcpTransportClient($rtxPrimaryUri, $callerId, $callerTrust, 3.0, $loop);
+        $rtxBackupTransport = new TcpTransportClient($rtxBackupUri, $callerId, $callerTrust, 3.0, $loop);
+
+        $caller->peerDirectory->registerPeer(
+            new NodeCapabilityProfile(
+                peerId: $amdId->peerId,
+                label: 'amd-peer',
+                osEnv: OsEnvironment::LinuxNative,
+                devices: [new DeviceInfo('dgpu.amd', DeviceKind::Dgpu, 'Radeon RX 7900 XTX', 'vulkan', 'AMD', null, 25_769_803_776, Provenance::Simulated, OsEnvironment::LinuxNative)],
+                features: ['av1_amf', 'hevc_amf'],
+                offeredScopes: [CapabilityScope::Observe, CapabilityScope::Compute],
+                estimatedRttMs: 1.0,
+                provenance: Provenance::Simulated,
+            ),
+            $amdTransport,
+        );
+        // Seed stale profile for primary RTX 4090; Scenario 5a refreshes it live over encrypted TCP.
+        $caller->peerDirectory->registerPeer(
+            new NodeCapabilityProfile(
+                peerId: $rtxPrimaryId->peerId,
+                label: 'rtx-primary-stale',
+                osEnv: OsEnvironment::Unknown,
+                devices: [],
+                features: [],
+                offeredScopes: [CapabilityScope::Observe, CapabilityScope::Compute],
+                estimatedRttMs: 2.0,
+                provenance: Provenance::Untested,
+            ),
+            $rtxPrimaryTransport,
+        );
+        $caller->peerDirectory->registerPeer(
+            new NodeCapabilityProfile(
+                peerId: $rtxBackupId->peerId,
+                label: 'rtx-backup',
+                osEnv: OsEnvironment::Windows,
+                devices: [new DeviceInfo('dgpu.4070', DeviceKind::Dgpu, 'GeForce RTX 4070', 'cuda', 'NVIDIA', null, 12_884_901_888, Provenance::Simulated, OsEnvironment::Windows)],
+                features: ['av1_nvenc', 'hevc_nvenc'],
+                offeredScopes: [CapabilityScope::Observe, CapabilityScope::Compute],
+                estimatedRttMs: 8.0,
+                provenance: Provenance::Simulated,
+            ),
+            $rtxBackupTransport,
+        );
+
+        $av1Spec = new WorkloadSpec(
+            id: 'encode.av1',
+            capabilityRequirement: new CapabilityRequirement(
+                requiredVendors: ['nvidia'],
+                requiredFeatures: ['av1_nvenc'],
+            ),
+        );
+        $hevcSpec = new WorkloadSpec(
+            id: 'encode.hevc',
+            capabilityRequirement: new CapabilityRequirement(
+                requiredFeatures: ['hevc_nvenc'],
+            ),
+        );
+        $metalSpec = new WorkloadSpec(
+            id: 'render.metal',
+            capabilityRequirement: new CapabilityRequirement(
+                requiredVendors: ['apple'],
+                requiredFeatures: ['metal'],
+            ),
+        );
+        $metalDegradedSpec = new WorkloadSpec(
+            id: 'render.metal_degraded',
+            capabilityRequirement: new CapabilityRequirement(
+                requiredVendors: ['apple'],
+                requiredFeatures: ['metal'],
+                allowDegradedLocalFallback: true,
+            ),
+        );
+
+        $refreshedProfile = null;
+        $serverRejectError = null;
+        $res1 = null;
+        $res2 = null;
+        $excludedAfterFail = [];
+        $res3 = null;
+        $res4Hard = null;
+        $res4Degraded = null;
+        $asyncError = null;
+
+        try {
+            $caller->peerDirectory->refreshPeerCapabilities($rtxPrimaryId->peerId)
+                ->then(static function (NodeCapabilityProfile $profile) use (&$refreshedProfile, &$serverRejectError, $caller, $rtxPrimaryId, $amdTransport, $metalSpec): PromiseInterface {
+                    $refreshedProfile = $profile;
+                    // Re-apply deterministic RTT ordering after verifying live refresh contents
+                    $caller->peerDirectory->updatePeerProfile(new NodeCapabilityProfile(
+                        peerId: $profile->peerId,
+                        label: $profile->label,
+                        osEnv: $profile->osEnv,
+                        devices: $profile->devices,
+                        features: $profile->features,
+                        offeredScopes: $profile->offeredScopes,
+                        healthy: $profile->healthy,
+                        isLocal: false,
+                        estimatedRttMs: 2.0,
+                        availableRamBytes: $profile->availableRamBytes,
+                        provenance: $profile->provenance,
+                    ));
+
+                    return $amdTransport->sendFrame(new Frame([
+                        'op' => 'run',
+                        'workload_id' => $metalSpec->id,
+                        'capability_requirement' => $metalSpec->capabilityRequirement->toArray(),
+                    ], 'probe'))->then(
+                        static fn (Frame $unexpected): PromiseInterface => \React\Promise\reject(new RuntimeException('Expected capability_unsupported rejection from AMD node.')),
+                        static function (\Throwable $e) use (&$serverRejectError): PromiseInterface {
+                            $serverRejectError = $e;
+
+                            return resolve(null);
+                        },
+                    );
+                })
+                ->then(static function () use ($caller, $av1Spec): PromiseInterface {
+                    // Scenario 1: local Intel lacks av1_nvenc -> skips AMD, delegates to RTX 4090
+                    return $caller->delegateWorkload($av1Spec, 'f1', static fn (string $p): string => 'local:' . $p);
+                })
+                ->then(static function (array $r) use (&$res1, &$rtxPrimaryShouldFail, $caller, $av1Spec): PromiseInterface {
+                    $res1 = $r;
+                    // Scenario 2: primary RTX 4090 fails at runtime -> auto failover to backup RTX 4070 + cooldown
+                    $rtxPrimaryShouldFail = true;
+
+                    return $caller->delegateWorkload($av1Spec, 'f2', static fn (string $p): string => 'local:' . $p);
+                })
+                ->then(static function (array $r) use (&$res2, &$excludedAfterFail, &$rtxPrimaryShouldFail, $caller, $rtxPrimaryId, $hevcSpec): PromiseInterface {
+                    $res2 = $r;
+                    $excludedAfterFail = $caller->peerDirectory->excludedPeerIds();
+                    $caller->peerDirectory->clearPeerCooldown($rtxPrimaryId->peerId);
+                    $rtxPrimaryShouldFail = false;
+
+                    // Scenario 3: local becomes capable (hevc_nvenc) but throws at runtime -> failover to remote
+                    $caller->addLocalFeature('hevc_nvenc');
+
+                    return $caller->delegateWorkload(
+                        $hevcSpec,
+                        'f3',
+                        static function (string $p): string {
+                            throw new RuntimeException('local encoder crashed');
+                        },
+                    );
+                })
+                ->then(static function (array $r) use (&$res3, $caller, $metalSpec): PromiseInterface {
+                    $res3 = $r;
+
+                    // Scenario 4a: unavailable hard requirement (apple + metal) -> honest failure
+                    return $caller->delegateWorkload($metalSpec, 'f4', static fn (string $p): string => 'local:' . $p);
+                })
+                ->then(static function (array $r) use (&$res4Hard, $caller, $metalDegradedSpec): PromiseInterface {
+                    $res4Hard = $r;
+
+                    // Scenario 4b: allowDegradedLocalFallback=true -> explicit degraded local fallback
+                    return $caller->delegateWorkload($metalDegradedSpec, 'f5', static fn (string $p): string => 'degraded:' . $p);
+                })
+                ->then(
+                    static function (array $r) use (&$res4Degraded, $loop): void {
+                        $res4Degraded = $r;
+                        $loop->stop();
+                    },
+                    static function (\Throwable $e) use (&$asyncError, $loop): void {
+                        $asyncError = $e;
+                        $loop->stop();
+                    }
+                );
+
+            $loop->addTimer(5.0, static function () use ($loop): void {
+                $loop->stop();
+            });
+            $loop->run();
+
+            self::assertNull($asyncError, $asyncError?->getMessage() ?? '');
+
+            self::assertInstanceOf(NodeCapabilityProfile::class, $refreshedProfile);
+            self::assertSame($rtxPrimaryId->peerId, $refreshedProfile->peerId);
+            self::assertContains('av1_nvenc', $refreshedProfile->allFeatures());
+            self::assertSame('NVIDIA', $refreshedProfile->devices[0]->vendor ?? null);
+
+            self::assertInstanceOf(RuntimeException::class, $serverRejectError);
+            self::assertSame('capability_unsupported', $serverRejectError->getMessage());
+
+            self::assertTrue($res1['ok']);
+            self::assertSame('remote', $res1['executed_on']);
+            self::assertSame($rtxPrimaryId->peerId, $res1['executed_peer_id']);
+            self::assertTrue($res1['delegated_due_to_local_incapability']);
+            self::assertSame('rtx4090:f1', $res1['result']);
+
+            self::assertTrue($res2['ok']);
+            self::assertSame('remote', $res2['executed_on']);
+            self::assertSame($rtxBackupId->peerId, $res2['executed_peer_id']);
+            self::assertSame('rtx4070:f2', $res2['result']);
+            self::assertCount(2, $res2['attempts']);
+            self::assertFalse($res2['attempts'][0]['ok']);
+            self::assertSame($rtxPrimaryId->peerId, $res2['attempts'][0]['peer_id']);
+            self::assertTrue($res2['attempts'][1]['ok']);
+            self::assertContains($rtxPrimaryId->peerId, $excludedAfterFail);
+
+            self::assertTrue($res3['ok']);
+            self::assertSame('remote', $res3['executed_on']);
+            self::assertTrue($res3['local_failed_at_runtime']);
+            self::assertFalse($res3['delegated_due_to_local_incapability']);
+            self::assertSame($rtxPrimaryId->peerId, $res3['executed_peer_id']);
+            self::assertSame('rtx4090:f3', $res3['result']);
+
+            self::assertFalse($res4Hard['ok']);
+            self::assertSame('none', $res4Hard['executed_on']);
+            self::assertNotEmpty($res4Hard['plan']['local_evaluation']['missing_requirements'] ?? []);
+
+            self::assertTrue($res4Degraded['ok']);
+            self::assertSame('degraded-local-fallback', $res4Degraded['executed_on']);
+            self::assertTrue($res4Degraded['degraded_local_fallback']);
+            self::assertSame('degraded:f5', $res4Degraded['result']);
+
+            // Scenario 5b: Python RigmeshClient capabilities() + delegate() round-trip via local IPC
+            $python = self::findPython();
+            if ($python !== null) {
+                $token = bin2hex(random_bytes(16));
+                $ipcAddr = $caller->startLocalIpcServer($token, '127.0.0.1:0', static fn (string $wid, string $p): string => 'local:' . $p);
+                $port = (int) parse_url($ipcAddr, PHP_URL_PORT);
+                $clientPy = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+
+                $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=3.0)
+caps = c.capabilities()
+res, meta = c.delegate("encode.av1", b"py-frame", {"required_vendors": ["nvidia"], "required_features": ["av1_nvenc"]})
+hard_failed = False
+try:
+    c.delegate("render.metal", b"x", {"required_vendors": ["apple"], "required_features": ["metal"]})
+except RuntimeError:
+    hard_failed = True
+deg_res, deg_meta = c.delegate("render.metal_degraded", b"py-deg", {"required_vendors": ["apple"], "required_features": ["metal"], "allow_degraded_local_fallback": True})
+print(json.dumps({
+    "peer_count": caps["peers"]["peer_count"],
+    "local_features": caps["local"]["features"],
+    "res": res.decode("utf-8"),
+    "executed_on": meta["executed_on"],
+    "executed_peer_id": meta["executed_peer_id"],
+    "hard_failed": hard_failed,
+    "deg_res": deg_res.decode("utf-8"),
+    "deg_on": deg_meta["executed_on"],
+}))
+PY;
+
+                $proc = proc_open(
+                    [$python, '-c', $pyCode, $clientPy, (string) $port, $token],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                    $pipes,
+                    dirname(__DIR__),
+                    null,
+                    ['bypass_shell' => true],
+                );
+                self::assertIsResource($proc);
+                fclose($pipes[0]);
+
+                $loop->addTimer(1.0, static function () use ($loop): void {
+                    $loop->stop();
+                });
+                $loop->run();
+
+                $pyOut = trim((string) stream_get_contents($pipes[1]));
+                $pyErr = trim((string) stream_get_contents($pipes[2]));
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $exit = proc_close($proc);
+
+                self::assertSame(0, $exit, "Python delegation IPC failed: {$pyErr}");
+                $decoded = json_decode($pyOut, true);
+                self::assertSame(3, $decoded['peer_count'] ?? null);
+                self::assertContains('hevc_nvenc', $decoded['local_features'] ?? []);
+                self::assertSame('rtx4090:py-frame', $decoded['res'] ?? null);
+                self::assertSame('remote', $decoded['executed_on'] ?? null);
+                self::assertSame($rtxPrimaryId->peerId, $decoded['executed_peer_id'] ?? null);
+                self::assertTrue($decoded['hard_failed'] ?? false);
+                self::assertSame('local:py-deg', $decoded['deg_res'] ?? null);
+                self::assertSame('degraded-local-fallback', $decoded['deg_on'] ?? null);
+            }
+        } finally {
+            $caller->stop();
+            $amdNode->stop();
+            $rtxPrimaryNode->stop();
+            $rtxBackupNode->stop();
+        }
     }
 
     private static function findPython(): ?string

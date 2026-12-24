@@ -242,6 +242,56 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_capability_delegation_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            for _ in range(3):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    payload = conn.recv(p_len) if p_len else b""
+                    op = hdr.get("op")
+                    out_p = b""
+                    if op == "capabilities":
+                        out_h = {"ok": True, "local": {"peer_id": "local", "features": ["hevc_nvenc"]}, "peers": {"peer_count": 1}}
+                    elif op == "delegate":
+                        req = hdr.get("capability_requirement") or {}
+                        if "apple" in (req.get("required_vendors") or []):
+                            out_h = {"ok": False, "error": "no capable peer", "executed_on": "none"}
+                        else:
+                            out_h = {"ok": True, "executed_on": "remote", "executed_peer_id": "peer_rtx"}
+                            out_p = payload.upper()
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), len(out_p)) + hdr_raw + out_p)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            caps = c.capabilities()
+            self.assertEqual(caps["local"]["features"], ["hevc_nvenc"])
+            res, meta = c.delegate("encode.av1", b"frame", {"required_vendors": ["nvidia"], "required_features": ["av1_nvenc"]})
+            self.assertEqual(res, b"FRAME")
+            self.assertEqual(meta["executed_on"], "remote")
+            self.assertEqual(meta["executed_peer_id"], "peer_rtx")
+
+            with self.assertRaises(RuntimeError):
+                c.delegate("metal.op", b"x", {"required_vendors": ["apple"]}, local_fallback=lambda b: b"degraded")
+        finally:
+            srv.close()
+
     def test_peripherals_ipc_ops(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
