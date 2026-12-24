@@ -1,112 +1,139 @@
 {
-    "name": "valgorithms/rigmesh",
-    "description": "OS-agnostic distributed hardware-sharing and remote-control framework built on ReactPHP, DiscordPHP, and modular submodules.",
-    "type": "library",
-    "license": "MIT",
-    "repositories": [
-        {
-            "type": "path",
-            "url": "components/rigmesh-protocol",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-env",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-security",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-placement",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-hardware",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-transport",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-discord",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-bench",
-            "options": {
-                "symlink": false
-            }
-        },
-        {
-            "type": "path",
-            "url": "components/rigmesh-vgpu",
-            "options": {
-                "symlink": false
-            }
-        }
-    ],
-    "require": {
-        "php": "^8.6",
-        "ext-sodium": "*",
-        "monolog/monolog": "^3.0",
-        "react/event-loop": "^1.5",
-        "react/promise": "^3.2",
-        "react/socket": "^1.16",
-        "valgorithms/rigmesh-bench": "@dev",
-        "valgorithms/rigmesh-discord": "@dev",
-        "valgorithms/rigmesh-env": "@dev",
-        "valgorithms/rigmesh-hardware": "@dev",
-        "valgorithms/rigmesh-placement": "@dev",
-        "valgorithms/rigmesh-protocol": "@dev",
-        "valgorithms/rigmesh-security": "@dev",
-        "valgorithms/rigmesh-transport": "@dev",
-        "valgorithms/rigmesh-vgpu": "@dev"
-    },
-    "require-dev": {
-        "phpunit/phpunit": "^12.0 || ^11.5"
-    },
-    "autoload": {
-        "psr-4": {
-            "Valgorithms\\Rigmesh\\": "src/"
-        }
-    },
-    "autoload-dev": {
-        "psr-4": {
-            "Valgorithms\\Rigmesh\\Tests\\": "tests/"
-        }
-    },
-    "bin": [
-        "bin/rigmesh"
-    ],
-    "scripts": {
-        "test": "phpunit"
-    },
-    "config": {
-        "sort-packages": true
-    },
-    "minimum-stability": "dev",
-    "prefer-stable": true
+    "name":  "valgorithms/rigmesh",
+    "description":  "OS-agnostic distributed hardware-sharing and remote-control framework built on ReactPHP, DiscordPHP, and modular submodules.",
+    "type":  "library",
+    "license":  "MIT",
+    "repositories":  [
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-protocol",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-protocol":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-env",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-env":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-security",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-security":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-placement",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-placement":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-hardware",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-hardware":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-transport",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-transport":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-discord",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-discord":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-bench",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-bench":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-vgpu",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-vgpu":  "dev-master"
+                                                          }
+                                         }
+                         }
+                     ],
+    "require":  {
+                    "php":  "^8.6",
+                    "ext-sodium":  "*",
+                    "monolog/monolog":  "^3.0",
+                    "react/event-loop":  "^1.5",
+                    "react/promise":  "^3.2",
+                    "react/socket":  "^1.16",
+                    "valgorithms/rigmesh-bench":  "@dev",
+                    "valgorithms/rigmesh-discord":  "@dev",
+                    "valgorithms/rigmesh-env":  "@dev",
+                    "valgorithms/rigmesh-hardware":  "@dev",
+                    "valgorithms/rigmesh-placement":  "@dev",
+                    "valgorithms/rigmesh-protocol":  "@dev",
+                    "valgorithms/rigmesh-security":  "@dev",
+                    "valgorithms/rigmesh-transport":  "@dev",
+                    "valgorithms/rigmesh-vgpu":  "@dev"
+                },
+    "require-dev":  {
+                        "phpunit/phpunit":  "^12.0 || ^11.5"
+                    },
+    "autoload":  {
+                     "psr-4":  {
+                                   "Valgorithms\\Rigmesh\\":  "src/"
+                               }
+                 },
+    "autoload-dev":  {
+                         "psr-4":  {
+                                       "Valgorithms\\Rigmesh\\Tests\\":  "tests/"
+                                   }
+                     },
+    "bin":  [
+                "bin/rigmesh"
+            ],
+    "scripts":  {
+                    "test":  "phpunit"
+                },
+    "config":  {
+                   "sort-packages":  true
+               },
+    "minimum-stability":  "dev",
+    "prefer-stable":  true
 }
