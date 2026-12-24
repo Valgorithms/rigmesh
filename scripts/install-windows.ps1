@@ -8,7 +8,8 @@ param(
     [int]$UpdateIntervalHours = 0,
     [switch]$IncludeVgpuIcd,
     [switch]$VerifyCapabilities,
-    [switch]$NoShortcuts
+    [switch]$NoShortcuts,
+    [switch]$SkipFfmpeg
 )
 
 $ErrorActionPreference = 'Stop'
@@ -140,6 +141,80 @@ function Ensure-Composer {
     "@ECHO OFF`r`n`"$PhpExe`" `"%~dp0composer.phar`" %*`r`n" | Set-Content -Path $batPath -Encoding ASCII
 }
 
+function Ensure-Ffmpeg {
+    param([Parameter(Mandatory)][string]$TargetDir)
+
+    $candidates = @(
+        (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source,
+        (Join-Path $TargetDir 'ffmpeg.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) {
+            & $candidate -version *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Using existing ffmpeg at $candidate"
+                return $false
+            }
+        }
+    }
+
+    if (-not (Test-Path $TargetDir)) {
+        New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    }
+
+    $assetName = 'ffmpeg-master-latest-win64-gpl.zip'
+    $checksumsUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256'
+    $zipUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$assetName"
+    $tmpRoot = Join-Path $env:TEMP ('rigmesh-ffmpeg-' + [guid]::NewGuid().ToString('N'))
+    $tmpChecksums = Join-Path $tmpRoot 'checksums.sha256'
+    $tmpZip = Join-Path $tmpRoot $assetName
+    $extractDir = Join-Path $tmpRoot 'extract'
+    $targetFfmpeg = Join-Path $TargetDir 'ffmpeg.exe'
+
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+        Write-Host 'Downloading FFmpeg checksums for SHA-256 verification...'
+        Invoke-WebRequest -Uri $checksumsUrl -OutFile $tmpChecksums -UseBasicParsing
+        $expectedHash = ''
+        foreach ($line in (Get-Content -Path $tmpChecksums)) {
+            if ($line -match ('^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($assetName) + '$')) {
+                $expectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+        if (-not $expectedHash) {
+            throw "Could not find SHA-256 checksum for $assetName in checksums.sha256."
+        }
+
+        Write-Host "Downloading $assetName (this may take a minute)..."
+        Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing
+        $actualHash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "FFmpeg SHA-256 verification failed (expected $expectedHash, got $actualHash)."
+        }
+
+        Write-Host 'Verified SHA-256; extracting ffmpeg.exe...'
+        Expand-Archive -Path $tmpZip -DestinationPath $extractDir -Force
+        $foundExe = Get-ChildItem -Path $extractDir -Recurse -Filter 'ffmpeg.exe' | Where-Object { $_.Directory.Name -ieq 'bin' } | Select-Object -First 1
+        if (-not $foundExe) {
+            throw "Extracted archive did not contain bin\\ffmpeg.exe."
+        }
+        Copy-Item -Path $foundExe.FullName -Destination $targetFfmpeg -Force
+        & $targetFfmpeg -version *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installed ffmpeg at $targetFfmpeg failed verification."
+        }
+        Add-UserPathEntry -Entry $TargetDir
+        Write-Host "Installed verified ffmpeg to $targetFfmpeg"
+        return $true
+    } finally {
+        $ProgressPreference = $prevProgress
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpRoot
+    }
+}
+
 Write-Host '=== Rigmesh Windows Installer ==='
 if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
     throw 'git is required on PATH before running install-windows.ps1.'
@@ -147,6 +222,7 @@ if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
 
 $phpExe = Ensure-Php86 -TargetDir $PhpDir
 Ensure-Composer -PhpExe $phpExe -TargetDir $PhpDir
+$installedFfmpeg = if (-not $SkipFfmpeg) { Ensure-Ffmpeg -TargetDir $PhpDir } else { $false }
 
 if (-not (Test-Path (Join-Path $InstallDir '.git'))) {
     $parentDir = Split-Path -Parent $InstallDir
@@ -191,7 +267,10 @@ if (-not $DisableAutoUpdateTask) {
     Write-Host "Registered per-user scheduled task 'RigmeshAutoUpdate' (logon + every $effectiveMinutes minute(s))."
 }
 
-if ($VerifyCapabilities) {
+if ($VerifyCapabilities -or $installedFfmpeg) {
+    if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $PhpDir.TrimEnd('\') })) {
+        $env:Path = "$PhpDir;$env:Path"
+    }
     Write-Host 'Probing and verifying host encoders...'
     Invoke-Checked $phpExe @((Join-Path $InstallDir 'bin\rigmesh'), 'capabilities', '--verify-encoders') | Out-Host
 }

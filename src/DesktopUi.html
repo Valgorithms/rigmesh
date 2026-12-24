@@ -590,7 +590,7 @@
       <div class="host-meta" id="hostMeta">Streams: 0 • Mode: —</div>
       <div class="switch-row">
         <span>Live Input</span>
-        <button id="toggleHidBtn" class="small">Dry-Run</button>
+        <button id="toggleHidBtn" class="small">OFF (Dry-Run)</button>
       </div>
       <button id="emergencyStopBtn" class="danger small">Emergency Stop</button>
     </div>
@@ -967,7 +967,7 @@
       hidBtn.className = 'small success';
       hidBtn.disabled = false;
     } else {
-      hidBtn.textContent = 'Dry-Run';
+      hidBtn.textContent = 'OFF (Dry-Run)';
       hidBtn.className = 'small';
       hidBtn.disabled = false;
     }
@@ -1118,14 +1118,16 @@
   const canvas = $('videoCanvas');
   const ctx = canvas.getContext('2d');
 
-  function showViewerBanner(text) {
+  function showViewerBanner(text, isWarning = false) {
     const el = $('viewerBanner');
     if (!text) {
       el.classList.add('hidden');
       el.textContent = '';
+      el.style.borderColor = '';
     } else {
       el.classList.remove('hidden');
       el.textContent = text;
+      el.style.borderColor = isWarning ? '#fbbf24' : '';
     }
   }
 
@@ -1133,7 +1135,12 @@
     inputMode = mode === 'touch' ? 'touch' : 'pc';
     $('modePcBtn').classList.toggle('active', inputMode === 'pc');
     $('modeTouchBtn').classList.toggle('active', inputMode === 'touch');
-    if (inputMode === 'touch' && document.pointerLockElement === canvas) {
+    const isTouch = inputMode === 'touch';
+    ['navBackBtn', 'navHomeBtn', 'navRecentsBtn'].forEach((id) => {
+      const btn = $(id);
+      if (btn) btn.classList.toggle('hidden', !isTouch);
+    });
+    if (isTouch && document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
   }
@@ -1288,9 +1295,21 @@
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • drop=${esc(st.dropped)}`;
       if (lastDecodedCount === 0) {
-        showViewerBanner(inputMode === 'pc'
-          ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
-          : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.');
+        if (st.video_warning) {
+          let warnText = st.video_warning;
+          if (!st.hid_live && st.hid_driver && String(st.hid_driver).includes('dry-run')) {
+            warnText += ' Also click OFF (Dry-Run) in that remote PC\'s bottom-left This PC Host panel to enable live mouse/keyboard.';
+          }
+          showViewerBanner(warnText, true);
+        } else {
+          let hint = inputMode === 'pc'
+            ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
+            : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.';
+          if (!st.hid_live && st.hid_driver && String(st.hid_driver).includes('dry-run')) {
+            hint += ' Remote HID is in dry-run (click OFF (Dry-Run) on the remote PC to enable live input).';
+          }
+          showViewerBanner(hint, false);
+        }
       }
     }
     if (Array.isArray(st.peers)) updatePeersDropdown(st.peers);
@@ -1739,6 +1758,7 @@
     }
   });
 
+  setInputMode(inputMode);
   if (!token) {
     showToast('Missing desktop session token. Launch using the Rigmesh Desktop shortcut.');
     return;

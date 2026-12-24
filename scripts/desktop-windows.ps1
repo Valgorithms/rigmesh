@@ -157,6 +157,9 @@ function Test-ExistingDesktopInstance {
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $phpExe = Resolve-Php86
 $phpDir = Split-Path -Parent $phpExe
+if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $phpDir.TrimEnd('\') })) {
+    $env:Path = "$phpDir;$env:Path"
+}
 $updateScript = Join-Path $RepoRoot 'scripts\update-windows.ps1'
 $effectiveLabel = if ($Label -and $Label.Trim() -ne '') { $Label.Trim() } else { $env:COMPUTERNAME }
 

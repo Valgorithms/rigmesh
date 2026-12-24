@@ -74,6 +74,8 @@ final class ViewerWebBridge
     private int $inputSeq = 1;
     private string $lastError = '';
     private ?string $lastKeyframeMessage = null;
+    private string $remoteVideoMode = 'unknown';
+    private string $videoWarning = '';
 
     /** @var (callable(string, bool): void)|null */
     private $binaryBroadcastHook = null;
@@ -296,6 +298,8 @@ final class ViewerWebBridge
             $this->currentFps = 0.0;
             $this->bytesWindow = 0;
             $this->lastKeyframeMessage = null;
+            $this->remoteVideoMode = 'unknown';
+            $this->videoWarning = '';
 
             $profile = new StreamProfile(
                 width: max(160, $this->defaultWidth),
@@ -338,6 +342,28 @@ final class ViewerWebBridge
 
                     return $this->acquireBestPeripheralLease($peripherals);
                 })
+                ->then(function () use ($stream): PromiseInterface {
+                    if ($this->streamClient === null) {
+                        return resolve(null);
+                    }
+
+                    return $stream->status()->then(
+                        function (array $st): null {
+                            $captureSource = strtolower(trim((string) ($st['capture_source'] ?? '')));
+                            $ffmpegAvail = $st['ffmpeg_available'] ?? null;
+                            if ($ffmpegAvail === false || $captureSource === 'synthetic') {
+                                $this->remoteVideoMode = 'synthetic';
+                                $this->videoWarning = "Remote host '{$this->targetLabel}' is missing ffmpeg for desktop video capture. Run install-windows.ps1 on that PC (or install ffmpeg on PATH) and restart Rigmesh.";
+                            } elseif (isset($st['stream_video_mode']) && is_string($st['stream_video_mode']) && trim($st['stream_video_mode']) !== '') {
+                                $this->remoteVideoMode = trim($st['stream_video_mode']);
+                                $this->videoWarning = '';
+                            }
+
+                            return null;
+                        },
+                        static fn (): null => null
+                    );
+                })
                 ->then(function (): array {
                     $this->startFeedbackTimer();
                     $this->broadcastStatus();
@@ -378,6 +404,8 @@ final class ViewerWebBridge
         $this->hidLive = false;
         $this->lastKeyframeMessage = null;
         $this->currentFps = 0.0;
+        $this->remoteVideoMode = 'unknown';
+        $this->videoWarning = '';
 
         if ($udp === null) {
             $this->broadcastStatus();
@@ -438,6 +466,8 @@ final class ViewerWebBridge
             'os_env' => $this->remoteOsEnv,
             'hid_driver' => $this->hidDriver,
             'hid_live' => $this->hidLive,
+            'video_mode' => $this->remoteVideoMode,
+            'video_warning' => $this->videoWarning,
             'rtt_ms' => $this->rttMs,
             'width' => $this->videoWidth,
             'height' => $this->videoHeight,
@@ -1029,6 +1059,8 @@ final class ViewerWebBridge
         $this->lastKeyframeMessage = null;
         $this->hidDriver = 'none';
         $this->hidLive = false;
+        $this->remoteVideoMode = 'unknown';
+        $this->videoWarning = '';
         if ($this->udpClient !== null) {
             $this->udpClient->close();
             $this->udpClient = null;

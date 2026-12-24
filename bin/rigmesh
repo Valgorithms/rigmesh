@@ -974,6 +974,13 @@ if ($cmd === 'serve') {
                             $triggerUpdateRestart($pending, 'pending_after_stream_close');
                         });
                     }
+                } elseif ($op === 'stream_status') {
+                    return new Frame([
+                        ...$reply->header,
+                        'capture_source' => $captureSource,
+                        'ffmpeg_available' => $captureSource !== 'synthetic',
+                        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                    ], $reply->payload);
                 }
 
                 return $reply;
@@ -1427,8 +1434,23 @@ if ($cmd === 'desktop') {
     $activeStreamSessions = [];
     /** @var LiveVideoStreamer|null $liveVideoStreamer */
     $liveVideoStreamer = null;
-
-    if ($captureSource !== 'synthetic') {
+    $rebuildLiveVideoStreamer = static function () use (
+        $loop,
+        $osEnv,
+        &$streamEncoderName,
+        &$captureSource,
+        &$udpServer,
+        $servePolicy,
+        &$activeStreamSessions,
+        &$liveVideoStreamer,
+    ): void {
+        if ($liveVideoStreamer !== null) {
+            $liveVideoStreamer->stop();
+            $liveVideoStreamer = null;
+        }
+        if ($captureSource === 'synthetic') {
+            return;
+        }
         $liveVideoStreamer = new LiveVideoStreamer(
             loop: $loop,
             osEnv: $osEnv,
@@ -1452,7 +1474,8 @@ if ($cmd === 'desktop') {
                 }
             },
         );
-    }
+    };
+    $rebuildLiveVideoStreamer();
 
     $viewerBridge = new \Valgorithms\Rigmesh\ViewerWebBridge(
         identity: $identity,
@@ -1632,7 +1655,8 @@ if ($cmd === 'desktop') {
                 $serveNode,
                 $rpcHandler,
                 $matcher,
-                $captureSource,
+                &$captureSource,
+                &$streamEncoderName,
                 $streamWidth,
                 $streamHeight,
                 $streamFps,
@@ -1704,6 +1728,13 @@ if ($cmd === 'desktop') {
                                 $triggerUpdateRestart($pending, 'pending_after_stream_close');
                             });
                         }
+                    } elseif ($op === 'stream_status') {
+                        return new Frame([
+                            ...$reply->header,
+                            'capture_source' => $captureSource,
+                            'ffmpeg_available' => $captureSource !== 'synthetic',
+                            'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                        ], $reply->payload);
                     }
 
                     return $reply;
@@ -1768,9 +1799,9 @@ if ($cmd === 'desktop') {
             $injector,
             $servePolicy,
             &$activeStreamSessions,
-            $captureSource,
-            $streamEncoderName,
-            $ffmpegAvailable,
+            &$captureSource,
+            &$streamEncoderName,
+            &$ffmpegAvailable,
             $autoUpdateInterval,
             $updateWatcher,
             &$lanPairing,
@@ -2060,7 +2091,18 @@ if ($cmd === 'desktop') {
                 ),
             );
         },
-        'verify_encoders' => static function () use ($osEnv, $state, $serveNode, &$verifiedFeatures): array {
+        'verify_encoders' => static function () use (
+            $osEnv,
+            $state,
+            $serveNode,
+            $captureSourceArg,
+            $requestedEncoder,
+            &$verifiedFeatures,
+            &$ffmpegAvailable,
+            &$captureSource,
+            &$streamEncoderName,
+            $rebuildLiveVideoStreamer,
+        ): array {
             $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
             $benchmarks = is_array($bench['benchmarks'] ?? null) ? $bench['benchmarks'] : [];
             $verified = [];
@@ -2072,6 +2114,15 @@ if ($cmd === 'desktop') {
             }
             $verifiedFeatures = $verified;
             $state->saveVerifiedFeatures($verifiedFeatures);
+
+            $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+            if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
+                $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+            } else {
+                $captureSource = $captureSourceArg;
+            }
+            $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
+            $rebuildLiveVideoStreamer();
 
             return [
                 'ok' => true,
