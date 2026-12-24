@@ -124,11 +124,11 @@ final class IpcServiceTest extends TestCase
     {
         $root = dirname(__DIR__);
         $proc = proc_open(
-            [PHP_BINARY, $root . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh', 'serve', '--listen', '127.0.0.1:0', '--no-udp', '--no-discovery', '--ipc-state', $this->dir],
+            [PHP_BINARY, $root . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh', '--state-dir', $this->dir . '-state', 'serve', '--listen', '127.0.0.1:0', '--no-udp', '--no-discovery', '--ipc-state', $this->dir],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             $root,
-            ['RIGMESH_STATE_DIR' => $this->dir . '-state'],
+            null,
             ['bypass_shell' => true],
         );
         self::assertIsResource($proc);

@@ -126,13 +126,13 @@ final class NetworkOpsTest extends TestCase
                 versionOverride: '8.6.1',
                 loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
             ),
-        ], OsEnvironment::Linux, Provenance::Simulated);
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
 
         return new Node(
             doctor: $doctor,
-            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::Linux, Provenance::Simulated)]),
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
             loop: $loop,
-            osEnv: OsEnvironment::Linux,
+            osEnv: OsEnvironment::LinuxNative,
             identity: $id,
             trustStore: $trust,
             policy: $policy,
