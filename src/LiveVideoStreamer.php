@@ -33,6 +33,7 @@ final class LiveVideoStreamer
     private $onLog;
 
     private readonly string $preferredEncoder;
+    private readonly string $preferredCaptureSource;
 
     private ?SocketServer $tcpServer = null;
     private ?ConnectionInterface $activeConn = null;
@@ -50,7 +51,8 @@ final class LiveVideoStreamer
     private string $lastError = '';
 
     private bool $running = false;
-    private bool $triedFallback = false;
+    private bool $triedCaptureFallback = false;
+    private bool $triedEncoderFallback = false;
     private string $activeEncoder;
     private string $captureSource;
     private ?StreamProfile $activeProfile = null;
@@ -76,8 +78,9 @@ final class LiveVideoStreamer
         ?callable $onLog = null,
     ) {
         $this->preferredEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
+        $this->preferredCaptureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
         $this->activeEncoder = $this->preferredEncoder;
-        $this->captureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
+        $this->captureSource = $this->preferredCaptureSource;
         $this->onFrame = $onFrame;
         $this->onLog = $onLog;
     }
@@ -287,6 +290,18 @@ final class LiveVideoStreamer
         }
     }
 
+    public static function isSocketDrained(ConnectionInterface $conn): bool
+    {
+        if (!property_exists($conn, 'stream') || !is_resource($conn->stream)) {
+            return false;
+        }
+        $r = [$conn->stream];
+        $w = null;
+        $e = null;
+
+        return @stream_select($r, $w, $e, 0, 0) === 0;
+    }
+
     /**
      * @param list<string> $verifiedFeatures
      */
@@ -313,7 +328,7 @@ final class LiveVideoStreamer
             return 'synthetic';
         }
         if ($osEnv === OsEnvironment::Windows) {
-            return 'gdigrab';
+            return 'ddagrab';
         }
         $display = getenv('DISPLAY');
         if (is_string($display) && trim($display) !== '') {
@@ -341,7 +356,7 @@ final class LiveVideoStreamer
         $kbps = max(500, $profile->bitrateKbps);
         $bufKbps = max(500, (int) ($kbps / 4));
         $gop = (string) max(15, $fps);
-        $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+        $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease:flags=bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
 
         $cmd = [
             'ffmpeg',
@@ -349,20 +364,21 @@ final class LiveVideoStreamer
             '-loglevel', 'error',
             '-fflags', 'nobuffer',
             '-flags', 'low_delay',
-            '-probesize', '32',
-            '-analyzeduration', '0',
         ];
 
-        if ($captureSource === 'lavfi') {
-            $cmd = [...$cmd, '-f', 'lavfi', '-re', '-i', "testsrc2=size={$w}x{$h}:rate={$fps}", '-vf', $scaleFilter];
-        } elseif ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
+        if ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
             $cmd = [...$cmd, '-filter_complex', "ddagrab=framerate={$fps},hwdownload,format=bgra,{$scaleFilter}"];
-        } elseif ($captureSource === 'gdigrab' || $osEnv === OsEnvironment::Windows) {
-            $cmd = [...$cmd, '-f', 'gdigrab', '-framerate', (string) $fps, '-draw_mouse', '1', '-i', 'desktop', '-vf', $scaleFilter];
         } else {
-            $display = getenv('DISPLAY');
-            $targetDisplay = is_string($display) && trim($display) !== '' ? trim($display) : ':0.0';
-            $cmd = [...$cmd, '-f', 'x11grab', '-framerate', (string) $fps, '-i', $targetDisplay, '-vf', $scaleFilter];
+            $cmd = [...$cmd, '-probesize', '32', '-analyzeduration', '0'];
+            if ($captureSource === 'lavfi') {
+                $cmd = [...$cmd, '-f', 'lavfi', '-re', '-i', "testsrc2=size={$w}x{$h}:rate={$fps}", '-vf', $scaleFilter];
+            } elseif ($captureSource === 'gdigrab' || $osEnv === OsEnvironment::Windows) {
+                $cmd = [...$cmd, '-f', 'gdigrab', '-framerate', (string) $fps, '-draw_mouse', '1', '-i', 'desktop', '-vf', $scaleFilter];
+            } else {
+                $display = getenv('DISPLAY');
+                $targetDisplay = is_string($display) && trim($display) !== '' ? trim($display) : ':0.0';
+                $cmd = [...$cmd, '-f', 'x11grab', '-framerate', (string) $fps, '-i', $targetDisplay, '-vf', $scaleFilter];
+            }
         }
 
         $cmd = [
@@ -402,7 +418,9 @@ final class LiveVideoStreamer
     {
         $this->stop();
         $this->activeEncoder = $this->preferredEncoder;
-        $this->triedFallback = false;
+        $this->captureSource = $this->preferredCaptureSource;
+        $this->triedCaptureFallback = false;
+        $this->triedEncoderFallback = false;
         $this->lastError = '';
         $this->activeProfile = $profile;
         $this->startInternal($profile);
@@ -526,7 +544,7 @@ final class LiveVideoStreamer
             }
             self::enableTcpNoDelay($conn);
             $this->activeConn = $conn;
-            $conn->on('data', function (string $chunk) use ($profile): void {
+            $conn->on('data', function (string $chunk) use ($conn, $profile): void {
                 if (!$this->running) {
                     return;
                 }
@@ -546,11 +564,8 @@ final class LiveVideoStreamer
                     $this->flushTimer = null;
                 }
                 if ($this->pendingAu !== '' || self::hasTrailingVclNal($this->buffer)) {
-                    $this->flushTimer = $this->loop->addTimer(0.004, function () use ($profile): void {
-                        $this->flushTimer = null;
-                        if (!$this->running) {
-                            return;
-                        }
+                    $chunkLen = strlen($chunk);
+                    if ($chunkLen > 0 && $chunkLen < 65536 && ($chunkLen % 32768) !== 0 && self::isSocketDrained($conn)) {
                         while (($unit = self::flushTrailingAccessUnit(
                             $this->buffer,
                             $this->pendingAu,
@@ -560,7 +575,23 @@ final class LiveVideoStreamer
                         )) !== null) {
                             $this->emitUnit($unit, $profile);
                         }
-                    });
+                    } else {
+                        $this->flushTimer = $this->loop->addTimer(0.004, function () use ($profile): void {
+                            $this->flushTimer = null;
+                            if (!$this->running) {
+                                return;
+                            }
+                            while (($unit = self::flushTrailingAccessUnit(
+                                $this->buffer,
+                                $this->pendingAu,
+                                $this->pendingIsKeyframe,
+                                $this->cachedSps,
+                                $this->cachedPps,
+                            )) !== null) {
+                                $this->emitUnit($unit, $profile);
+                            }
+                        });
+                    }
                 }
             });
             $conn->on('close', function (): void {
@@ -599,7 +630,7 @@ final class LiveVideoStreamer
         $this->proc = $proc;
         $this->stdinPipe = $pipes[0] ?? null;
 
-        $this->watchdogTimer = $this->loop->addPeriodicTimer(1.0, function (): void {
+        $this->watchdogTimer = $this->loop->addPeriodicTimer(0.5, function (): void {
             if (!$this->running) {
                 if ($this->watchdogTimer !== null) {
                     $this->loop->cancelTimer($this->watchdogTimer);
@@ -619,8 +650,8 @@ final class LiveVideoStreamer
 
                 return;
             }
-            if ($this->framesEmitted === 0 && (microtime(true) - $this->startedAt) >= 4.0) {
-                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}) produced no frames within 4s");
+            if ($this->framesEmitted === 0 && (microtime(true) - $this->startedAt) >= 2.5) {
+                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}/{$this->captureSource}) produced no frames within 2.5s");
             }
         });
     }
@@ -651,24 +682,41 @@ final class LiveVideoStreamer
             return;
         }
         $failedEncoder = $this->activeEncoder;
+        $failedCapture = $this->captureSource;
         $stderrTail = $this->readStderrTail();
         $errMsg = $stderrTail !== ''
             ? $stderrTail
-            : ($fallbackReason !== '' ? $fallbackReason : "ffmpeg ({$failedEncoder}) stopped unexpectedly.");
+            : ($fallbackReason !== '' ? $fallbackReason : "ffmpeg ({$failedEncoder}/{$failedCapture}) stopped unexpectedly.");
         $this->lastError = $errMsg;
 
-        $canFallback = $this->framesEmitted === 0
+        $canFallbackCapture = $this->framesEmitted === 0
+            && $this->captureSource === 'ddagrab'
+            && !$this->triedCaptureFallback
+            && $this->activeProfile !== null;
+        $canFallbackEncoder = !$canFallbackCapture
+            && $this->framesEmitted === 0
             && $this->activeEncoder !== 'libx264'
             && $this->allowLibx264Fallback
-            && !$this->triedFallback
+            && !$this->triedEncoderFallback
             && $this->activeProfile !== null;
 
         $profile = $this->activeProfile;
         $this->stop();
 
-        if ($canFallback && $profile !== null) {
+        if ($canFallbackCapture && $profile !== null) {
+            $this->logWarning("Capture {$failedCapture} failed ({$errMsg}); falling back to gdigrab with {$this->activeEncoder}.");
+            $this->triedCaptureFallback = true;
+            $this->captureSource = 'gdigrab';
+            try {
+                $this->startInternal($profile);
+            } catch (Throwable $e) {
+                $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->logWarning("Fallback capture gdigrab failed: {$this->lastError}");
+                $this->stop();
+            }
+        } elseif ($canFallbackEncoder && $profile !== null) {
             $this->logWarning("Encoder {$failedEncoder} failed ({$errMsg}); falling back to libx264.");
-            $this->triedFallback = true;
+            $this->triedEncoderFallback = true;
             $this->activeEncoder = 'libx264';
             try {
                 $this->startInternal($profile);
@@ -678,7 +726,7 @@ final class LiveVideoStreamer
                 $this->stop();
             }
         } else {
-            $this->logWarning("Video capture stopped ({$failedEncoder}): {$errMsg}");
+            $this->logWarning("Video capture stopped ({$failedEncoder}/{$failedCapture}): {$errMsg}");
         }
     }
 

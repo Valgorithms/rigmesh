@@ -1025,14 +1025,15 @@ if ($cmd === 'serve') {
                     }
                 } elseif ($op === 'stream_status') {
                     $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
+                    $activeCap = $liveVideoStreamer?->captureSource() ?? $captureSource;
 
                     return new Frame([
                         ...$reply->header,
-                        'capture_source' => $captureSource,
-                        'ffmpeg_available' => $captureSource !== 'synthetic',
+                        'capture_source' => $activeCap,
+                        'ffmpeg_available' => $activeCap !== 'synthetic',
                         'stream_running' => $liveVideoStreamer?->isHealthy() ?? false,
                         'stream_last_error' => $liveVideoStreamer?->lastError() ?? '',
-                        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$captureSource}",
+                        'stream_video_mode' => $activeCap === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$activeCap}",
                     ], $reply->payload);
                 }
 
@@ -1105,7 +1106,9 @@ if ($cmd === 'serve') {
         'verified_features' => $verifiedFeatures,
         'hid_mode' => $hidMode,
         'auto_update_interval_seconds' => $autoUpdateInterval,
-        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+        'stream_video_mode' => ($liveVideoStreamer?->captureSource() ?? $captureSource) === 'synthetic'
+            ? 'synthetic'
+            : 'live-ffmpeg:' . ($liveVideoStreamer?->activeEncoder() ?? $streamEncoderName) . ':' . ($liveVideoStreamer?->captureSource() ?? $captureSource),
     ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
     fflush(STDOUT);
     $loop->run();
@@ -1814,14 +1817,15 @@ if ($cmd === 'desktop') {
                         }
                     } elseif ($op === 'stream_status') {
                         $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
+                        $activeCap = $liveVideoStreamer?->captureSource() ?? $captureSource;
 
                         return new Frame([
                             ...$reply->header,
-                            'capture_source' => $captureSource,
-                            'ffmpeg_available' => $captureSource !== 'synthetic',
+                            'capture_source' => $activeCap,
+                            'ffmpeg_available' => $activeCap !== 'synthetic',
                             'stream_running' => $liveVideoStreamer?->isHealthy() ?? false,
                             'stream_last_error' => $liveVideoStreamer?->lastError() ?? '',
-                            'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$captureSource}",
+                            'stream_video_mode' => $activeCap === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$activeCap}",
                         ], $reply->payload);
                     }
 
@@ -1889,11 +1893,15 @@ if ($cmd === 'desktop') {
             &$activeStreamSessions,
             &$captureSource,
             &$streamEncoderName,
+            &$liveVideoStreamer,
             &$ffmpegAvailable,
             $autoUpdateInterval,
             $updateWatcher,
             &$lanPairing,
         ): array {
+            $activeCap = $liveVideoStreamer?->captureSource() ?? $captureSource;
+            $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
+
             return [
                 'listening' => $hostListening,
                 'host_error' => $hostError,
@@ -1905,7 +1913,7 @@ if ($cmd === 'desktop') {
                 'has_native_hid' => $injector->hasNativeBinary(),
                 'emergency_stopped' => $servePolicy->isEmergencyStopped(),
                 'active_stream_sessions' => count($activeStreamSessions),
-                'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                'stream_video_mode' => $activeCap === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$activeEnc}:{$activeCap}",
                 'ffmpeg_available' => $ffmpegAvailable,
                 'auto_update_interval_seconds' => $autoUpdateInterval,
                 'pending_update' => $updateWatcher->pendingUpdate(),

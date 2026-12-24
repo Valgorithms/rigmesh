@@ -27,39 +27,59 @@
     color: var(--text);
     font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
   }
+  #app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    position: relative;
+    background: #000;
+  }
   #stage {
-    position: fixed;
-    inset: 0;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
     background: #000;
+    overflow: hidden;
   }
   #videoCanvas {
     width: 100%;
     height: 100%;
     object-fit: contain;
     background: #000;
-    cursor: crosshair;
+    cursor: default;
+    outline: none;
     touch-action: none;
+  }
+  #videoCanvas:focus {
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
   }
   #videoCanvas.fill {
     object-fit: cover;
   }
   #toolbar {
-    position: fixed;
-    top: 10px;
-    left: 10px;
-    right: 10px;
+    flex-shrink: 0;
     z-index: 20;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    padding: 8px 10px;
+    padding: 7px 10px;
+    background: rgba(15, 23, 42, 0.96);
+    border-bottom: 1px solid var(--border);
+  }
+  #app:fullscreen #toolbar {
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    right: 10px;
     border-radius: 10px;
-    background: var(--panel);
     border: 1px solid var(--border);
+    background: var(--panel);
     backdrop-filter: blur(8px);
   }
   #toolbar.hidden {
@@ -71,7 +91,7 @@
     right: 10px;
     z-index: 25;
     display: none;
-    opacity: 0.6;
+    opacity: 0.68;
   }
   #showHudBtn.visible {
     display: inline-flex;
@@ -105,7 +125,7 @@
   }
   #stats .live { color: var(--ok); font-weight: 600; }
   #banner {
-    position: fixed;
+    position: absolute;
     bottom: 14px;
     left: 50%;
     transform: translateX(-50%);
@@ -123,31 +143,33 @@
 </style>
 </head>
 <body>
-<div id="stage">
-  <canvas id="videoCanvas" width="1280" height="720"></canvas>
-</div>
+<div id="app">
+  <div id="toolbar">
+    <select id="peerSelect" title="Paired Rigmesh peers">
+      <option value="">Select paired device...</option>
+    </select>
+    <input id="targetInput" type="text" placeholder="label or host:port" />
+    <button id="connectBtn" class="primary">Connect</button>
+    <button id="disconnectBtn">Disconnect</button>
+    <button id="modePcBtn" class="active" title="Direct mouse + keyboard (use Game Lock for FPS)">PC Mode</button>
+    <button id="lockMouseBtn" title="Lock cursor for games / relative mouse (Esc to unlock)">Game Lock</button>
+    <button id="modeTouchBtn" title="Direct click-tap and drag-swipe for Android">Touch Mode</button>
+    <button id="navBackBtn" title="Android Back">Back</button>
+    <button id="navHomeBtn" title="Android Home">Home</button>
+    <button id="navRecentsBtn" title="Android Recents">Recents</button>
+    <button id="scaleBtn">Fit</button>
+    <button id="fullscreenBtn">Fullscreen</button>
+    <button id="releaseBtn" class="danger">Release All</button>
+    <button id="hideHudBtn" title="Hide toolbar (F9)">Hide</button>
+    <span id="stats">Disconnected</span>
+  </div>
 
-<div id="toolbar">
-  <select id="peerSelect" title="Paired Rigmesh peers">
-    <option value="">Select paired device...</option>
-  </select>
-  <input id="targetInput" type="text" placeholder="label or host:port" />
-  <button id="connectBtn" class="primary">Connect</button>
-  <button id="disconnectBtn">Disconnect</button>
-  <button id="modePcBtn" class="active" title="Pointer Lock relative mouse + keyboard">PC Mode</button>
-  <button id="modeTouchBtn" title="Direct click-tap and drag-swipe for Android">Touch Mode</button>
-  <button id="navBackBtn" title="Android Back">Back</button>
-  <button id="navHomeBtn" title="Android Home">Home</button>
-  <button id="navRecentsBtn" title="Android Recents">Recents</button>
-  <button id="scaleBtn">Fit</button>
-  <button id="fullscreenBtn">Fullscreen</button>
-  <button id="releaseBtn" class="danger">Release All</button>
-  <button id="hideHudBtn" title="Hide toolbar (F9)">Hide</button>
-  <span id="stats">Disconnected</span>
+  <div id="stage">
+    <canvas id="videoCanvas" width="1280" height="720" tabindex="0"></canvas>
+    <button id="showHudBtn">HUD (F9)</button>
+    <div id="banner">Initializing Rigmesh viewer...</div>
+  </div>
 </div>
-
-<button id="showHudBtn">HUD (F9)</button>
-<div id="banner">Initializing Rigmesh viewer...</div>
 
 <script>
 (() => {
@@ -162,11 +184,24 @@
     Digit1: 0x1E, Digit2: 0x1F, Digit3: 0x20, Digit4: 0x21, Digit5: 0x22,
     Digit6: 0x23, Digit7: 0x24, Digit8: 0x25, Digit9: 0x26, Digit0: 0x27,
     Enter: 0x28, Escape: 0x29, Backspace: 0x2A, Tab: 0x2B, Space: 0x2C,
-    ScrollLock: 0x47, ArrowRight: 0x4F, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
-    ControlLeft: 0xE0, ShiftLeft: 0xE1, AltLeft: 0xE2,
-    ControlRight: 0xE4, ShiftRight: 0xE5, AltRight: 0xE6,
+    Minus: 0x2D, Equal: 0x2E, BracketLeft: 0x2F, BracketRight: 0x30,
+    Backslash: 0x31, Semicolon: 0x33, Quote: 0x34, Backquote: 0x35,
+    Comma: 0x36, Period: 0x37, Slash: 0x38, CapsLock: 0x39,
+    F1: 0x3A, F2: 0x3B, F3: 0x3C, F4: 0x3D, F5: 0x3E, F6: 0x3F,
+    F7: 0x40, F8: 0x41, F9: 0x42, F10: 0x43, F11: 0x44, F12: 0x45,
+    PrintScreen: 0x46, ScrollLock: 0x47, Insert: 0x49, Home: 0x4A,
+    PageUp: 0x4B, Delete: 0x4C, End: 0x4D, PageDown: 0x4E,
+    ArrowRight: 0x4F, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
+    NumLock: 0x53, NumpadDivide: 0x54, NumpadMultiply: 0x55,
+    NumpadSubtract: 0x56, NumpadAdd: 0x57, NumpadEnter: 0x58,
+    Numpad1: 0x59, Numpad2: 0x5A, Numpad3: 0x5B, Numpad4: 0x5C, Numpad5: 0x5D,
+    Numpad6: 0x5E, Numpad7: 0x5F, Numpad8: 0x60, Numpad9: 0x61, Numpad0: 0x62,
+    NumpadDecimal: 0x63, ContextMenu: 0x65,
+    ControlLeft: 0xE0, ShiftLeft: 0xE1, AltLeft: 0xE2, MetaLeft: 0xE3,
+    ControlRight: 0xE4, ShiftRight: 0xE5, AltRight: 0xE6, MetaRight: 0xE7,
   };
 
+  const appEl = document.getElementById('app');
   const canvas = document.getElementById('videoCanvas');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
   const toolbar = document.getElementById('toolbar');
@@ -176,6 +211,7 @@
   const connectBtn = document.getElementById('connectBtn');
   const disconnectBtn = document.getElementById('disconnectBtn');
   const modePcBtn = document.getElementById('modePcBtn');
+  const lockMouseBtn = document.getElementById('lockMouseBtn');
   const modeTouchBtn = document.getElementById('modeTouchBtn');
   const navBackBtn = document.getElementById('navBackBtn');
   const navHomeBtn = document.getElementById('navHomeBtn');
@@ -205,34 +241,78 @@
   let idrRetryTimer = null;
   let pendingRelDx = 0;
   let pendingRelDy = 0;
-  let pendingRelRaf = 0;
-  let pendingTouchPt = null;
-  let pendingTouchRaf = 0;
+  let pendingRelTimer = 0;
+  let lastRelSentAt = 0;
+  let pendingAbsPt = null;
+  let pendingAbsTimer = 0;
+  let lastAbsSentAt = 0;
+  const MOUSE_THROTTLE_MS = 8;
+
+  function formatVideoMode(mode) {
+    if (!mode || mode === 'unknown') return '';
+    const m = String(mode);
+    if (m === 'synthetic') return 'synthetic';
+    const parts = m.split(':');
+    if (parts.length === 3 && parts[0] === 'live-ffmpeg') {
+      const enc = parts[1].replace(/^h264_/, '').replace(/^lib/, '');
+      return `${parts[2]}/${enc}`;
+    }
+    return m;
+  }
 
   function flushPendingMouse() {
-    if (pendingRelRaf) {
-      cancelAnimationFrame(pendingRelRaf);
-      pendingRelRaf = 0;
+    if (pendingRelTimer) {
+      clearTimeout(pendingRelTimer);
+      pendingRelTimer = 0;
     }
     if (pendingRelDx !== 0 || pendingRelDy !== 0) {
       const dx = pendingRelDx;
       const dy = pendingRelDy;
       pendingRelDx = 0;
       pendingRelDy = 0;
+      lastRelSentAt = performance.now();
       sendJson({ type: 'mouse_rel', dx, dy });
     }
   }
 
-  function flushPendingTouch() {
-    if (pendingTouchRaf) {
-      cancelAnimationFrame(pendingTouchRaf);
-      pendingTouchRaf = 0;
+  function scheduleRelMouse(dx, dy) {
+    pendingRelDx += dx;
+    pendingRelDy += dy;
+    const elapsed = performance.now() - lastRelSentAt;
+    if (elapsed >= MOUSE_THROTTLE_MS && !pendingRelTimer) {
+      flushPendingMouse();
+    } else if (!pendingRelTimer) {
+      pendingRelTimer = setTimeout(flushPendingMouse, Math.max(1, MOUSE_THROTTLE_MS - elapsed));
     }
-    if (pendingTouchPt !== null) {
-      const pt = pendingTouchPt;
-      pendingTouchPt = null;
+  }
+
+  function flushPendingAbs() {
+    if (pendingAbsTimer) {
+      clearTimeout(pendingAbsTimer);
+      pendingAbsTimer = 0;
+    }
+    if (pendingAbsPt !== null) {
+      const pt = pendingAbsPt;
+      pendingAbsPt = null;
+      lastAbsSentAt = performance.now();
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
     }
+  }
+
+  function scheduleAbsMouse(pt) {
+    pendingAbsPt = pt;
+    const elapsed = performance.now() - lastAbsSentAt;
+    if (elapsed >= MOUSE_THROTTLE_MS && !pendingAbsTimer) {
+      flushPendingAbs();
+    } else if (!pendingAbsTimer) {
+      pendingAbsTimer = setTimeout(flushPendingAbs, Math.max(1, MOUSE_THROTTLE_MS - elapsed));
+    }
+  }
+
+  function updateLockButton() {
+    const locked = document.pointerLockElement === canvas;
+    lockMouseBtn.classList.toggle('active', locked);
+    lockMouseBtn.textContent = locked ? 'Unlock (Esc)' : 'Game Lock';
   }
 
   function resetDecoder(clearCanvas = false) {
@@ -277,12 +357,14 @@
     modePcBtn.classList.toggle('active', inputMode === 'pc');
     modeTouchBtn.classList.toggle('active', inputMode === 'touch');
     const isTouch = inputMode === 'touch';
+    lockMouseBtn.style.display = isTouch ? 'none' : '';
     navBackBtn.style.display = isTouch ? '' : 'none';
     navHomeBtn.style.display = isTouch ? '' : 'none';
     navRecentsBtn.style.display = isTouch ? '' : 'none';
     if (isTouch && document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
+    updateLockButton();
   }
 
   function setHudVisible(visible) {
@@ -491,6 +573,7 @@
           setInputMode('touch');
         } else {
           setInputMode('pc');
+          canvas.focus({ preventScroll: true });
         }
         if (lastDecodedCount === 0) {
           sendJson({ type: 'request_idr' });
@@ -503,7 +586,9 @@
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       const qLen = decoder ? decoder.decodeQueueSize : 0;
-      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
+      const modeTag = formatVideoMode(st.video_mode);
+      const modePart = modeTag ? ` • ${modeTag}` : '';
+      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms${modePart} • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
       if (lastDecodedCount === 0) {
         if (lastDecoderError) {
           showBanner(lastDecoderError, true);
@@ -515,7 +600,7 @@
           showBanner(warnText, true);
         } else {
           const hint = inputMode === 'pc'
-            ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
+            ? 'Waiting for H.264 keyframe... Move/click directly on video to control; use Game Lock for FPS/games.'
             : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.';
           showBanner(hint, false);
         }
@@ -577,7 +662,7 @@
 
   disconnectBtn.addEventListener('click', () => {
     flushPendingMouse();
-    flushPendingTouch();
+    flushPendingAbs();
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
@@ -586,6 +671,15 @@
 
   modePcBtn.addEventListener('click', () => setInputMode('pc'));
   modeTouchBtn.addEventListener('click', () => setInputMode('touch'));
+  lockMouseBtn.addEventListener('click', () => {
+    if (!connected || inputMode !== 'pc') return;
+    if (document.pointerLockElement === canvas) {
+      document.exitPointerLock();
+    } else {
+      canvas.focus({ preventScroll: true });
+      canvas.requestPointerLock?.();
+    }
+  });
   navBackBtn.addEventListener('click', () => sendJson({ type: 'android_nav', action: 'back' }));
   navHomeBtn.addEventListener('click', () => sendJson({ type: 'android_nav', action: 'home' }));
   navRecentsBtn.addEventListener('click', () => sendJson({ type: 'android_nav', action: 'recents' }));
@@ -600,13 +694,20 @@
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     } else {
-      document.documentElement.requestFullscreen().catch(() => {});
+      appEl.requestFullscreen().catch(() => {});
+    }
+  });
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement === appEl) {
+      setHudVisible(false);
+    } else {
+      setHudVisible(true);
     }
   });
 
   releaseBtn.addEventListener('click', () => {
     flushPendingMouse();
-    flushPendingTouch();
+    flushPendingAbs();
     sendJson({ type: 'release_all' });
   });
   hideHudBtn.addEventListener('click', () => setHudVisible(false));
@@ -619,74 +720,94 @@
     }
   });
 
-  canvas.addEventListener('click', () => {
-    if (connected && inputMode === 'pc' && document.pointerLockElement !== canvas) {
-      canvas.requestPointerLock?.();
-    }
-  });
-
-  canvas.addEventListener('mousemove', (ev) => {
-    if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
-    if (ev.movementX !== 0 || ev.movementY !== 0) {
-      pendingRelDx += ev.movementX;
-      pendingRelDy += ev.movementY;
-      if (!pendingRelRaf) {
-        pendingRelRaf = requestAnimationFrame(flushPendingMouse);
-      }
-    }
-  });
-
-  canvas.addEventListener('mousedown', (ev) => {
-    if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
-    flushPendingMouse();
-    sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
-  });
-
-  canvas.addEventListener('mouseup', (ev) => {
-    if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
-    flushPendingMouse();
-    sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
-  });
-
   canvas.addEventListener('pointerdown', (ev) => {
-    if (!connected || inputMode !== 'touch' || ev.button !== 0) return;
+    if (!connected) return;
+    if (inputMode === 'touch') {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      canvas.setPointerCapture?.(ev.pointerId);
+      touchPointerDown = true;
+      const pt = mapCanvasToAbs(ev);
+      flushPendingAbs();
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendJson({ type: 'mouse_btn', code: 0, pressed: true });
+      return;
+    }
     ev.preventDefault();
-    canvas.setPointerCapture?.(ev.pointerId);
-    touchPointerDown = true;
-    const pt = mapCanvasToAbs(ev);
-    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-    sendJson({ type: 'mouse_btn', code: 0, pressed: true });
+    canvas.focus({ preventScroll: true });
+    if (document.pointerLockElement === canvas) {
+      flushPendingMouse();
+      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
+    } else {
+      canvas.setPointerCapture?.(ev.pointerId);
+      const pt = mapCanvasToAbs(ev);
+      flushPendingAbs();
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
+    }
   });
 
   canvas.addEventListener('pointermove', (ev) => {
-    if (!connected || inputMode !== 'touch' || !touchPointerDown) return;
-    ev.preventDefault();
-    pendingTouchPt = mapCanvasToAbs(ev);
-    if (!pendingTouchRaf) {
-      pendingTouchRaf = requestAnimationFrame(flushPendingTouch);
+    if (!connected) return;
+    if (inputMode === 'touch') {
+      if (!touchPointerDown) return;
+      ev.preventDefault();
+      scheduleAbsMouse(mapCanvasToAbs(ev));
+      return;
+    }
+    if (document.pointerLockElement === canvas) {
+      if (ev.movementX !== 0 || ev.movementY !== 0) {
+        scheduleRelMouse(ev.movementX, ev.movementY);
+      }
+    } else {
+      scheduleAbsMouse(mapCanvasToAbs(ev));
     }
   });
 
-  function endTouchPointer(ev) {
-    if (!touchPointerDown) return;
-    touchPointerDown = false;
-    flushPendingTouch();
-    const pt = mapCanvasToAbs(ev);
-    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-    sendJson({ type: 'mouse_btn', code: 0, pressed: false });
+  function endPointer(ev) {
+    if (inputMode === 'touch') {
+      if (!touchPointerDown) return;
+      touchPointerDown = false;
+      try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
+      flushPendingAbs();
+      const pt = mapCanvasToAbs(ev);
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendJson({ type: 'mouse_btn', code: 0, pressed: false });
+      return;
+    }
+    if (!connected) return;
+    try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
+    if (document.pointerLockElement === canvas) {
+      flushPendingMouse();
+      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
+    } else {
+      flushPendingAbs();
+      const pt = mapCanvasToAbs(ev);
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
+    }
   }
-  canvas.addEventListener('pointerup', endTouchPointer);
-  canvas.addEventListener('pointercancel', endTouchPointer);
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
 
   canvas.addEventListener('wheel', (ev) => {
     if (!connected) return;
-    if (inputMode === 'pc' && document.pointerLockElement !== canvas) return;
     ev.preventDefault();
-    flushPendingMouse();
+    if (inputMode === 'pc' && document.pointerLockElement === canvas) {
+      flushPendingMouse();
+    } else {
+      flushPendingAbs();
+      const pt = mapCanvasToAbs(ev);
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    }
     const wx = ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1);
     const wy = ev.deltaY === 0 ? 0 : (ev.deltaY > 0 ? -1 : 1);
     sendJson({ type: 'mouse_wheel', wx, wy });
   }, { passive: false });
+
+  function isKeyboardCaptured() {
+    return connected && inputMode === 'pc' && (document.pointerLockElement === canvas || document.activeElement === canvas);
+  }
 
   window.addEventListener('keydown', (ev) => {
     if (ev.code === 'F9') {
@@ -694,26 +815,37 @@
       setHudVisible(toolbar.classList.contains('hidden'));
       return;
     }
-    if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    if (!isKeyboardCaptured()) return;
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
       flushPendingMouse();
+      flushPendingAbs();
       sendJson({ type: 'key', code: hid, pressed: true });
     }
   });
 
   window.addEventListener('keyup', (ev) => {
-    if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    if (!isKeyboardCaptured()) return;
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
       flushPendingMouse();
+      flushPendingAbs();
       sendJson({ type: 'key', code: hid, pressed: false });
     }
   });
 
+  canvas.addEventListener('blur', () => {
+    if (connected && document.pointerLockElement !== canvas) {
+      flushPendingMouse();
+      flushPendingAbs();
+      sendJson({ type: 'release_all' });
+    }
+  });
+
   document.addEventListener('pointerlockchange', () => {
+    updateLockButton();
     if (connected && inputMode === 'pc' && document.pointerLockElement !== canvas) {
       flushPendingMouse();
       sendJson({ type: 'release_all' });
@@ -724,7 +856,7 @@
     if (connected) {
       touchPointerDown = false;
       flushPendingMouse();
-      flushPendingTouch();
+      flushPendingAbs();
       sendJson({ type: 'release_all' });
     }
   });
