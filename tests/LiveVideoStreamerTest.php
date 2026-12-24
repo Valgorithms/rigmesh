@@ -1,0 +1,163 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Tests;
+
+use PHPUnit\Framework\TestCase;
+use React\EventLoop\Factory as LoopFactory;
+use Valgorithms\Rigmesh\Env\HostOsDetector;
+use Valgorithms\Rigmesh\LiveVideoStreamer;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
+
+final class LiveVideoStreamerTest extends TestCase
+{
+    public function testMultiSliceAccessUnitsAreMergedIntoSingleFrame(): void
+    {
+        $spsNal = "\x67\x42\xC0\x1F\x95\xA0";
+        $ppsNal = "\x68\xCE\x3C\x80";
+        // ITU-T H.264 §7.3.3: MSB=1 (e.g. 0x88, 0x9A) encodes first_mb_in_slice=0 (first slice of picture);
+        // MSB=0 (e.g. 0x40, 0x20, 0x22) encodes subsequent slices of the same picture.
+        $idrSlice1 = "\x65\x88\x84\x00\x11";
+        $idrSlice2 = "\x65\x40\xAA\xBB\x22";
+        $idrSlice3 = "\x65\x20\xCC\xDD\x33";
+        $pSlice1 = "\x41\x9A\x24\x6C\x44";
+        $pSlice2 = "\x41\x22\xEE\xFF\x55";
+        $aud = "\x09\x10";
+
+        $wire = "\x00\x00\x00\x01{$spsNal}"
+            . "\x00\x00\x00\x01{$ppsNal}"
+            . "\x00\x00\x00\x01{$idrSlice1}"
+            . "\x00\x00\x00\x01{$idrSlice2}"
+            . "\x00\x00\x00\x01{$idrSlice3}"
+            . "\x00\x00\x00\x01{$pSlice1}"
+            . "\x00\x00\x00\x01{$pSlice2}"
+            . "\x00\x00\x00\x01{$aud}";
+
+        $buf = '';
+        $sps = '';
+        $pps = '';
+        $pendingAu = '';
+        $pendingKey = false;
+        $units = [];
+
+        for ($i = 0; $i < strlen($wire); $i += 5) {
+            $buf .= substr($wire, $i, 5);
+            $units = [
+                ...$units,
+                ...LiveVideoStreamer::extractH264AccessUnits($buf, $sps, $pps, $pendingAu, $pendingKey),
+            ];
+        }
+        $flushed = LiveVideoStreamer::flushPendingAccessUnit($pendingAu, $pendingKey, $sps, $pps);
+        if ($flushed !== null) {
+            $units[] = $flushed;
+        }
+
+        self::assertCount(2, $units);
+        self::assertTrue($units[0]['is_keyframe']);
+        self::assertSame(1, substr_count($units[0]['payload'], $spsNal));
+        self::assertSame(1, substr_count($units[0]['payload'], $ppsNal));
+        self::assertStringContainsString($idrSlice1, $units[0]['payload']);
+        self::assertStringContainsString($idrSlice2, $units[0]['payload']);
+        self::assertStringContainsString($idrSlice3, $units[0]['payload']);
+        self::assertStringNotContainsString($pSlice1, $units[0]['payload']);
+
+        self::assertFalse($units[1]['is_keyframe']);
+        self::assertStringContainsString($pSlice1, $units[1]['payload']);
+        self::assertStringContainsString($pSlice2, $units[1]['payload']);
+        self::assertStringNotContainsString($idrSlice1, $units[1]['payload']);
+        self::assertSame('', $pendingAu);
+        self::assertFalse($pendingKey);
+    }
+
+    public function testBuildFfmpegCommandEnforcesSingleSliceAndAud(): void
+    {
+        $profile = new StreamProfile(1280, 720, 30, 4000, VideoCodec::H264);
+
+        $x264Cmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $profile, OsEnvironment::Windows, 'libx264', 'gdigrab');
+        $x264ParamsIdx = array_search('-x264-params', $x264Cmd, true);
+        self::assertIsInt($x264ParamsIdx);
+        self::assertSame(
+            'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1',
+            $x264Cmd[$x264ParamsIdx + 1] ?? null,
+        );
+
+        $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $profile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
+        $audIdx = array_search('-aud', $nvencCmd, true);
+        self::assertIsInt($audIdx);
+        self::assertSame('1', $nvencCmd[$audIdx + 1] ?? null);
+    }
+
+    public function testRealFfmpegLibx264EmitsOneFramePerPictureAndDecodesCleanly(): void
+    {
+        $probe = NativeCaptureProbe::probeHost(HostOsDetector::detect());
+        if (!$probe['ffmpeg_available']) {
+            self::markTestSkipped('ffmpeg is not installed in this environment.');
+        }
+
+        $loop = LoopFactory::create();
+        /** @var list<EncodedFrame> $frames */
+        $frames = [];
+        $profile = new StreamProfile(640, 360, 30, 2000, VideoCodec::H264);
+        $streamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: HostOsDetector::detect(),
+            encoder: 'libx264',
+            captureSource: 'lavfi',
+            onFrame: static function (EncodedFrame $frame) use (&$frames): void {
+                $frames[] = $frame;
+            },
+        );
+
+        $streamer->start($profile);
+        $loop->addTimer(1.0, static function () use ($streamer, $loop): void {
+            $streamer->stop();
+            $loop->stop();
+        });
+        $loop->run();
+
+        $frameCount = count($frames);
+        self::assertGreaterThanOrEqual(10, $frameCount, "Expected real 30fps stream to produce at least 10 frames in 1s (got {$frameCount}).");
+        self::assertLessThanOrEqual(50, $frameCount, "Expected single Access Unit per frame, not multi-slice flood (got {$frameCount}).");
+
+        $keyframes = array_values(array_filter($frames, static fn (EncodedFrame $f): bool => $f->isKeyframe));
+        self::assertGreaterThanOrEqual(1, count($keyframes));
+        self::assertLessThanOrEqual(4, count($keyframes));
+
+        $rawStream = '';
+        foreach ($frames as $frame) {
+            if ($frame->isKeyframe) {
+                self::assertMatchesRegularExpression('/\x00\x00\x00\x01[\x27\x47\x67]/', substr($frame->payload, 0, 128), 'Keyframe must prepend SPS.');
+                self::assertMatchesRegularExpression('/\x00\x00\x00\x01[\x28\x48\x68]/', substr($frame->payload, 0, 256), 'Keyframe must prepend PPS.');
+            }
+            $rawStream .= $frame->payload;
+        }
+
+        $stderrFile = tempnam(sys_get_temp_dir(), 'rigmesh-ffdec-');
+        self::assertIsString($stderrFile);
+        try {
+            $pipes = [];
+            $proc = proc_open(
+                ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', '-', '-f', 'null', '-'],
+                [0 => ['pipe', 'r'], 1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['file', $stderrFile, 'w']],
+                $pipes,
+                null,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fwrite($pipes[0], $rawStream);
+            fclose($pipes[0]);
+            $exit = proc_close($proc);
+            $stderr = (string) file_get_contents($stderrFile);
+            self::assertSame(0, $exit, "ffmpeg decode check failed (exit={$exit}): {$stderr}");
+            self::assertSame('', trim($stderr), "Expected clean H.264 decode stderr, got: {$stderr}");
+        } finally {
+            @unlink($stderrFile);
+        }
+    }
+}

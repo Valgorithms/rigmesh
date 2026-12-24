@@ -16,6 +16,7 @@ LABEL="$(hostname 2>/dev/null || echo linux-node)"
 UPDATE_INTERVAL="300"
 NO_OPEN="0"
 NO_AUTO_UPDATE="0"
+RESTART="0"
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -26,6 +27,7 @@ while [[ $# -gt 0 ]]; do
     --auto-update-interval) UPDATE_INTERVAL="$2"; shift 2 ;;
     --no-open) NO_OPEN="1"; shift ;;
     --no-auto-update) NO_AUTO_UPDATE="1"; UPDATE_INTERVAL="0"; shift ;;
+    --restart) RESTART="1"; shift ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
   esac
 done
@@ -47,17 +49,30 @@ open_app_window() {
   echo "Open Rigmesh Desktop in your browser: $url"
 }
 
-if [[ -f "$SESSION_FILE" ]]; then
+DISK_VERSION=""
+if command -v git >/dev/null 2>&1 && [[ -d "$REPO_ROOT/.git" ]]; then
+  DISK_VERSION="$(git -C "$REPO_ROOT" tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$DISK_VERSION" ]]; then
+    DISK_VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+  fi
+  DISK_VERSION="${DISK_VERSION#v}"
+  DISK_VERSION="${DISK_VERSION#V}"
+fi
+
+if [[ "$RESTART" == "0" && -f "$SESSION_FILE" ]]; then
   EXISTING_URL="$("$PHP_BIN" -r '
     $d = json_decode(@file_get_contents($argv[1]), true);
+    $expected = (string)($argv[2] ?? "");
     if (!is_array($d) || empty($d["port"]) || empty($d["token"])) exit(1);
     $ctx = stream_context_create(["http" => ["timeout" => 2]]);
     $res = @file_get_contents("http://127.0.0.1:" . (int)$d["port"] . "/api/ping?token=" . rawurlencode((string)$d["token"]), false, $ctx);
     if ($res === false) exit(1);
     $j = json_decode($res, true);
     if (!is_array($j) || empty($j["ok"])) exit(1);
+    $runningVer = (string)($j["version"] ?? "");
+    if ($expected !== "" && $runningVer !== $expected) exit(2);
     echo (string)($d["url"] ?? "");
-  ' "$SESSION_FILE" 2>/dev/null || true)"
+  ' "$SESSION_FILE" "$DISK_VERSION" 2>/dev/null || true)"
   if [[ -n "$EXISTING_URL" ]]; then
     if [[ "$NO_OPEN" == "0" ]]; then
       open_app_window "$EXISTING_URL"
