@@ -88,15 +88,55 @@ final class LiveVideoStreamerTest extends TestCase
         $bufIdx = array_search('-bufsize', $x264Cmd, true);
         self::assertIsInt($bufIdx);
         self::assertSame('1000k', $x264Cmd[$bufIdx + 1] ?? null);
+        self::assertSame('nobuffer', $x264Cmd[array_search('-fflags', $x264Cmd, true) + 1] ?? null);
+        self::assertSame('low_delay', $x264Cmd[array_search('-flags', $x264Cmd, true) + 1] ?? null);
+        self::assertSame('1', $x264Cmd[array_search('-flush_packets', $x264Cmd, true) + 1] ?? null);
+        self::assertSame('0', $x264Cmd[array_search('-max_delay', $x264Cmd, true) + 1] ?? null);
+        self::assertStringContainsString('flags=fast_bilinear', (string) ($x264Cmd[array_search('-vf', $x264Cmd, true) + 1] ?? ''));
 
         $highProfile = new StreamProfile(1280, 720, 30, 12000, VideoCodec::H264);
         $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
         $audIdx = array_search('-aud', $nvencCmd, true);
         self::assertIsInt($audIdx);
         self::assertSame('1', $nvencCmd[$audIdx + 1] ?? null);
+        $lookaheadIdx = array_search('-rc-lookahead', $nvencCmd, true);
+        self::assertIsInt($lookaheadIdx);
+        self::assertSame('0', $nvencCmd[$lookaheadIdx + 1] ?? null);
         $nvBufIdx = array_search('-bufsize', $nvencCmd, true);
         self::assertIsInt($nvBufIdx);
         self::assertSame('3000k', $nvencCmd[$nvBufIdx + 1] ?? null);
+    }
+
+    public function testFlushTrailingAccessUnitEmitsBufferedSingleVclImmediately(): void
+    {
+        $sps = "\x00\x00\x00\x01\x67\x42\xC0\x1F";
+        $pps = "\x00\x00\x00\x01\x68\xCE\x3C\x80";
+
+        // Trailing single IDR slice without following start code
+        $idrBuf = "\x00\x00\x00\x01\x65\x88\x84\xAA\xBB";
+        $pendingAu = '';
+        $pendingKey = false;
+        self::assertTrue(LiveVideoStreamer::hasTrailingVclNal($idrBuf));
+        $unit = LiveVideoStreamer::flushTrailingAccessUnit($idrBuf, $pendingAu, $pendingKey, $sps, $pps);
+        self::assertNotNull($unit);
+        self::assertTrue($unit['is_keyframe']);
+        self::assertSame($sps . $pps . "\x00\x00\x00\x01\x65\x88\x84\xAA\xBB", $unit['payload']);
+        self::assertSame('', $idrBuf);
+
+        // Trailing single P slice without following start code
+        $pBuf = "\x00\x00\x00\x01\x41\x9A\x24\x6C";
+        self::assertTrue(LiveVideoStreamer::hasTrailingVclNal($pBuf));
+        $pUnit = LiveVideoStreamer::flushTrailingAccessUnit($pBuf, $pendingAu, $pendingKey, $sps, $pps);
+        self::assertNotNull($pUnit);
+        self::assertFalse($pUnit['is_keyframe']);
+        self::assertSame("\x00\x00\x00\x01\x41\x9A\x24\x6C", $pUnit['payload']);
+        self::assertSame('', $pBuf);
+
+        // Non-VCL header NAL (SPS) must remain buffered untouched
+        $spsBuf = $sps;
+        self::assertFalse(LiveVideoStreamer::hasTrailingVclNal($spsBuf));
+        self::assertNull(LiveVideoStreamer::flushTrailingAccessUnit($spsBuf, $pendingAu, $pendingKey, $sps, $pps));
+        self::assertSame($sps, $spsBuf);
     }
 
     public function testRealFfmpegLibx264EmitsOneFramePerPictureAndDecodesCleanly(): void

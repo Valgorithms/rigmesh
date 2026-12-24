@@ -168,7 +168,7 @@
   };
 
   const canvas = document.getElementById('videoCanvas');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
   const toolbar = document.getElementById('toolbar');
   const showHudBtn = document.getElementById('showHudBtn');
   const peerSelect = document.getElementById('peerSelect');
@@ -203,6 +203,37 @@
   let lastDecodedCount = 0;
   let lastDecoderError = '';
   let idrRetryTimer = null;
+  let pendingRelDx = 0;
+  let pendingRelDy = 0;
+  let pendingRelRaf = 0;
+  let pendingTouchPt = null;
+  let pendingTouchRaf = 0;
+
+  function flushPendingMouse() {
+    if (pendingRelRaf) {
+      cancelAnimationFrame(pendingRelRaf);
+      pendingRelRaf = 0;
+    }
+    if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+      const dx = pendingRelDx;
+      const dy = pendingRelDy;
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      sendJson({ type: 'mouse_rel', dx, dy });
+    }
+  }
+
+  function flushPendingTouch() {
+    if (pendingTouchRaf) {
+      cancelAnimationFrame(pendingTouchRaf);
+      pendingTouchRaf = 0;
+    }
+    if (pendingTouchPt !== null) {
+      const pt = pendingTouchPt;
+      pendingTouchPt = null;
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    }
+  }
 
   function resetDecoder(clearCanvas = false) {
     if (idrRetryTimer) {
@@ -329,6 +360,7 @@
       decoder.configure({
         codec: targetCodec,
         optimizeForLatency: true,
+        hardwareAcceleration: 'prefer-hardware',
       });
       currentCodecString = targetCodec;
       waitingForKeyframe = true;
@@ -360,7 +392,9 @@
     if (!decoder || decoder.state !== 'configured' || waitingForKeyframe) {
       return;
     }
-    if (decoder.decodeQueueSize > 3 && !isKeyframe) {
+    if (decoder.decodeQueueSize > 2 && !isKeyframe) {
+      waitingForKeyframe = true;
+      sendJson({ type: 'request_idr' });
       return;
     }
     try {
@@ -468,7 +502,8 @@
         }, 1500);
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
-      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms • ${hidLabel} • kf=${st.keyframes ?? 0} • drop=${st.dropped}`;
+      const qLen = decoder ? decoder.decodeQueueSize : 0;
+      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
       if (lastDecodedCount === 0) {
         if (lastDecoderError) {
           showBanner(lastDecoderError, true);
@@ -541,6 +576,8 @@
   });
 
   disconnectBtn.addEventListener('click', () => {
+    flushPendingMouse();
+    flushPendingTouch();
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
@@ -567,7 +604,11 @@
     }
   });
 
-  releaseBtn.addEventListener('click', () => sendJson({ type: 'release_all' }));
+  releaseBtn.addEventListener('click', () => {
+    flushPendingMouse();
+    flushPendingTouch();
+    sendJson({ type: 'release_all' });
+  });
   hideHudBtn.addEventListener('click', () => setHudVisible(false));
   showHudBtn.addEventListener('click', () => setHudVisible(true));
 
@@ -587,17 +628,23 @@
   canvas.addEventListener('mousemove', (ev) => {
     if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
     if (ev.movementX !== 0 || ev.movementY !== 0) {
-      sendJson({ type: 'mouse_rel', dx: ev.movementX, dy: ev.movementY });
+      pendingRelDx += ev.movementX;
+      pendingRelDy += ev.movementY;
+      if (!pendingRelRaf) {
+        pendingRelRaf = requestAnimationFrame(flushPendingMouse);
+      }
     }
   });
 
   canvas.addEventListener('mousedown', (ev) => {
     if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    flushPendingMouse();
     sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
   });
 
   canvas.addEventListener('mouseup', (ev) => {
     if (!connected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    flushPendingMouse();
     sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
   });
 
@@ -614,13 +661,16 @@
   canvas.addEventListener('pointermove', (ev) => {
     if (!connected || inputMode !== 'touch' || !touchPointerDown) return;
     ev.preventDefault();
-    const pt = mapCanvasToAbs(ev);
-    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    pendingTouchPt = mapCanvasToAbs(ev);
+    if (!pendingTouchRaf) {
+      pendingTouchRaf = requestAnimationFrame(flushPendingTouch);
+    }
   });
 
   function endTouchPointer(ev) {
     if (!touchPointerDown) return;
     touchPointerDown = false;
+    flushPendingTouch();
     const pt = mapCanvasToAbs(ev);
     sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
     sendJson({ type: 'mouse_btn', code: 0, pressed: false });
@@ -632,6 +682,7 @@
     if (!connected) return;
     if (inputMode === 'pc' && document.pointerLockElement !== canvas) return;
     ev.preventDefault();
+    flushPendingMouse();
     const wx = ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1);
     const wy = ev.deltaY === 0 ? 0 : (ev.deltaY > 0 ? -1 : 1);
     sendJson({ type: 'mouse_wheel', wx, wy });
@@ -647,6 +698,7 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
+      flushPendingMouse();
       sendJson({ type: 'key', code: hid, pressed: true });
     }
   });
@@ -656,12 +708,14 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
+      flushPendingMouse();
       sendJson({ type: 'key', code: hid, pressed: false });
     }
   });
 
   document.addEventListener('pointerlockchange', () => {
     if (connected && inputMode === 'pc' && document.pointerLockElement !== canvas) {
+      flushPendingMouse();
       sendJson({ type: 'release_all' });
     }
   });
@@ -669,6 +723,8 @@
   window.addEventListener('blur', () => {
     if (connected) {
       touchPointerDown = false;
+      flushPendingMouse();
+      flushPendingTouch();
       sendJson({ type: 'release_all' });
     }
   });

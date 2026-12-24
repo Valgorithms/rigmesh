@@ -844,6 +844,11 @@
   let lastDecoderError = '';
   let idrRetryTimer = null;
   let profileApplyTimer = null;
+  let pendingRelDx = 0;
+  let pendingRelDy = 0;
+  let pendingRelRaf = 0;
+  let pendingTouchPt = null;
+  let pendingTouchRaf = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -860,15 +865,9 @@
     waitingForKeyframe = true;
     lastDecodedCount = 0;
     lastDecoderError = '';
-    if (clearCanvas) {
-      const c = $('videoCanvas');
-      if (c) {
-        const g = c.getContext('2d');
-        if (g) {
-          g.fillStyle = '#000';
-          g.fillRect(0, 0, c.width, c.height);
-        }
-      }
+    if (clearCanvas && canvas && ctx) {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
   }
 
@@ -1149,7 +1148,33 @@
 
   // Viewer functions
   const canvas = $('videoCanvas');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
+
+  function flushPendingMouse() {
+    if (pendingRelRaf) {
+      cancelAnimationFrame(pendingRelRaf);
+      pendingRelRaf = 0;
+    }
+    if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+      const dx = pendingRelDx;
+      const dy = pendingRelDy;
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      sendJson({ type: 'mouse_rel', dx, dy });
+    }
+  }
+
+  function flushPendingTouch() {
+    if (pendingTouchRaf) {
+      cancelAnimationFrame(pendingTouchRaf);
+      pendingTouchRaf = 0;
+    }
+    if (pendingTouchPt !== null) {
+      const pt = pendingTouchPt;
+      pendingTouchPt = null;
+      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    }
+  }
 
   function showViewerBanner(text, isWarning = false) {
     const el = $('viewerBanner');
@@ -1256,7 +1281,7 @@
           sendJson({ type: 'request_idr' });
         },
       });
-      decoder.configure({ codec: targetCodec, optimizeForLatency: true });
+      decoder.configure({ codec: targetCodec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
       currentCodecString = targetCodec;
       waitingForKeyframe = true;
       return true;
@@ -1281,7 +1306,11 @@
       waitingForKeyframe = false;
     }
     if (!decoder || decoder.state !== 'configured' || waitingForKeyframe) return;
-    if (decoder.decodeQueueSize > 3 && !isKeyframe) return;
+    if (decoder.decodeQueueSize > 2 && !isKeyframe) {
+      waitingForKeyframe = true;
+      sendJson({ type: 'request_idr' });
+      return;
+    }
     try {
       decoder.decode(new EncodedVideoChunk({ type: isKeyframe ? 'key' : 'delta', timestamp: ptsUs, data: payload }));
     } catch (_) {
@@ -1338,7 +1367,8 @@
         }, 1500);
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
-      $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • kf=${esc(st.keyframes ?? 0)} • drop=${esc(st.dropped)}`;
+      const qLen = decoder ? decoder.decodeQueueSize : 0;
+      $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • kf=${esc(st.keyframes ?? 0)} • q=${esc(qLen)} • drop=${esc(st.dropped)}`;
       if (lastDecodedCount === 0) {
         if (lastDecoderError) {
           showViewerBanner(lastDecoderError, true);
@@ -1711,6 +1741,8 @@
   });
   $('connectBtn').addEventListener('click', () => connectToPeer($('targetInput').value || $('peerSelect').value));
   $('disconnectBtn').addEventListener('click', () => {
+    flushPendingMouse();
+    flushPendingTouch();
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     sendJson({ type: 'disconnect' });
   });
@@ -1729,7 +1761,11 @@
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else stage.requestFullscreen().catch(() => {});
   });
-  $('releaseBtn').addEventListener('click', () => sendJson({ type: 'release_all' }));
+  $('releaseBtn').addEventListener('click', () => {
+    flushPendingMouse();
+    flushPendingTouch();
+    sendJson({ type: 'release_all' });
+  });
   $('hideHudBtn').addEventListener('click', () => setHudVisible(false));
   $('showHudBtn').addEventListener('click', () => setHudVisible(true));
 
@@ -1742,14 +1778,20 @@
   });
   canvas.addEventListener('mousemove', (ev) => {
     if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
-    if (ev.movementX !== 0 || ev.movementY !== 0) sendJson({ type: 'mouse_rel', dx: ev.movementX, dy: ev.movementY });
+    if (ev.movementX !== 0 || ev.movementY !== 0) {
+      pendingRelDx += ev.movementX;
+      pendingRelDy += ev.movementY;
+      if (!pendingRelRaf) pendingRelRaf = requestAnimationFrame(flushPendingMouse);
+    }
   });
   canvas.addEventListener('mousedown', (ev) => {
     if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    flushPendingMouse();
     sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
   });
   canvas.addEventListener('mouseup', (ev) => {
     if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    flushPendingMouse();
     sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
   });
   canvas.addEventListener('pointerdown', (ev) => {
@@ -1764,12 +1806,13 @@
   canvas.addEventListener('pointermove', (ev) => {
     if (!viewerConnected || inputMode !== 'touch' || !touchPointerDown) return;
     ev.preventDefault();
-    const pt = mapCanvasToAbs(ev);
-    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    pendingTouchPt = mapCanvasToAbs(ev);
+    if (!pendingTouchRaf) pendingTouchRaf = requestAnimationFrame(flushPendingTouch);
   });
   function endTouchPointer(ev) {
     if (!touchPointerDown) return;
     touchPointerDown = false;
+    flushPendingTouch();
     const pt = mapCanvasToAbs(ev);
     sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
     sendJson({ type: 'mouse_btn', code: 0, pressed: false });
@@ -1780,6 +1823,7 @@
     if (!viewerConnected) return;
     if (inputMode === 'pc' && document.pointerLockElement !== canvas) return;
     ev.preventDefault();
+    flushPendingMouse();
     sendJson({
       type: 'mouse_wheel',
       wx: ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1),
@@ -1796,6 +1840,7 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
+      flushPendingMouse();
       sendJson({ type: 'key', code: hid, pressed: true });
     }
   });
@@ -1804,15 +1849,21 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
+      flushPendingMouse();
       sendJson({ type: 'key', code: hid, pressed: false });
     }
   });
   document.addEventListener('pointerlockchange', () => {
-    if (viewerConnected && inputMode === 'pc' && document.pointerLockElement !== canvas) sendJson({ type: 'release_all' });
+    if (viewerConnected && inputMode === 'pc' && document.pointerLockElement !== canvas) {
+      flushPendingMouse();
+      sendJson({ type: 'release_all' });
+    }
   });
   window.addEventListener('blur', () => {
     if (viewerConnected) {
       touchPointerDown = false;
+      flushPendingMouse();
+      flushPendingTouch();
       sendJson({ type: 'release_all' });
     }
   });

@@ -231,6 +231,7 @@ final class DesktopAppBridge
 
     private function handleNewConnection(ConnectionInterface $conn): void
     {
+        LiveVideoStreamer::enableTcpNoDelay($conn);
         $reqBuf = '';
         $upgraded = false;
         $connId = spl_object_id($conn);
