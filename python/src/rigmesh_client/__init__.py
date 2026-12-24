@@ -71,6 +71,33 @@ class RigmeshClient:
     def doctor(self) -> dict[str, Any]:
         return self.request("doctor").header
 
+    def storage_shares(self) -> dict[str, Any]:
+        return self.request("storage-shares").header
+
+    def storage_list(self, share_id: str, path: str = "") -> dict[str, Any]:
+        return self.request("storage-list", {"share_id": share_id, "path": path}).header
+
+    def storage_stat(self, share_id: str, path: str, include_hash: bool = False) -> dict[str, Any]:
+        return self.request("storage-stat", {"share_id": share_id, "path": path, "include_hash": include_hash}).header
+
+    def storage_read(self, share_id: str, path: str, offset: int = 0, length: int = 1_048_576) -> IpcFrame:
+        return self.request("storage-read", {"share_id": share_id, "path": path, "offset": offset, "length": length})
+
+    def storage_write(self, share_id: str, path: str, data: bytes) -> dict[str, Any]:
+        return self.request("storage-write", {"share_id": share_id, "path": path}, data).header
+
+    def storage_delete(self, share_id: str, path: str, recursive: bool = False) -> dict[str, Any]:
+        return self.request("storage-delete", {"share_id": share_id, "path": path, "recursive": recursive}).header
+
+    def storage_pool(self) -> dict[str, Any]:
+        return self.request("storage-pool").header
+
+    def storage_pool_put(self, key: str, data: bytes) -> dict[str, Any]:
+        return self.request("storage-pool-put", {"key": key}, data).header
+
+    def storage_pool_get(self, key: str) -> IpcFrame:
+        return self.request("storage-pool-get", {"key": key})
+
     def run_with_fallback(
         self,
         workload_id: str,

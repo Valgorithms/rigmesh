@@ -93,6 +93,16 @@
                                                               "valgorithms/rigmesh-vgpu":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-storage",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-storage":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -109,6 +119,7 @@
                     "valgorithms/rigmesh-placement":  "@dev",
                     "valgorithms/rigmesh-protocol":  "@dev",
                     "valgorithms/rigmesh-security":  "@dev",
+                    "valgorithms/rigmesh-storage":  "@dev",
                     "valgorithms/rigmesh-transport":  "@dev",
                     "valgorithms/rigmesh-vgpu":  "@dev"
                 },

@@ -70,6 +70,73 @@ class RigmeshClientTest(unittest.TestCase):
         self.assertEqual(res, b"fallback:abc")
         self.assertEqual(where, "local-fallback")
 
+    def test_storage_and_pool_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            files: dict[tuple[str, str], bytes] = {}
+            objs: dict[str, bytes] = {}
+            for _ in range(9):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    payload = conn.recv(p_len) if p_len else b""
+                    op = hdr.get("op")
+                    out_p = b""
+                    if op == "storage-shares":
+                        out_h = {"ok": True, "shares": [{"share_id": "models"}]}
+                    elif op == "storage-write":
+                        files[(hdr["share_id"], hdr["path"])] = payload
+                        out_h = {"ok": True, "entry": {"path": hdr["path"], "size_bytes": len(payload)}}
+                    elif op == "storage-list":
+                        out_h = {"ok": True, "entries": [{"path": p} for (s, p) in files if s == hdr["share_id"]]}
+                    elif op == "storage-stat":
+                        b = files[(hdr["share_id"], hdr["path"])]
+                        out_h = {"ok": True, "entry": {"path": hdr["path"], "size_bytes": len(b)}}
+                    elif op == "storage-read":
+                        out_p = files[(hdr["share_id"], hdr["path"])]
+                        out_h = {"ok": True, "length": len(out_p), "eof": True}
+                    elif op == "storage-delete":
+                        deleted = files.pop((hdr["share_id"], hdr["path"]), None) is not None
+                        out_h = {"ok": True, "deleted": deleted}
+                    elif op == "storage-pool":
+                        out_h = {"ok": True, "pool": {"available": True, "object_count": len(objs)}}
+                    elif op == "storage-pool-put":
+                        objs[hdr["key"]] = payload
+                        out_h = {"ok": True, "object": {"key": hdr["key"], "size_bytes": len(payload)}}
+                    elif op == "storage-pool-get":
+                        out_p = objs[hdr["key"]]
+                        out_h = {"ok": True, "key": hdr["key"], "length": len(out_p)}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), len(out_p)) + hdr_raw + out_p)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            self.assertEqual(c.storage_shares()["shares"][0]["share_id"], "models")
+            self.assertEqual(c.storage_write("models", "a.bin", b"1234")["entry"]["size_bytes"], 4)
+            self.assertEqual(c.storage_list("models")["entries"][0]["path"], "a.bin")
+            self.assertEqual(c.storage_stat("models", "a.bin")["entry"]["size_bytes"], 4)
+            self.assertEqual(c.storage_read("models", "a.bin").payload, b"1234")
+            self.assertTrue(c.storage_delete("models", "a.bin")["deleted"])
+            self.assertEqual(c.storage_pool_put("k1", b"pooled")["object"]["size_bytes"], 6)
+            self.assertEqual(c.storage_pool()["pool"]["object_count"], 1)
+            self.assertEqual(c.storage_pool_get("k1").payload, b"pooled")
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

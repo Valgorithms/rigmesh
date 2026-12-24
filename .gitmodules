@@ -38,3 +38,7 @@
 	path = components/rigmesh-android
 	url = https://github.com/Valgorithms/rigmesh-android.git
 	branch = master
+[submodule "components/rigmesh-storage"]
+	path = components/rigmesh-storage
+	url = https://github.com/Valgorithms/rigmesh-storage.git
+	branch = master
