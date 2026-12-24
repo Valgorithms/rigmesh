@@ -40,7 +40,7 @@ final class DesktopAppBridge
     private ?SocketServer $server = null;
     private int $boundPort = 0;
 
-    /** @var array<int, array{conn: ConnectionInterface, buf: string}> */
+    /** @var array<int, array{conn: ConnectionInterface, buf: string, congested: bool}> */
     private array $wsClients = [];
 
     /** @var list<array{ts: string, level: string, message: string}> */
@@ -84,8 +84,8 @@ final class DesktopAppBridge
             $this->htmlTemplate = $html;
         }
 
-        $this->viewer->setBinaryBroadcastHook(function (string $packed): void {
-            $this->broadcastBinary($packed);
+        $this->viewer->setBinaryBroadcastHook(function (string $packed, bool $isKeyframe = false): void {
+            $this->broadcastBinary($packed, $isKeyframe);
         });
         $this->viewer->setStatusBroadcastHook(function (array $status): void {
             $this->broadcastJson([...$status, 'type' => 'viewer_status']);
@@ -362,7 +362,12 @@ final class DesktopAppBridge
                     . "\r\n";
                 $conn->write($upgradeReply);
                 $upgraded = true;
-                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing];
+                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing, 'congested' => false];
+                $conn->on('drain', function () use ($connId): void {
+                    if (isset($this->wsClients[$connId])) {
+                        $this->wsClients[$connId]['congested'] = false;
+                    }
+                });
 
                 $this->sendWsJson($conn, $this->desktopStatusPayload());
                 $this->sendWsJson($conn, [...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
@@ -924,14 +929,19 @@ final class DesktopAppBridge
         }
     }
 
-    private function broadcastBinary(string $payload): void
+    private function broadcastBinary(string $payload, bool $isKeyframe = false): void
     {
         if ($this->wsClients === []) {
             return;
         }
         $wire = ViewerWebBridge::encodeWsFrame($payload, 0x2);
-        foreach ($this->wsClients as $entry) {
-            $entry['conn']->write($wire);
+        foreach ($this->wsClients as $id => $entry) {
+            if (($entry['congested'] ?? false) === true && !$isKeyframe) {
+                continue;
+            }
+            if ($entry['conn']->write($wire) === false) {
+                $this->wsClients[$id]['congested'] = true;
+            }
         }
     }
 

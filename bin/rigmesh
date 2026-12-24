@@ -746,7 +746,21 @@ if ($cmd === 'serve') {
                 if ($targetTokens === []) {
                     return;
                 }
-                $fragments = MediaPacketCodec::fragment($frame, 1170);
+                $allSkipCrc = $activeStreamSessions !== [];
+                $minMtu = 1400;
+                foreach ($activeStreamSessions as $meta) {
+                    if (($meta['skip_crc'] ?? false) !== true) {
+                        $allSkipCrc = false;
+                    }
+                    $sessMtu = isset($meta['max_fragment_payload']) ? (int) $meta['max_fragment_payload'] : 1170;
+                    if ($sessMtu < $minMtu) {
+                        $minMtu = max(512, $sessMtu);
+                    }
+                }
+                if ($activeStreamSessions === []) {
+                    $minMtu = 1170;
+                }
+                $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
                     foreach ($fragments as $frag) {
                         $udpServer->sendDatagram($token, $frag);
@@ -1037,14 +1051,20 @@ if ($cmd === 'serve') {
                                     unset($activeStreamSessions[$oldSid]);
                                 }
                             }
+                            $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
                             $activeStreamSessions[$sid] = [
                                 'peer_id' => $remotePeerId,
                                 'last_seen_unix' => time(),
                                 'udp_token' => $udpServer?->currentRequestSessionToken(),
                                 'profile' => $effectiveProfile,
+                                'skip_crc' => (($frame->header['rmms_skip_crc'] ?? false) === true),
+                                'max_fragment_payload' => max(512, min(1400, (int) ($frame->header['max_fragment_payload'] ?? 1170))),
+                                'draw_mouse' => $effDrawMouse,
                             ];
                         }
-                        if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile) || count($activeStreamSessions) === 1)) {
+                        $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
+                        if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1)) {
+                            $liveVideoStreamer->setDrawMouse($effDrawMouse);
                             $liveVideoStreamer->restart($effectiveProfile);
                         }
                     }
@@ -1645,7 +1665,21 @@ if ($cmd === 'desktop') {
                 if ($targetTokens === []) {
                     return;
                 }
-                $fragments = MediaPacketCodec::fragment($frame, 1170);
+                $allSkipCrc = $activeStreamSessions !== [];
+                $minMtu = 1400;
+                foreach ($activeStreamSessions as $meta) {
+                    if (($meta['skip_crc'] ?? false) !== true) {
+                        $allSkipCrc = false;
+                    }
+                    $sessMtu = isset($meta['max_fragment_payload']) ? (int) $meta['max_fragment_payload'] : 1170;
+                    if ($sessMtu < $minMtu) {
+                        $minMtu = max(512, $sessMtu);
+                    }
+                }
+                if ($activeStreamSessions === []) {
+                    $minMtu = 1170;
+                }
+                $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
                     foreach ($fragments as $frag) {
                         $udpServer->sendDatagram($token, $frag);
@@ -1897,14 +1931,20 @@ if ($cmd === 'desktop') {
                                         unset($activeStreamSessions[$oldSid]);
                                     }
                                 }
+                                $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
                                 $activeStreamSessions[$sid] = [
                                     'peer_id' => $remotePeerId,
                                     'last_seen_unix' => time(),
                                     'udp_token' => $udpServer?->currentRequestSessionToken(),
                                     'profile' => $effectiveProfile,
+                                    'skip_crc' => (($frame->header['rmms_skip_crc'] ?? false) === true),
+                                    'max_fragment_payload' => max(512, min(1400, (int) ($frame->header['max_fragment_payload'] ?? 1170))),
+                                    'draw_mouse' => $effDrawMouse,
                                 ];
                             }
-                            if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile) || count($activeStreamSessions) === 1)) {
+                            $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
+                            if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1)) {
+                                $liveVideoStreamer->setDrawMouse($effDrawMouse);
                                 $liveVideoStreamer->restart($effectiveProfile);
                             }
                             $desktopBridge?->pushLog('info', "Streaming {$effWidth}x{$effHeight} @ {$effFps} fps ({$effBitrate} kbps) to peer");

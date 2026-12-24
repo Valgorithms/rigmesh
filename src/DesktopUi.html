@@ -676,6 +676,7 @@
           <button id="disconnectBtn">Disconnect</button>
           <button id="modePcBtn" class="active" title="Direct mouse + keyboard (use Game Lock for FPS)">PC Mode</button>
           <button id="lockMouseBtn" title="Lock cursor for games / relative mouse (Esc to unlock)">Game Lock</button>
+          <button id="remoteCursorBtn" class="active" title="Toggle remote captured cursor (hide in Direct Mouse Mode to avoid double cursor)">Remote Cursor: On</button>
           <button id="modeTouchBtn" title="Direct tap and drag for Android">Touch Mode</button>
           <button id="navBackBtn">Back</button>
           <button id="navHomeBtn">Home</button>
@@ -864,6 +865,7 @@
   // Viewer state
   let viewerConnected = false;
   let inputMode = 'pc';
+  let drawRemoteCursor = true;
   let autoModeSetForSession = false;
   let scaleMode = 'fit';
   let touchPointerDown = false;
@@ -979,7 +981,7 @@
     resetDecoder(true);
     const prof = selectedViewerProfile();
     showViewerBanner(`Connecting encrypted UDP stream to ${clean} (${prof.width}x${prof.height} @ ${prof.fps} fps, ${Math.round(prof.bitrate / 1000)} Mbps)...`);
-    sendJson({ type: 'connect', target: clean, ...prof });
+    sendJson({ type: 'connect', target: clean, draw_mouse: drawRemoteCursor, ...prof });
   }
 
   function renderDesktopState(st) {
@@ -1286,6 +1288,13 @@
     }
   }
 
+  function updateRemoteCursorButton() {
+    const btn = $('remoteCursorBtn');
+    if (!btn) return;
+    btn.classList.toggle('active', drawRemoteCursor);
+    btn.textContent = drawRemoteCursor ? 'Remote Cursor: On' : 'Remote Cursor: Off';
+  }
+
   function setInputMode(mode) {
     inputMode = mode === 'touch' ? 'touch' : 'pc';
     $('modePcBtn').classList.toggle('active', inputMode === 'pc');
@@ -1293,6 +1302,8 @@
     const isTouch = inputMode === 'touch';
     const lockBtn = $('lockMouseBtn');
     if (lockBtn) lockBtn.classList.toggle('hidden', isTouch);
+    const cursorBtn = $('remoteCursorBtn');
+    if (cursorBtn) cursorBtn.classList.toggle('hidden', isTouch);
     ['navBackBtn', 'navHomeBtn', 'navRecentsBtn'].forEach((id) => {
       const btn = $(id);
       if (btn) btn.classList.toggle('hidden', !isTouch);
@@ -1301,6 +1312,7 @@
       document.exitPointerLock();
     }
     updateLockButton();
+    updateRemoteCursorButton();
   }
 
   function setHudVisible(visible) {
@@ -1856,8 +1868,19 @@
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock();
     } else {
+      if (!drawRemoteCursor) {
+        showToast('Tip: Enable "Remote Cursor" when using Game Lock so you can see the remote pointer.');
+      }
       canvas.focus({ preventScroll: true });
       canvas.requestPointerLock?.();
+    }
+  });
+  $('remoteCursorBtn').addEventListener('click', () => {
+    drawRemoteCursor = !drawRemoteCursor;
+    updateRemoteCursorButton();
+    const activeTarget = ($('targetInput').value || $('peerSelect').value || '').trim();
+    if (viewerConnected && activeTarget) {
+      connectToPeer(activeTarget);
     }
   });
   $('navBackBtn').addEventListener('click', () => sendJson({ type: 'android_nav', action: 'back' }));

@@ -48,7 +48,7 @@ final class ViewerWebBridge
     private ?SocketServer $server = null;
     private int $boundPort = 0;
 
-    /** @var array<int, array{conn: ConnectionInterface, buf: string}> */
+    /** @var array<int, array{conn: ConnectionInterface, buf: string, congested: bool}> */
     private array $wsClients = [];
 
     private ?UdpTransportClient $udpClient = null;
@@ -59,6 +59,7 @@ final class ViewerWebBridge
 
     private int $connectGeneration = 0;
     private bool $connected = false;
+    private bool $drawRemoteCursor = true;
     private string $targetLabel = '';
     private string $targetEndpoint = '';
     private string $remoteOsEnv = 'unknown';
@@ -349,14 +350,20 @@ final class ViewerWebBridge
                         return 0.0;
                     }
                 )
-                ->then(function () use ($gen, $udp, $stream, $profile): PromiseInterface {
+                ->then(function () use ($gen, $udp, $stream, $profile, $host): PromiseInterface {
                     if ($gen !== $this->connectGeneration) {
                         $udp->close();
 
                         return resolve(null);
                     }
 
-                    return $stream->openSession('desktop', $profile);
+                    return $stream->openSession(
+                        'desktop',
+                        $profile,
+                        preferSkipCrc: true,
+                        maxFragmentPayload: self::isPrivateLanHost($host) ? 1400 : 1170,
+                        drawMouse: $this->drawRemoteCursor,
+                    );
                 })
                 ->then(function ($desc) use ($gen, $udp, $peripherals): PromiseInterface {
                     if ($gen !== $this->connectGeneration) {
@@ -581,6 +588,7 @@ final class ViewerWebBridge
             'hid_live' => $this->hidLive,
             'video_mode' => $this->remoteVideoMode,
             'video_warning' => $this->videoWarning,
+            'draw_mouse' => $this->drawRemoteCursor,
             'rtt_ms' => $this->rttMs,
             'width' => $this->videoWidth,
             'height' => $this->videoHeight,
@@ -598,6 +606,48 @@ final class ViewerWebBridge
         $h = strtolower(trim($host, " \t\n\r\0\x0B[]"));
 
         return $h === '127.0.0.1' || $h === 'localhost' || $h === '::1';
+    }
+
+    public static function isPrivateLanHost(string $host): bool
+    {
+        $h = strtolower(trim($host, " \t\n\r\0\x0B[]"));
+        if ($h === '') {
+            return false;
+        }
+        if ($h === 'localhost' || $h === '::1') {
+            return true;
+        }
+        $packed = @inet_pton($h);
+        if (!is_string($packed)) {
+            return false;
+        }
+        if (strlen($packed) === 16) {
+            if ($packed === str_repeat("\x00", 15) . "\x01") {
+                return true;
+            }
+            $b0 = ord($packed[0]);
+            $b1 = ord($packed[1]);
+            // fc00::/7 (ULA) or fe80::/10 (link-local)
+            if (($b0 & 0xFE) === 0xFC || ($b0 === 0xFE && ($b1 & 0xC0) === 0x80)) {
+                return true;
+            }
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            if (substr($packed, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
+                $packed = substr($packed, 12, 4);
+            } else {
+                return false;
+            }
+        }
+        if (strlen($packed) !== 4) {
+            return false;
+        }
+        $o0 = ord($packed[0]);
+        $o1 = ord($packed[1]);
+
+        return $o0 === 127
+            || $o0 === 10
+            || ($o0 === 172 && $o1 >= 16 && $o1 <= 31)
+            || ($o0 === 192 && $o1 === 168);
     }
 
     public static function encodeWsFrame(string $payload, int $opcode = 0x1): string
@@ -849,7 +899,12 @@ final class ViewerWebBridge
                     . "\r\n";
                 $conn->write($upgradeReply);
                 $upgraded = true;
-                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing];
+                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing, 'congested' => false];
+                $conn->on('drain', function () use ($connId): void {
+                    if (isset($this->wsClients[$connId])) {
+                        $this->wsClients[$connId]['congested'] = false;
+                    }
+                });
 
                 $this->sendWsJson($conn, $this->statusPayload());
                 if ($this->connected && $this->lastKeyframeMessage !== null) {
@@ -968,6 +1023,9 @@ final class ViewerWebBridge
     {
         $type = (string) ($msg['type'] ?? '');
         if ($type === 'connect') {
+            if (array_key_exists('draw_mouse', $msg)) {
+                $this->drawRemoteCursor = (bool) $msg['draw_mouse'];
+            }
             if (
                 isset($msg['width'])
                 || isset($msg['height'])
@@ -1191,8 +1249,13 @@ final class ViewerWebBridge
         }
         if ($this->wsClients !== []) {
             $wire = self::encodeWsFrame($packed, 0x2);
-            foreach ($this->wsClients as $entry) {
-                $entry['conn']->write($wire);
+            foreach ($this->wsClients as $id => $entry) {
+                if (!$frame->isKeyframe && ($entry['congested'] ?? false) === true) {
+                    continue;
+                }
+                if ($entry['conn']->write($wire) === false) {
+                    $this->wsClients[$id]['congested'] = true;
+                }
             }
         }
     }
@@ -1219,6 +1282,12 @@ final class ViewerWebBridge
                 requestIdr: $needsIdr,
             );
             $this->streamClient->sendFeedback($feedback)->then(static fn () => null, static fn () => null);
+            $this->udpClient?->probeRttMs(0.8)->then(
+                function (float $rtt): void {
+                    $this->rttMs = round($rtt, 2);
+                },
+                static fn () => null,
+            );
             $this->broadcastStatus();
         });
     }
