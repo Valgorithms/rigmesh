@@ -9,6 +9,7 @@ param(
     [switch]$NoAutoUpdate,
     [switch]$SkipStartupUpdate,
     [switch]$KeepExisting,
+    [switch]$Restart,
     [int]$UpdateIntervalSeconds = 300
 )
 
@@ -129,7 +130,23 @@ function Build-DesktopUrl {
     return $BaseUrl
 }
 
+function Get-LocalRepoVersion {
+    param([Parameter(Mandatory)][string]$Dir)
+    try {
+        $tag = (& git -C $Dir tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>$null | Select-Object -First 1)
+        if (-not $tag) {
+            $tag = (& git -C $Dir describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null | Select-Object -First 1)
+        }
+        if ($tag) {
+            return ([string]$tag).Trim().TrimStart('v', 'V')
+        }
+    } catch {
+    }
+    return ''
+}
+
 function Test-ExistingDesktopInstance {
+    param([string]$ExpectedVersion = '')
     if (-not (Test-Path $SessionPath)) {
         return $null
     }
@@ -145,6 +162,11 @@ function Test-ExistingDesktopInstance {
         if ($resp.StatusCode -eq 200) {
             $body = $resp.Content | ConvertFrom-Json
             if ($body.ok -eq $true -and $body.schema -eq 'rigmesh.desktop.ping.v1') {
+                $runningVersion = [string]($body.version)
+                if ($ExpectedVersion -and $runningVersion -and $runningVersion -ne $ExpectedVersion) {
+                    Write-DesktopLog "Running Rigmesh Desktop v$runningVersion is older than on-disk v$ExpectedVersion; restarting..."
+                    return $null
+                }
                 return [string]($sess.url)
             }
         }
@@ -163,8 +185,9 @@ if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $phpDir.T
 $updateScript = Join-Path $RepoRoot 'scripts\update-windows.ps1'
 $effectiveLabel = if ($Label -and $Label.Trim() -ne '') { $Label.Trim() } else { $env:COMPUTERNAME }
 
-# Single-instance handoff
-$existingUrl = Test-ExistingDesktopInstance
+# Single-instance handoff (skipped on -Restart or when running version differs from disk)
+$diskVersion = Get-LocalRepoVersion -Dir $RepoRoot
+$existingUrl = if ($Restart) { $null } else { Test-ExistingDesktopInstance -ExpectedVersion $diskVersion }
 if ($existingUrl) {
     Write-DesktopLog 'Existing Rigmesh Desktop instance detected; focusing new app window.'
     if (-not $NoOpen) {

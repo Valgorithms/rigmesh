@@ -31,6 +31,7 @@ final class LiveVideoStreamer
     private ?SocketServer $tcpServer = null;
     private ?ConnectionInterface $activeConn = null;
     private ?TimerInterface $startupTimer = null;
+    private ?TimerInterface $flushTimer = null;
 
     /** @var resource|null */
     private $proc = null;
@@ -48,6 +49,8 @@ final class LiveVideoStreamer
     private string $buffer = '';
     private string $cachedSps = '';
     private string $cachedPps = '';
+    private string $pendingAu = '';
+    private bool $pendingIsKeyframe = false;
 
     /**
      * @param callable(EncodedFrame): void $onFrame
@@ -67,8 +70,9 @@ final class LiveVideoStreamer
 
     /**
      * Extract complete H.264 Annex-B access units from an arbitrary TCP byte stream.
-     * Caches SPS (type 7) and PPS (type 8) and prepends them to every IDR keyframe (type 5)
-     * so late-joining or recovering Android MediaCodec decoders configure immediately.
+     * Merges multi-slice pictures (ITU-T H.264 §7.3.3 first_mb_in_slice == 0 MSB check)
+     * into one access unit per video frame, caches SPS (type 7) and PPS (type 8), and
+     * prepends them to every IDR keyframe (type 5) so late-joining decoders configure immediately.
      *
      * @return list<array{payload: string, is_keyframe: bool}>
      */
@@ -76,6 +80,8 @@ final class LiveVideoStreamer
         string &$buffer,
         string &$cachedSps,
         string &$cachedPps,
+        ?string &$pendingAu = null,
+        bool &$pendingIsKeyframe = false,
     ): array {
         $units = [];
         $first = self::findStartCode($buffer, 0);
@@ -86,6 +92,22 @@ final class LiveVideoStreamer
 
             return [];
         }
+
+        $stateful = ($pendingAu !== null);
+        $acc = $stateful ? $pendingAu : '';
+        $accKey = $stateful ? $pendingIsKeyframe : false;
+
+        $flushAcc = static function () use (&$units, &$acc, &$accKey, &$cachedSps, &$cachedPps): void {
+            if ($acc === '') {
+                return;
+            }
+            $units[] = [
+                'payload' => $accKey ? ($cachedSps . $cachedPps . $acc) : $acc,
+                'is_keyframe' => $accKey,
+            ];
+            $acc = '';
+            $accKey = false;
+        };
 
         while (true) {
             $nalStart = $first[0] + $first[1];
@@ -99,23 +121,44 @@ final class LiveVideoStreamer
             if ($nal !== '') {
                 $nalType = ord($nal[0]) & 0x1F;
                 if ($nalType === 7) {
+                    $flushAcc();
                     $cachedSps = "\x00\x00\x00\x01" . $nal;
                 } elseif ($nalType === 8) {
+                    $flushAcc();
                     $cachedPps = "\x00\x00\x00\x01" . $nal;
-                } elseif ($nalType === 5) {
-                    $units[] = [
-                        'payload' => $cachedSps . $cachedPps . "\x00\x00\x00\x01" . $nal,
-                        'is_keyframe' => true,
-                    ];
-                } elseif ($nalType === 1) {
-                    $units[] = [
-                        'payload' => "\x00\x00\x00\x01" . $nal,
-                        'is_keyframe' => false,
-                    ];
+                } elseif ($nalType === 6 || $nalType === 9) {
+                    $flushAcc();
+                } elseif ($nalType === 5 || $nalType === 1) {
+                    $isFirstSlice = strlen($nal) > 1 ? ((ord($nal[1]) & 0x80) !== 0) : true;
+                    if ($isFirstSlice && $acc !== '') {
+                        $flushAcc();
+                    }
+                    if ($nalType === 5) {
+                        $accKey = true;
+                    }
+                    $acc .= "\x00\x00\x00\x01" . $nal;
                 }
             }
 
             $first = $next;
+        }
+
+        $tailOff = $first[1];
+        $tailLen = strlen($buffer) - $tailOff;
+        if ($acc !== '' && $tailLen >= 1) {
+            $tailType = ord($buffer[$tailOff]) & 0x1F;
+            if ($tailType === 6 || $tailType === 7 || $tailType === 8 || $tailType === 9) {
+                $flushAcc();
+            } elseif (($tailType === 1 || $tailType === 5) && $tailLen >= 2 && (ord($buffer[$tailOff + 1]) & 0x80) !== 0) {
+                $flushAcc();
+            }
+        }
+
+        if ($stateful) {
+            $pendingAu = $acc;
+            $pendingIsKeyframe = $accKey;
+        } elseif ($acc !== '') {
+            $flushAcc();
         }
 
         if (strlen($buffer) > self::MAX_BUFFER_BYTES) {
@@ -123,6 +166,33 @@ final class LiveVideoStreamer
         }
 
         return $units;
+    }
+
+    /**
+     * Flush an accumulated pending H.264 access unit when no trailing delimiter has arrived.
+     *
+     * @return array{payload: string, is_keyframe: bool}|null
+     */
+    public static function flushPendingAccessUnit(
+        string &$pendingAu,
+        bool &$pendingIsKeyframe,
+        string $cachedSps,
+        string $cachedPps,
+    ): ?array {
+        if ($pendingAu === '') {
+            $pendingIsKeyframe = false;
+
+            return null;
+        }
+        $isKey = $pendingIsKeyframe;
+        $payload = $isKey ? ($cachedSps . $cachedPps . $pendingAu) : $pendingAu;
+        $pendingAu = '';
+        $pendingIsKeyframe = false;
+
+        return [
+            'payload' => $payload,
+            'is_keyframe' => $isKey,
+        ];
     }
 
     /**
@@ -206,9 +276,9 @@ final class LiveVideoStreamer
         ];
 
         if ($encoder === 'h264_nvenc') {
-            $cmd = [...$cmd, '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc', 'cbr', '-forced-idr', '1'];
+            $cmd = [...$cmd, '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
         } elseif ($encoder === 'libx264') {
-            $cmd = [...$cmd, '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0'];
+            $cmd = [...$cmd, '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1'];
         } elseif ($encoder === 'h264_amf') {
             $cmd = [...$cmd, '-usage', 'ultralowlatency'];
         } elseif ($encoder === 'h264_qsv') {
@@ -237,6 +307,10 @@ final class LiveVideoStreamer
             $this->loop->cancelTimer($this->startupTimer);
             $this->startupTimer = null;
         }
+        if ($this->flushTimer !== null) {
+            $this->loop->cancelTimer($this->flushTimer);
+            $this->flushTimer = null;
+        }
         if ($this->activeConn !== null) {
             $this->activeConn->close();
             $this->activeConn = null;
@@ -259,6 +333,8 @@ final class LiveVideoStreamer
         $this->buffer = '';
         $this->cachedSps = '';
         $this->cachedPps = '';
+        $this->pendingAu = '';
+        $this->pendingIsKeyframe = false;
     }
 
     public function isRunning(): bool
@@ -283,9 +359,15 @@ final class LiveVideoStreamer
 
     private function startInternal(StreamProfile $profile): void
     {
+        if ($this->flushTimer !== null) {
+            $this->loop->cancelTimer($this->flushTimer);
+            $this->flushTimer = null;
+        }
         $this->buffer = '';
         $this->cachedSps = '';
         $this->cachedPps = '';
+        $this->pendingAu = '';
+        $this->pendingIsKeyframe = false;
         $this->framesEmitted = 0;
 
         $server = new SocketServer('127.0.0.1:0', [], $this->loop);
@@ -304,21 +386,36 @@ final class LiveVideoStreamer
                     return;
                 }
                 $this->buffer .= $chunk;
-                $units = self::extractH264AccessUnits($this->buffer, $this->cachedSps, $this->cachedPps);
+                $units = self::extractH264AccessUnits(
+                    $this->buffer,
+                    $this->cachedSps,
+                    $this->cachedPps,
+                    $this->pendingAu,
+                    $this->pendingIsKeyframe,
+                );
                 foreach ($units as $unit) {
-                    $this->frameSeq++;
-                    $this->framesEmitted++;
-                    $frame = new EncodedFrame(
-                        track: MediaTrack::Video,
-                        frameId: $this->frameSeq,
-                        ptsUs: (int) (hrtime(true) / 1_000),
-                        isKeyframe: $unit['is_keyframe'],
-                        codec: 'h264',
-                        payload: $unit['payload'],
-                        width: $profile->width,
-                        height: $profile->height,
-                    );
-                    ($this->onFrame)($frame);
+                    $this->emitUnit($unit, $profile);
+                }
+                if ($this->flushTimer !== null) {
+                    $this->loop->cancelTimer($this->flushTimer);
+                    $this->flushTimer = null;
+                }
+                if ($this->pendingAu !== '') {
+                    $this->flushTimer = $this->loop->addTimer(0.005, function () use ($profile): void {
+                        $this->flushTimer = null;
+                        if (!$this->running) {
+                            return;
+                        }
+                        $unit = self::flushPendingAccessUnit(
+                            $this->pendingAu,
+                            $this->pendingIsKeyframe,
+                            $this->cachedSps,
+                            $this->cachedPps,
+                        );
+                        if ($unit !== null) {
+                            $this->emitUnit($unit, $profile);
+                        }
+                    });
                 }
             });
             $conn->on('close', function (): void {
@@ -361,6 +458,26 @@ final class LiveVideoStreamer
                 $this->handleUnexpectedExitOrClose();
             }
         });
+    }
+
+    /**
+     * @param array{payload: string, is_keyframe: bool} $unit
+     */
+    private function emitUnit(array $unit, StreamProfile $profile): void
+    {
+        $this->frameSeq++;
+        $this->framesEmitted++;
+        $frame = new EncodedFrame(
+            track: MediaTrack::Video,
+            frameId: $this->frameSeq,
+            ptsUs: (int) (hrtime(true) / 1_000),
+            isKeyframe: $unit['is_keyframe'],
+            codec: 'h264',
+            payload: $unit['payload'],
+            width: $profile->width,
+            height: $profile->height,
+        );
+        ($this->onFrame)($frame);
     }
 
     private function handleUnexpectedExitOrClose(): void
