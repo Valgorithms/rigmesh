@@ -30,3 +30,11 @@
 	path = components/rigmesh-bench
 	url = https://github.com/Valgorithms/rigmesh-bench.git
 	branch = master
+[submodule "components/rigmesh-vgpu"]
+	path = components/rigmesh-vgpu
+	url = https://github.com/Valgorithms/rigmesh-vgpu.git
+	branch = master
+[submodule "components/rigmesh-android"]
+	path = components/rigmesh-android
+	url = https://github.com/Valgorithms/rigmesh-android.git
+	branch = master

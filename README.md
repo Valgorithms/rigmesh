@@ -1,19 +1,31 @@
 # rigmesh
 
-OS-agnostic distributed hardware-sharing and remote-control framework built on **PHP 8.6 + ReactPHP**, **DiscordPHP**, and pluggable **Python ML workers**, organized as independently reusable `git submodule` repositories.
+OS-agnostic distributed hardware-sharing and remote-control framework built on **PHP 8.6 + ReactPHP**, **DiscordPHP**, a native **C11 Vulkan ICD proxy**, an **Android Kotlin APK**, and pluggable **Python ML workers**, organized as independently reusable `git submodule` repositories.
 
-## Architecture (Modular Submodules)
+## Architecture (10 Modular Submodules)
 
 | Layer | Submodule | Role |
 |---|---|---|
-| **0** | `components/rigmesh-protocol` | Versioned RM01 binary wire framing, DTOs/enums, `Verdict` (`benefits`/`does_not_benefit`/`unknown`), privacy sanitizer (PHP + zero-dep Python) |
-| **1** | `components/rigmesh-env` | OS-agnostic PHP 8.6 version enforcement, managed `php.ini` builder, Composer & pluggable toolchain doctor |
+| **0** | `components/rigmesh-protocol` | Versioned RM01 binary wire framing, DTOs/enums (including `OsEnvironment::Android`, `DeviceKind::VirtualPool`, release/update contracts), `Verdict` (`benefits`/`does_not_benefit`/`unknown`), privacy sanitizer (PHP + zero-dep Python) |
+| **1** | `components/rigmesh-env` | OS-agnostic PHP 8.6 version enforcement, Android OS detection, managed `php.ini` builder, `AutoUpdater` (GitHub Releases + SHA-256 + atomic rollback), Composer & pluggable toolchain doctor |
 | **1** | `components/rigmesh-security` | Ed25519 identity, one-time pairing, rate limiting, mutual-auth X25519+Ed25519 handshake, XChaCha20-Poly1305 AEAD, capability-scoped `SharePolicy` |
 | **1** | `components/rigmesh-placement` | Pure-math benchmark-driven placement verdicts (`unknown` stays local by default), contention relief, hysteresis, backoff, and failover |
 | **1** | `components/rigmesh-hardware` | Runtime CPU/iGPU/dGPU/NPU discovery, telemetry, and loopback RM01 worker backends (OpenVINO/CPU) |
 | **2** | `components/rigmesh-transport` | Pluggable `local`, encrypted `tcp`, `bluetooth`, and deterministic `sim` transports + Wi-Fi/router discovery + cross-OS signal/process runtime |
-| **2** | `components/rigmesh-discord` | DiscordPHP sanitized log sink and capability-gated remote management plane |
+| **2** | `components/rigmesh-discord` | DiscordPHP sanitized log sink and capability-gated remote management plane (`status`, `inventory`, `doctor`, `stop`, `pool`, `vgpu-switch`, `update-check`, `update-apply`) |
 | **3** | `components/rigmesh-bench` | Synthetic workload archetypes, load stressors, WSL2 `tc netem` profiles, accuracy gate, provenance-labeled contributor benchmarks |
+| **3** | `components/rigmesh-vgpu` | `VirtualGpuPool` coordinator, host-mirrored shadow resources, live frame-boundary backend hot-switching, native C11 Vulkan ICD proxy, and anti-cheat remote-stream fallback planner |
+| **3** | `components/rigmesh-android` | Kotlin/Gradle Android APK worker & pool client with wire-compatible RM01 + AEAD crypto, Vulkan/GLES/NNAPI discovery, battery/thermal guardrails, and verified GitHub Releases APK self-updater |
+
+## Virtual Pooled GPU: Honest Boundaries
+
+- Applications targeting Vulkan (or DXVK/Zink without anti-cheat) see a single virtual GPU (`Rigmesh Virtual Pooled GPU`) backed by host-mirrored shadow resources, enabling live frame-boundary switching across local, LAN, and Android GPUs without restarting the application.
+- Games protected by anti-cheat (e.g., Easy Anti-Cheat in Brawlhalla PC) block unsigned user-space Vulkan/DirectX hooks. `RemoteStreamFallbackPlanner` detects and refuses direct injection for anti-cheat targets, emitting a hardware-encoded remote-render stream specification instead.
+
+## Auto-Updating & Automated CI Releases
+
+- Every `rigmesh*` repository includes `.github/workflows/release.yml` to run verification tests and automatically publish SemVer GitHub Releases (with source/binary/APK artifacts, `release-manifest.json`, and `SHA256SUMS.txt`) when Conventional Commits (`feat:`, `fix:`, `perf:`, breaking changes) merge to `master`.
+- `rigmesh-env`'s `AutoUpdater` and `rigmesh-android`'s `GitHubApkUpdater` verify `SHA256SUMS.txt` digests before applying updates, and `AutoUpdater` rolls back automatically if a post-update health check fails.
 
 ## Quick Start (Submodule Usage)
 
@@ -33,6 +45,7 @@ git submodule update --init --recursive
 
 ## Documentation & Benchmarks
 
+- Rigmesh Cloud coordination & merge order: [docs/COORDINATION.md](docs/COORDINATION.md)
 - Two-machine Wi-Fi-first setup (no Ethernet / no port forwarding required): [docs/TWO_PC_SETUP.md](docs/TWO_PC_SETUP.md)
 - Measured Aurora Windows local report (`provenance: measured`, `os_env: windows`): [benchmarks/results/aurora-windows-measured.json](benchmarks/results/aurora-windows-measured.json)
 - Measured Aurora WSL2 local report (`provenance: measured`, `os_env: wsl2`): [benchmarks/results/aurora-wsl2-measured.json](benchmarks/results/aurora-wsl2-measured.json)
@@ -42,7 +55,7 @@ git submodule update --init --recursive
 
 - Nothing listens on the network by default (`SharePolicy::localOnly()`).
 - Never commit `.env`, Discord tokens, SSIDs/BSSIDs, MAC/IP addresses, hostnames, or usernames.
-- See `AGENTS.md` for workflow, single-worktree, offline-tests-first, and PHP-latest policies.
+- See `AGENTS.md` for workflow, single-worktree, offline-tests-first, Rigmesh Cloud coordination, and PHP-latest policies.
 
 ## License
 

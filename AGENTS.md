@@ -8,3 +8,4 @@
 - **Latest PHP only:** Support only the latest stable PHP version (`^8.6`) and prioritize upgrading when newer PHP releases become available.
 - **Honest provenance:** Label every benchmark or hardware result as `measured`, `simulated`, or `untested`, and label WSL2 runs as `wsl2`, never native Linux.
 - **Cross-OS discipline:** Do not rely on POSIX-only signals, `pcntl`, or non-blocking anonymous pipes on Windows; use the cross-OS abstractions defined by `rigmesh`.
+- **Rigmesh Cloud coordination:** Coordinate all cross-repo milestones with the **Rigmesh Cloud** Antigravity project via GitHub PRs, Issues, Releases, and [docs/COORDINATION.md](docs/COORDINATION.md). Before starting work on any `rigmesh*` repository, inspect open PRs, branches, and issues across `Valgorithms/rigmesh*` to avoid conflicting worktrees; use cloud runs for offline Linux/PHP/Vulkan-ICD/Android-APK builds and local desktop sessions for real Windows/GPU/NPU/Android-device hardware measurements.
