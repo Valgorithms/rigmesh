@@ -503,6 +503,163 @@ PY;
         self::assertSame('rigmesh', $decoded['where'] ?? null);
     }
 
+    public function testNodeVgpuBridgeLocalIpcAndApplyUpdateWithRollback(): void
+    {
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $pool = new VirtualGpuPool(
+            poolId: 'pool-v2',
+            displayName: 'Rigmesh Virtual Pooled GPU',
+            members: [
+                new PoolMember('local:lvp.0', new DeviceInfo('lvp.0', DeviceKind::Dgpu, 'Local LVP 0', 'vulkan', 'Mesa', null, 8_589_934_592, Provenance::Simulated, OsEnvironment::LinuxNative), isLocal: true),
+                new PoolMember('local:lvp.1', new DeviceInfo('lvp.1', DeviceKind::Dgpu, 'Local LVP 1', 'vulkan', 'Mesa', null, 8_589_934_592, Provenance::Simulated, OsEnvironment::LinuxNative), isLocal: true),
+            ],
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+        );
+
+        $newBytes = 'verified-v0.2.0-artifact-bytes';
+        $newHash = hash('sha256', $newBytes);
+        $fetcher = new class ($newBytes, $newHash) implements ReleaseFetcherInterface {
+            public function __construct(private string $payload, private string $sha256)
+            {
+            }
+
+            public function fetchLatest(string $repository, bool $allowPrerelease = false, ?string $assetPattern = null): ?ReleaseInfo
+            {
+                return new ReleaseInfo($repository, 'v0.2.0', '0.2.0', 'rigmesh-v0.2.0.bin', 'https://example.invalid/rigmesh-v0.2.0.bin', $this->sha256);
+            }
+
+            public function downloadToFile(string $url, string $destinationPath): void
+            {
+                file_put_contents($destinationPath, $this->payload);
+            }
+        };
+
+        $gate = new AuthorizationGate(['owner-1'], [CapabilityScope::Observe, CapabilityScope::Control, CapabilityScope::EnvManage]);
+        $node = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([$pool]),
+            gate: $gate,
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            vgpuPool: $pool,
+            updater: new AutoUpdater($fetcher),
+            componentVersions: ['Valgorithms/rigmesh' => '0.1.1'],
+        );
+
+        $token = 'umbrella-v2-token';
+        $bridgeAddr = $node->startVgpuBridgeServer($token, '127.0.0.1:0');
+        $ipcAddr = $node->startLocalIpcServer($token, '127.0.0.1:0');
+
+        $codec = new \Valgorithms\Rigmesh\Protocol\Framing\FrameCodec();
+        $connector = new \React\Socket\Connector(['dns' => false, 'timeout' => 2.0], $loop);
+        $bridgeReplies = [];
+        $ipcReplies = [];
+        $doneCount = 0;
+
+        $checkDone = static function () use (&$doneCount, $node, $loop): void {
+            $doneCount++;
+            if ($doneCount === 2) {
+                $node->stop();
+                $loop->stop();
+            }
+        };
+
+        $connector->connect($bridgeAddr)->then(static function (\React\Socket\ConnectionInterface $conn) use ($codec, $token, &$bridgeReplies, $checkDone): void {
+            $buf = '';
+            $conn->on('data', static function (string $chunk) use ($codec, $conn, &$buf, &$bridgeReplies, $checkDone): void {
+                $buf .= $chunk;
+                foreach ($codec->drain($buf) as $f) {
+                    $bridgeReplies[] = $f;
+                }
+                if (count($bridgeReplies) === 3) {
+                    $conn->close();
+                    $checkDone();
+                }
+            });
+            $conn->write($codec->encode(new Frame(['op' => 'open_session', 'token' => $token, 'session_id' => 'umb-1', 'application_id' => 'vk'])));
+            $conn->write($codec->encode(new Frame(['op' => 'switch_backend', 'token' => $token, 'session_id' => 'umb-1', 'target_backend_key' => 'local:lvp.1', 'reason' => 'test_switch'])));
+            $conn->write($codec->encode(new Frame(['op' => 'poll_switch', 'token' => $token, 'session_id' => 'umb-1'])));
+        });
+
+        $sendIpc = static function (array $header) use ($connector, $ipcAddr, $codec, &$ipcReplies): PromiseInterface {
+            return $connector->connect($ipcAddr)->then(static function (\React\Socket\ConnectionInterface $conn) use ($codec, $header, &$ipcReplies): PromiseInterface {
+                $deferred = new \React\Promise\Deferred();
+                $buf = '';
+                $conn->on('data', static function (string $chunk) use ($codec, $conn, &$buf, &$ipcReplies, $deferred): void {
+                    $buf .= $chunk;
+                    $frames = $codec->drain($buf);
+                    if ($frames !== []) {
+                        $ipcReplies[] = $frames[0];
+                        $conn->close();
+                        $deferred->resolve($frames[0]);
+                    }
+                });
+                $conn->write($codec->encode(new Frame($header)));
+
+                return $deferred->promise();
+            });
+        };
+
+        $sendIpc(['op' => 'pool', 'token' => $token])
+            ->then(static fn (): PromiseInterface => $sendIpc(['op' => 'update-check', 'token' => $token]))
+            ->then(static fn () => $checkDone());
+
+        $loop->addTimer(3.0, static function () use ($node, $loop): void {
+            $node->stop();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertCount(3, $bridgeReplies);
+        self::assertTrue($bridgeReplies[0]->header['ok']);
+        self::assertSame('local:lvp.1', $bridgeReplies[1]->header['migration']['to_backend_key']);
+        self::assertSame('local:lvp.1', $bridgeReplies[2]->header['active_backend_key']);
+        self::assertCount(2, $ipcReplies);
+        self::assertSame(17_179_869_184, $ipcReplies[0]->header['pool']['aggregated_memory_bytes']);
+        self::assertSame(1, $ipcReplies[1]->header['updates_available']);
+        self::assertTrue($node->isStopped());
+
+        // Test applyUpdate success + automatic rollback on failing health check
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-node-upd-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0750, true);
+        $target = $tmpDir . DIRECTORY_SEPARATOR . 'artifact.bin';
+        file_put_contents($target, 'old-v0.1.1-bytes');
+
+        try {
+            $rolled = $node->applyUpdate('Valgorithms/rigmesh', $target, null, static fn (): bool => false);
+            self::assertFalse($rolled['applied']);
+            self::assertTrue($rolled['rolled_back']);
+            self::assertSame('old-v0.1.1-bytes', file_get_contents($target));
+
+            $applied = null;
+            $node->commands->dispatch('owner-1', 'update-apply', [
+                'repository' => 'Valgorithms/rigmesh',
+                'target_path' => $target,
+            ])->then(static function (array $r) use (&$applied): void {
+                $applied = $r;
+            });
+            self::assertTrue($applied['ok']);
+            self::assertTrue($applied['data']['applied']);
+            self::assertFalse($applied['data']['rolled_back']);
+            self::assertSame($newBytes, file_get_contents($target));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($tmpDir);
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'

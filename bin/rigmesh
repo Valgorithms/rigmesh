@@ -28,6 +28,53 @@ use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
+function detectRepoVersion(string $dir, string $fallback): string
+{
+    if (!is_dir($dir)) {
+        return $fallback;
+    }
+    $pipes = [];
+    $proc = @proc_open(
+        ['git', '-C', $dir, 'describe', '--tags', '--abbrev=0'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes,
+        null,
+        null,
+        ['bypass_shell' => true],
+    );
+    if (!is_resource($proc)) {
+        return $fallback;
+    }
+    fclose($pipes[0]);
+    $out = trim((string) stream_get_contents($pipes[1]));
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    if (proc_close($proc) === 0 && $out !== '') {
+        return ltrim($out, 'vV');
+    }
+
+    return $fallback;
+}
+
+$root = dirname(__DIR__);
+$componentVersions = [
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.1.1'),
+];
+foreach ([
+    'rigmesh-protocol',
+    'rigmesh-env',
+    'rigmesh-security',
+    'rigmesh-placement',
+    'rigmesh-hardware',
+    'rigmesh-transport',
+    'rigmesh-discord',
+    'rigmesh-bench',
+    'rigmesh-vgpu',
+    'rigmesh-android',
+] as $component) {
+    $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
+}
+
 $runner = new ProcOpenCommandRunner();
 $pythonCmd = PHP_OS_FAMILY === 'Windows' ? ['py', '-3', '--version'] : ['python3', '--version'];
 $osEnv = HostOsDetector::detect();
@@ -58,16 +105,30 @@ $node = new Node(
     osEnv: $osEnv,
     vgpuPool: $pool,
     updater: $updater,
-    componentVersions: [
-        'Valgorithms/rigmesh' => '0.1.0',
-        'Valgorithms/rigmesh-protocol' => '0.1.0',
-        'Valgorithms/rigmesh-env' => '0.1.0',
-        'Valgorithms/rigmesh-vgpu' => '0.1.0',
-        'Valgorithms/rigmesh-android' => '0.1.0',
-    ],
+    componentVersions: $componentVersions,
 );
 
 $cmd = $argv[1] ?? 'status';
+
+if ($cmd === 'serve-vgpu') {
+    $uri = $argv[2] ?? '127.0.0.1:0';
+    $envToken = getenv('RIGMESH_VGPU_TOKEN');
+    $generated = $envToken === false || $envToken === '';
+    $token = $generated ? bin2hex(random_bytes(16)) : $envToken;
+    $address = $node->startVgpuBridgeServer($token, $uri);
+    $info = [
+        'schema' => 'rigmesh.vgpu.bridge.ready.v1',
+        'address' => $address,
+        'pool_id' => $pool->descriptor()->poolId,
+        'token_source' => $generated ? 'ephemeral' : 'env',
+    ];
+    if ($generated) {
+        $info['token'] = $token;
+    }
+    echo json_encode($info, JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    Loop::run();
+    exit(0);
+}
 
 $promise = match ($cmd) {
     'inventory' => $node->inventory(),
