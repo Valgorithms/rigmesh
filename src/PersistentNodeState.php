@@ -255,6 +255,76 @@ final class PersistentNodeState
         ]);
     }
 
+    public function savePairingWindow(
+        string $pin,
+        int $expiresAtUnix,
+        int $attemptsLeft = 5,
+        ?string $label = null,
+    ): void {
+        $digits = LanPairingService::normalizePin($pin);
+        $payload = [
+            'schema' => 'rigmesh.pairing_window.v1',
+            'pin' => $digits,
+            'expires_at_unix' => $expiresAtUnix,
+            'attempts_left' => max(0, $attemptsLeft),
+        ];
+        if ($label !== null && trim($label) !== '') {
+            $payload['label'] = PrivacySanitizer::sanitizeString(trim($label));
+        }
+
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'pairing_window.json', $payload);
+    }
+
+    /**
+     * @return array{pin: string, expires_at_unix: int, attempts_left: int, label: ?string}|null
+     */
+    public function loadPairingWindow(?int $nowUnix = null): ?array
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'pairing_window.json';
+        if (!is_file($path)) {
+            return null;
+        }
+
+        $now = $nowUnix ?? time();
+        $data = $this->readJsonFile($path);
+        $rawPin = (string) ($data['pin'] ?? '');
+        $expiresAt = (int) ($data['expires_at_unix'] ?? 0);
+        $attemptsLeft = (int) ($data['attempts_left'] ?? 0);
+
+        if ($expiresAt <= $now || $attemptsLeft <= 0) {
+            @unlink($path);
+
+            return null;
+        }
+
+        try {
+            $pin = LanPairingService::normalizePin($rawPin);
+        } catch (InvalidArgumentException) {
+            @unlink($path);
+
+            return null;
+        }
+
+        $label = isset($data['label']) && is_string($data['label']) && trim($data['label']) !== ''
+            ? trim($data['label'])
+            : null;
+
+        return [
+            'pin' => $pin,
+            'expires_at_unix' => $expiresAt,
+            'attempts_left' => $attemptsLeft,
+            'label' => $label,
+        ];
+    }
+
+    public function clearPairingWindow(): void
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'pairing_window.json';
+        if (is_file($path)) {
+            @unlink($path);
+        }
+    }
+
     /**
      * @param list<string>|null $scopes
      * @return array<string, mixed>
@@ -341,8 +411,20 @@ final class PersistentNodeState
         ?string $labelOverride = null,
         ?array $scopesOverride = null,
     ): array {
+        $clean = $json;
+        if (str_starts_with($clean, "\xEF\xBB\xBF")) {
+            $clean = substr($clean, 3);
+        }
+        $clean = trim($clean);
+        if (!str_starts_with($clean, '{')) {
+            $start = strpos($clean, '{');
+            $end = strrpos($clean, '}');
+            if ($start !== false && $end !== false && $end > $start) {
+                $clean = substr($clean, $start, $end - $start + 1);
+            }
+        }
         try {
-            $decoded = json_decode($json, true, 16, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($clean, true, 16, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
             throw new InvalidArgumentException('Invalid pairing JSON payload.', 0, $e);
         }
