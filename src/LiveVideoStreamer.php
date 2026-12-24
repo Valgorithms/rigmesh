@@ -247,7 +247,7 @@ final class LiveVideoStreamer
         $h = max(120, $profile->height - ($profile->height % 2));
         $fps = max(5, min(120, $profile->fps));
         $kbps = max(500, $profile->bitrateKbps);
-        $bufKbps = max(1000, (int) ($kbps / 2));
+        $bufKbps = max(500, (int) ($kbps / 4));
         $gop = (string) max(15, $fps);
         $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
 

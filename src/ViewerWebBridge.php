@@ -66,6 +66,7 @@ final class ViewerWebBridge
     private int $videoWidth = 1280;
     private int $videoHeight = 720;
     private int $totalFrames = 0;
+    private int $keyframeCount = 0;
     private int $lastFrameId = 0;
     private int $fpsWindowFrames = 0;
     private float $fpsWindowStart = 0.0;
@@ -292,6 +293,7 @@ final class ViewerWebBridge
             $this->hidDriver = 'none';
             $this->hidLive = false;
             $this->totalFrames = 0;
+            $this->keyframeCount = 0;
             $this->lastFrameId = 0;
             $this->fpsWindowFrames = 0;
             $this->fpsWindowStart = microtime(true);
@@ -402,6 +404,9 @@ final class ViewerWebBridge
         $this->udpClient = null;
         $this->hidDriver = 'none';
         $this->hidLive = false;
+        $this->totalFrames = 0;
+        $this->keyframeCount = 0;
+        $this->lastFrameId = 0;
         $this->lastKeyframeMessage = null;
         $this->currentFps = 0.0;
         $this->remoteVideoMode = 'unknown';
@@ -473,6 +478,7 @@ final class ViewerWebBridge
             'height' => $this->videoHeight,
             'fps' => round($this->currentFps, 1),
             'frames' => $this->totalFrames,
+            'keyframes' => $this->keyframeCount,
             'dropped' => $dropped,
             'error' => $this->lastError,
             'peers' => $this->listPeers(),
@@ -1011,6 +1017,7 @@ final class ViewerWebBridge
 
         $packed = self::packVideoMessage($frame, $this->videoWidth, $this->videoHeight);
         if ($frame->isKeyframe) {
+            $this->keyframeCount++;
             $this->lastKeyframeMessage = $packed;
         }
         if ($this->binaryBroadcastHook !== null) {
@@ -1056,6 +1063,9 @@ final class ViewerWebBridge
         $this->streamClient = null;
         $this->peripheralClient = null;
         $this->sessionId = null;
+        $this->totalFrames = 0;
+        $this->keyframeCount = 0;
+        $this->lastFrameId = 0;
         $this->lastKeyframeMessage = null;
         $this->hidDriver = 'none';
         $this->hidLive = false;

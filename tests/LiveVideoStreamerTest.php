@@ -85,11 +85,18 @@ final class LiveVideoStreamerTest extends TestCase
             'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1',
             $x264Cmd[$x264ParamsIdx + 1] ?? null,
         );
+        $bufIdx = array_search('-bufsize', $x264Cmd, true);
+        self::assertIsInt($bufIdx);
+        self::assertSame('1000k', $x264Cmd[$bufIdx + 1] ?? null);
 
-        $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $profile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
+        $highProfile = new StreamProfile(1280, 720, 30, 12000, VideoCodec::H264);
+        $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
         $audIdx = array_search('-aud', $nvencCmd, true);
         self::assertIsInt($audIdx);
         self::assertSame('1', $nvencCmd[$audIdx + 1] ?? null);
+        $nvBufIdx = array_search('-bufsize', $nvencCmd, true);
+        self::assertIsInt($nvBufIdx);
+        self::assertSame('3000k', $nvencCmd[$nvBufIdx + 1] ?? null);
     }
 
     public function testRealFfmpegLibx264EmitsOneFramePerPictureAndDecodesCleanly(): void
