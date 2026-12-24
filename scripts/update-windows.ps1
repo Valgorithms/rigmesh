@@ -37,10 +37,10 @@ if (Test-Path (Join-Path $PhpDir 'php.exe')) {
     $env:Path = "$PhpDir;$env:Path"
 }
 
-$lockPath = Join-Path $RepoDir '.rigmesh-update.lock'
-$lockHandle = $null
 $statusDir = Join-Path $env:LOCALAPPDATA 'Rigmesh'
 $statusPath = Join-Path $statusDir 'last-update.json'
+$lockPath = Join-Path $statusDir 'update.lock'
+$lockHandle = $null
 
 $updatedGit = $false
 $gitSkippedDirty = $false
@@ -51,6 +51,9 @@ $currentHead = ''
 $errorMessage = ''
 
 try {
+    if (-not (Test-Path $statusDir)) {
+        New-Item -ItemType Directory -Path $statusDir -Force | Out-Null
+    }
     try {
         $lockHandle = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     } catch {
@@ -68,14 +71,14 @@ try {
     }
     $currentHead = $prevHead
 
-    $dirtyLines = & git -C $RepoDir status --porcelain
+    $dirtyLines = & git -C $RepoDir status --porcelain --untracked-files=no --ignore-submodules=all
     if ($LASTEXITCODE -ne 0) {
         throw 'Unable to inspect git working tree status.'
     }
 
     if ($dirtyLines) {
         $gitSkippedDirty = $true
-        Write-Log 'Working tree has local changes; skipping git pull and checking prebuilt binaries only.'
+        Write-Log 'Working tree has tracked local changes; skipping git pull and checking prebuilt binaries only.'
     } else {
         Write-Log 'Fetching latest Rigmesh master and tags...'
         Invoke-Checked git @('-C', $RepoDir, 'fetch', 'origin', 'master', '--tags', '--force') | Out-Host
@@ -97,10 +100,20 @@ try {
         Invoke-Checked git @('-C', $RepoDir, 'submodule', 'update', '--init', '--recursive') | Out-Host
         Invoke-Checked git @('-C', $RepoDir, 'submodule', 'foreach', '--recursive', 'git fetch --tags --force') | Out-Host
 
-        if ($updatedGit -or -not (Test-Path (Join-Path $RepoDir 'vendor\autoload.php'))) {
+        if ($updatedGit) {
             Write-Log 'Refreshing Composer path-repository dependencies...'
             Refresh-ComposerDeps -Dir $RepoDir
         }
+    }
+
+    if (-not (Test-Path (Join-Path $RepoDir 'components\rigmesh-env\composer.json'))) {
+        Write-Log 'Initializing missing submodules...'
+        Invoke-Checked git @('-C', $RepoDir, 'submodule', 'update', '--init', '--recursive') | Out-Host
+    }
+
+    if (-not (Test-Path (Join-Path $RepoDir 'vendor\autoload.php'))) {
+        Write-Log 'Installing missing Composer dependencies...'
+        Refresh-ComposerDeps -Dir $RepoDir
     }
 
     Write-Log 'Checking prebuilt native binaries...'
