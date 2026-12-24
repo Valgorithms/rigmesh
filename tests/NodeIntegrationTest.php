@@ -1467,6 +1467,161 @@ PY;
         self::assertStringNotContainsString('127.0.0.1', (string) json_encode($report));
     }
 
+    public function testDiscordWanStreamHidAndPanicKillControlPlane(): void
+    {
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $guestIdentity = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+        $hostIdentity = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+        $trust = new \Valgorithms\Rigmesh\Security\TrustStore();
+        $trust->trust($hostIdentity->publicKey, 'host-self', [CapabilityScope::Observe, CapabilityScope::StreamView, CapabilityScope::InputPointer]);
+
+        $policy = new \Valgorithms\Rigmesh\Security\SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StreamView, CapabilityScope::InputPointer, CapabilityScope::InputGamepad],
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 2,
+            maxWanBitrateKbps: 12_000,
+        );
+        $injector = new \Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector();
+        $focus = new \Valgorithms\Rigmesh\Peripherals\FocusRouter([
+            new \Valgorithms\Rigmesh\Peripherals\Model\ScreenNode($hostIdentity->peerId, 'host', 1920, 1080),
+            new \Valgorithms\Rigmesh\Peripherals\Model\ScreenNode($guestIdentity->peerId, 'guest', 1920, 1080),
+        ]);
+        $encoder = new \Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder();
+
+        // Observe-only owner is denied Control/Lifecycle subcommands
+        $observeOnlyNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            gate: new AuthorizationGate(['owner-1'], [CapabilityScope::Observe]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+        );
+        foreach (['invite-create', 'stream-control', 'input-lease', 'guest-kick', 'panic-kill'] as $deniedCmd) {
+            $denied = null;
+            $observeOnlyNode->commands->dispatch('owner-1', $deniedCmd)->then(static function (array $r) use (&$denied): void {
+                $denied = $r;
+            });
+            self::assertFalse($denied['ok'], "Observe-only owner should be denied {$deniedCmd}");
+        }
+
+        $ownerScopes = [CapabilityScope::Observe, CapabilityScope::Control, CapabilityScope::Lifecycle];
+        $node = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            gate: new AuthorizationGate(['owner-1'], $ownerScopes),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $hostIdentity,
+            trustStore: $trust,
+            policy: $policy,
+            peripheralInjector: $injector,
+            focusRouter: $focus,
+            streamEncoder: $encoder,
+        );
+
+        // Unauthorized stranger rejected
+        $unauth = null;
+        $node->commands->dispatch('stranger', 'policy')->then(static function (array $r) use (&$unauth): void {
+            $unauth = $r;
+        });
+        self::assertFalse($unauth['ok']);
+
+        // Policy summary works
+        $pol = null;
+        $node->commands->dispatch('owner-1', 'policy')->then(static function (array $r) use (&$pol): void {
+            $pol = $r;
+        });
+        self::assertTrue($pol['ok']);
+        self::assertTrue($pol['data']['wan_enabled']);
+
+        // Invite create strips forbidden scopes (lifecycle) and marks ephemeral_only
+        $inv = null;
+        $node->commands->dispatch('owner-1', 'invite-create', [
+            'scopes' => 'stream_view,input_gamepad,lifecycle',
+            'apps' => 'brawlhalla',
+            'ttl_seconds' => 1800,
+            'wan' => true,
+            'max_bitrate_kbps' => 25_000,
+        ])->then(static function (array $r) use (&$inv): void {
+            $inv = $r;
+        });
+        self::assertTrue($inv['ok']);
+        self::assertTrue($inv['data']['ephemeral_only']);
+        self::assertSame(['stream_view', 'input_gamepad'], $inv['data']['granted_scopes']);
+        self::assertSame(12_000, $inv['data']['max_bitrate_kbps']);
+
+        // Guest redeems invite and appears in invite-list
+        $node->redeemGuestInvite($inv['data']['invite_code'], $guestIdentity->publicKey, 'friend-phone');
+        $list = null;
+        $node->commands->dispatch('owner-1', 'invite-list')->then(static function (array $r) use (&$list): void {
+            $list = $r;
+        });
+        self::assertTrue($list['ok']);
+        self::assertSame(1, $list['data']['count']);
+
+        // Open stream, request IDR, inspect stream-status
+        $opened = null;
+        $node->commands->dispatch('owner-1', 'stream-control', [
+            'action' => 'open',
+            'application_id' => 'brawlhalla',
+        ])->then(static function (array $r) use (&$opened): void {
+            $opened = $r;
+        });
+        self::assertTrue($opened['ok']);
+        $sid = $opened['data']['session']['session_id'];
+
+        $idr = null;
+        $node->commands->dispatch('owner-1', 'stream-control', [
+            'action' => 'request_idr',
+            'session_id' => $sid,
+        ])->then(static function (array $r) use (&$idr): void {
+            $idr = $r;
+        });
+        self::assertTrue($idr['ok']);
+        self::assertTrue($idr['data']['session']['idr_pending']);
+
+        // Input lease focus + status
+        $foc = null;
+        $node->commands->dispatch('owner-1', 'input-lease', [
+            'action' => 'focus',
+            'target_peer_id' => $guestIdentity->peerId,
+        ])->then(static function (array $r) use (&$foc): void {
+            $foc = $r;
+        });
+        self::assertTrue($foc['ok']);
+        self::assertSame($guestIdentity->peerId, $foc['data']['active_peer_id']);
+
+        // Panic kill stops policy, closes active stream, releases inputs, kicks guest
+        $pk = null;
+        $node->commands->dispatch('owner-1', 'panic-kill')->then(static function (array $r) use (&$pk): void {
+            $pk = $r;
+        });
+        self::assertTrue($pk['ok']);
+        self::assertTrue($pk['data']['emergency_stopped']);
+        self::assertSame(1, $pk['data']['closed_streams']);
+        self::assertSame(1, $pk['data']['kicked_guests']);
+        self::assertTrue($node->policy->isEmergencyStopped());
+        self::assertFalse($node->trustStore->isTrusted($guestIdentity->peerId));
+
+        $afterStream = null;
+        $node->commands->dispatch('owner-1', 'stream-status')->then(static function (array $r) use (&$afterStream): void {
+            $afterStream = $r;
+        });
+        self::assertSame(0, $afterStream['data']['server']['active_sessions']);
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'
