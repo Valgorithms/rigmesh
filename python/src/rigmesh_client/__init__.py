@@ -113,6 +113,38 @@ class RigmeshClient:
     def ram_region_destroy(self, region_id: str) -> dict[str, Any]:
         return self.request("ram-region-destroy", {"region_id": region_id}).header
 
+    def guest_invite(
+        self,
+        scopes: list[str] | None = None,
+        allowed_applications: list[str] | None = None,
+        ttl_seconds: int = 3600,
+        idle_timeout_seconds: int = 900,
+        max_bitrate_kbps: int = 25000,
+        wan_allowed: bool = False,
+        trust_tier: str = "time_boxed_guest",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "trust_tier": trust_tier,
+            "ttl_seconds": ttl_seconds,
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "max_bitrate_kbps": max_bitrate_kbps,
+            "wan_allowed": wan_allowed,
+        }
+        if scopes is not None:
+            params["scopes"] = scopes
+        if allowed_applications is not None:
+            params["allowed_applications"] = allowed_applications
+        return self.request("guest-invite", params).header
+
+    def guest_list(self) -> dict[str, Any]:
+        return self.request("guest-list").header
+
+    def guest_kick(self, session_id: str | None = None, all_guests: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"all": all_guests}
+        if session_id is not None:
+            params["session_id"] = session_id
+        return self.request("guest-kick", params).header
+
     def run_with_fallback(
         self,
         workload_id: str,

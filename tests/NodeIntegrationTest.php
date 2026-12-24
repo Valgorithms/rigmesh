@@ -24,11 +24,14 @@ use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
 use Valgorithms\Rigmesh\Protocol\Dto\ReleaseInfo;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
@@ -44,6 +47,9 @@ use Valgorithms\Rigmesh\Storage\ShareConfig;
 use Valgorithms\Rigmesh\Storage\StorageClient;
 use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
+use Valgorithms\Rigmesh\Transport\TransportInterface;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+use Valgorithms\Rigmesh\Transport\Wan\WanConnector;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
@@ -966,6 +972,161 @@ PY;
             $coordNode->stop();
             $donorNode->stop();
         }
+    }
+
+    public function testNodeWanGuestInviteUdpRelayFallbackAndInstantKick(): void
+    {
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        // Default-closed node refuses WAN listeners and guest invites
+        $closedNode = new Node($doctor, new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]), loop: $loop);
+        try {
+            $closedNode->startUdpNetworkListener(static fn (Frame $f): Frame => $f);
+            self::fail('Expected default-closed policy to block UDP WAN listener.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('WAN', $e->getMessage());
+        }
+        try {
+            $closedNode->issueGuestInvite();
+            self::fail('Expected default-closed policy to block guest invite.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('Guest', $e->getMessage());
+        }
+
+        // WAN + guest-enabled host node + separate blind relay node
+        $hostId = DeviceIdentity::generate();
+        $guestId = DeviceIdentity::generate();
+        $relayId = DeviceIdentity::generate();
+
+        $hostPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StreamView, CapabilityScope::InputGamepad, CapabilityScope::Control],
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 1,
+            maxWanBitrateKbps: 15_000,
+            allowedGuestApplications: ['demo-game'],
+        );
+        $hostNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $hostId,
+            policy: $hostPolicy,
+        );
+        $relayNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $relayId,
+            policy: new SharePolicy(networkEnabled: true, wanEnabled: true),
+        );
+
+        // Issue invite (forbidden Control scope stripped + bitrate clamped to policy max 15_000)
+        $grant = $hostNode->issueGuestInvite(
+            trustTier: PeerTrustTier::TimeBoxedGuest,
+            requestedScopes: [CapabilityScope::StreamView, CapabilityScope::InputGamepad, CapabilityScope::Control],
+            allowedApplications: ['demo-game'],
+            ttlSeconds: 300,
+            idleTimeoutSeconds: 120,
+            maxBitrateKbps: 50_000,
+            wanAllowed: true,
+        );
+        self::assertSame([CapabilityScope::StreamView, CapabilityScope::InputGamepad], $grant->grantedScopes);
+        self::assertSame(15_000, $grant->maxBitrateKbps);
+
+        $session = $hostNode->redeemGuestInvite($grant->inviteCode, $guestId->publicKey, 'friend-pc');
+        self::assertTrue($hostNode->trustStore->isTrusted($guestId->peerId));
+
+        $guestTrust = new TrustStore();
+        $guestTrust->trust($hostId->publicKey, 'host-pc', [CapabilityScope::StreamView, CapabilityScope::InputGamepad]);
+
+        $relayUri = $relayNode->startBlindRelayServer('127.0.0.1:0');
+        $udpAddr = $hostNode->startUdpNetworkListener(
+            static fn (Frame $f): Frame => new Frame(['via' => 'udp'], 'ok:' . $f->payload),
+            '127.0.0.1:0',
+            null,
+            enableStunResponder: true,
+            requiredScope: CapabilityScope::StreamView,
+        );
+        [$udpHost, $udpPort] = StunCodec::splitHostPort($udpAddr);
+
+        $directReply = null;
+        $relayReply = null;
+        $postKickErr = null;
+        $connector = new WanConnector($guestId, $guestTrust, $loop);
+
+        $hostNode->connectToBlindRelay(
+            $relayUri,
+            static fn (Frame $f): Frame => new Frame(['via' => 'relay'], 'rel:' . $f->payload),
+            [new IceCandidate('h1', 'host', 'udp', $udpHost, $udpPort, priority: 200)],
+            requiredScope: CapabilityScope::StreamView,
+        )->then(static function () use ($connector, $hostNode, $session, $hostId, $relayUri, $udpHost, $udpPort, &$directReply, &$relayReply, &$postKickErr): void {
+            $goodCand = new IceCandidate('h1', 'host', 'udp', $udpHost, $udpPort, priority: 200);
+            $connector->connect([$goodCand], $hostId->peerId, $relayUri, 0.3, 2.0)->then(
+                static function (TransportInterface $t) use (&$directReply): void {
+                    $t->sendFrame(new Frame(['op' => 'view', 'application_id' => 'demo-game'], 'frame1'))->then(
+                        static function (Frame $r) use ($t, &$directReply): void {
+                            $directReply = $r;
+                            $t->close();
+                        },
+                    );
+                },
+            );
+
+            // Empty candidate list forces blind relay fallback, then kick revokes guest immediately
+            $connector->connect([], $hostId->peerId, $relayUri, 0.2, 2.0)->then(
+                static function (TransportInterface $t) use ($hostNode, $session, &$relayReply, &$postKickErr): void {
+                    $t->sendFrame(new Frame(['op' => 'view', 'application_id' => 'demo-game'], 'frame2'))->then(
+                        static function (Frame $r) use ($t, $hostNode, $session, &$relayReply, &$postKickErr): void {
+                            $relayReply = $r;
+                            self::assertTrue($hostNode->kickGuestSession($session->sessionId));
+                            $t->sendFrame(new Frame(['op' => 'view', 'application_id' => 'demo-game'], 'after-kick'))->then(
+                                null,
+                                static function (\Throwable $e) use ($t, &$postKickErr): void {
+                                    $postKickErr = $e->getMessage();
+                                    $t->close();
+                                },
+                            );
+                        },
+                    );
+                },
+            );
+        });
+
+        $statusArr = null;
+        $hostNode->status()->then(static function (array $s) use (&$statusArr): void {
+            $statusArr = $s;
+        });
+
+        $loop->addTimer(0.8, static function () use ($hostNode, $relayNode, $loop): void {
+            $hostNode->stop();
+            $relayNode->stop();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertTrue($statusArr['wan_enabled'] ?? false);
+        self::assertTrue($statusArr['guest_sharing_enabled'] ?? false);
+        self::assertSame(1, $statusArr['active_guest_sessions'] ?? 0);
+        self::assertInstanceOf(Frame::class, $directReply);
+        self::assertSame('ok:frame1', $directReply->payload);
+        self::assertInstanceOf(Frame::class, $relayReply);
+        self::assertSame('rel:frame2', $relayReply->payload);
+        self::assertIsString($postKickErr);
+        self::assertStringContainsString('revoked', $postKickErr);
+        self::assertFalse($hostNode->trustStore->isTrusted($guestId->peerId));
     }
 
     private static function findPython(): ?string
