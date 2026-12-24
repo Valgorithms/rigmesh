@@ -1370,6 +1370,43 @@ final class Node
         $this->logger->info('Node graceful stop triggered.');
     }
 
+    /**
+     * Immediate emergency stop: halt policy, release all held HID inputs, close active streams,
+     * and revoke/kick all guest sessions.
+     *
+     * @return array{emergency_stopped: bool, released_inputs: int, closed_streams: int, kicked_guests: int}
+     */
+    public function panicKill(): array
+    {
+        $this->policy->triggerEmergencyStop();
+        $releasedInputs = $this->releaseAllPeripherals();
+        $closedStreams = 0;
+        if ($this->streamServer !== null) {
+            $status = $this->streamServer->status();
+            /** @var list<array<string, mixed>> $sessions */
+            $sessions = is_array($status['sessions'] ?? null) ? $status['sessions'] : [];
+            foreach ($sessions as $sess) {
+                $sid = (string) ($sess['session_id'] ?? '');
+                if ($sid !== '' && $this->streamServer->closeSessionDirect($sid)) {
+                    $closedStreams++;
+                }
+            }
+        }
+        $kickedGuests = $this->kickAllGuests();
+        $this->logger->warning('Panic-kill triggered: inputs released, streams closed, guests kicked.', [
+            'released_inputs' => $releasedInputs,
+            'closed_streams' => $closedStreams,
+            'kicked_guests' => $kickedGuests,
+        ]);
+
+        return [
+            'emergency_stopped' => true,
+            'released_inputs' => $releasedInputs,
+            'closed_streams' => $closedStreams,
+            'kicked_guests' => $kickedGuests,
+        ];
+    }
+
     private function registerDefaultControlActions(): void
     {
         $this->commands->registerHandler('node.status', fn (ControlAction $a): PromiseInterface => $this->status());
@@ -1406,6 +1443,126 @@ final class Node
                 'message' => 'Verified artifact staging requires explicit release asset selection and target path.',
             ]);
         });
+        $this->commands->registerHandler('node.invite-create', function (ControlAction $a): PromiseInterface {
+            $rawScopes = $a->params['scopes'] ?? 'stream_view,input_gamepad';
+            $scopeList = is_array($rawScopes)
+                ? $rawScopes
+                : array_filter(array_map('trim', explode(',', (string) $rawScopes)));
+            $scopes = [];
+            foreach ($scopeList as $sv) {
+                $parsed = CapabilityScope::tryFrom((string) $sv);
+                if ($parsed !== null) {
+                    $scopes[] = $parsed;
+                }
+            }
+            if ($scopes === []) {
+                $scopes = [CapabilityScope::StreamView, CapabilityScope::InputGamepad];
+            }
+
+            $rawApps = $a->params['apps'] ?? '';
+            $apps = is_array($rawApps)
+                ? array_values(array_filter(array_map('strval', $rawApps)))
+                : array_values(array_filter(array_map('trim', explode(',', (string) $rawApps))));
+
+            $grant = $this->issueGuestInvite(
+                trustTier: PeerTrustTier::TimeBoxedGuest,
+                requestedScopes: $scopes,
+                allowedApplications: $apps,
+                ttlSeconds: isset($a->params['ttl_seconds']) ? (int) $a->params['ttl_seconds'] : 3_600,
+                idleTimeoutSeconds: isset($a->params['idle_timeout_seconds']) ? (int) $a->params['idle_timeout_seconds'] : 900,
+                maxBitrateKbps: isset($a->params['max_bitrate_kbps']) ? (int) $a->params['max_bitrate_kbps'] : $this->policy->maxWanBitrateKbps,
+                wanAllowed: (bool) ($a->params['wan'] ?? false),
+            );
+
+            return resolve([
+                'invite_code' => $grant->inviteCode,
+                'session_id' => $grant->sessionId,
+                'trust_tier' => $grant->trustTier->value,
+                'granted_scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $grant->grantedScopes),
+                'allowed_applications' => $grant->allowedApplications,
+                'expires_at_unix' => $grant->expiresAtUnix,
+                'max_bitrate_kbps' => $grant->maxBitrateKbps,
+                'wan_allowed' => $grant->wanAllowed,
+                'ephemeral_only' => true,
+            ]);
+        });
+        $this->commands->registerHandler('node.invite-list', function (ControlAction $a): PromiseInterface {
+            $guests = array_map(
+                static fn (GuestSessionDescriptor $d): array => $d->toArray(),
+                $this->guestSessions->activeSessions(),
+            );
+
+            return resolve(['guests' => $guests, 'count' => count($guests)]);
+        });
+        $this->commands->registerHandler('node.guest-kick', function (ControlAction $a): PromiseInterface {
+            if ((bool) ($a->params['all'] ?? false)) {
+                return resolve(['kicked_count' => $this->kickAllGuests()]);
+            }
+            $sid = (string) ($a->params['session_id'] ?? '');
+            if ($sid === '') {
+                throw new RuntimeException('Provide session_id or set all=true.');
+            }
+
+            return resolve(['kicked' => $this->kickGuestSession($sid), 'session_id' => $sid]);
+        });
+        $this->commands->registerHandler('node.stream-status', fn (ControlAction $a): PromiseInterface => resolve($this->streamStatus()));
+        $this->commands->registerHandler('node.stream-control', function (ControlAction $a): PromiseInterface {
+            if ($this->streamServer === null) {
+                throw new RuntimeException('No StreamServer is attached to this node.');
+            }
+            $verb = strtolower(trim((string) ($a->params['action'] ?? '')));
+            if ($verb === 'open') {
+                $appId = (string) ($a->params['application_id'] ?? '');
+                $peerId = (string) ($a->params['peer_id'] ?? $this->identity->peerId);
+                $presetName = (string) ($a->params['profile'] ?? '');
+                $presets = StreamProfile::presets();
+                $profile = ($presetName !== '' && isset($presets[$presetName])) ? $presets[$presetName] : null;
+                $desc = $this->streamServer->openSessionDirect($peerId, $appId, $profile, NetworkScope::Loopback);
+
+                return resolve(['action' => 'open', 'session' => $desc->toArray()]);
+            }
+            if ($verb === 'close') {
+                $sid = (string) ($a->params['session_id'] ?? '');
+                if ($sid === '') {
+                    throw new RuntimeException('session_id is required to close a stream.');
+                }
+
+                return resolve(['action' => 'close', 'closed' => $this->streamServer->closeSessionDirect($sid)]);
+            }
+            if ($verb === 'request_idr') {
+                $sid = (string) ($a->params['session_id'] ?? '');
+                if ($sid === '') {
+                    throw new RuntimeException('session_id is required to request an IDR frame.');
+                }
+
+                return resolve(['action' => 'request_idr', 'session' => $this->streamServer->requestIdrDirect($sid)->toArray()]);
+            }
+
+            throw new RuntimeException("Unsupported stream-control action: '{$verb}'.");
+        });
+        $this->commands->registerHandler('node.input-lease', function (ControlAction $a): PromiseInterface {
+            $verb = strtolower(trim((string) ($a->params['action'] ?? 'status')));
+            if ($verb === 'status') {
+                return resolve(['action' => 'status', ...$this->peripheralStatus()]);
+            }
+            if ($verb === 'release_all') {
+                return resolve(['action' => 'release_all', 'released_events' => $this->releaseAllPeripherals()]);
+            }
+            if ($verb === 'focus') {
+                if ($this->focusRouter === null) {
+                    throw new RuntimeException('No FocusRouter is attached to this node.');
+                }
+                $target = (string) ($a->params['target_peer_id'] ?? '');
+                if ($target === '') {
+                    throw new RuntimeException('target_peer_id is required for focus action.');
+                }
+
+                return resolve(['action' => 'focus', 'active_peer_id' => $this->focusRouter->switchFocus($target)]);
+            }
+
+            throw new RuntimeException("Unsupported input-lease action: '{$verb}'.");
+        });
+        $this->commands->registerHandler('node.panic-kill', fn (ControlAction $a): PromiseInterface => resolve($this->panicKill()));
         $this->commands->registerHandler('node.stop', function (ControlAction $a): PromiseInterface {
             $this->stop();
 

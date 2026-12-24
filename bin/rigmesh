@@ -61,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.7.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.8.0'),
 ];
 foreach ([
     'rigmesh-protocol',

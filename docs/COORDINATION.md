@@ -24,3 +24,9 @@ When changes span multiple repositories, merge and release in layer order:
 1. Inspect open PRs, branches, and issues across `Valgorithms/rigmesh*` so cloud and local sessions never edit the same branch or submodule concurrently.
 2. Follow single-worktree and draft-to-ready PR rules in [AGENTS.md](../AGENTS.md).
 3. Label every result honestly as `measured`, `simulated`, or `untested`, and specify `linux-native`, `wsl2`, `windows`, or `android`.
+
+## Coordinated Milestones
+
+- **Prebuilt HID Bridge Releases & Harness Polish (`rigmesh-peripherals`, `rigmesh-bench`, `rigmesh`):** Cross-OS CI release builds for `rigmesh_hid_bridge` (Linux + Windows with `SHA256SUMS.txt`), SHA-256-verified auto-download in `scripts/validate-windows.ps1`, and honest `untested` status for unrequested STUN/UDP/relay probes.
+- **Discord WAN / Stream / HID Control Plane (`rigmesh-discord`, `rigmesh`):** Added `policy`, `invite-create` (ephemeral-only), `invite-list`, `guest-kick`, `stream-status`, `stream-control`, `input-lease`, and `panic-kill` commands with default-deny scope enforcement.
+- **Android WAN / Stream / HID Client (`rigmesh-android`):** Added `WanInviteClient`, `StunProbeClient`, encrypted UDP transport with 64-packet anti-replay window, byte-for-byte `RMMS` v1 video/audio reassembly, and `RMHI` v1 touch/gamepad datagram transmission.

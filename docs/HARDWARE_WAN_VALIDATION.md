@@ -6,7 +6,7 @@ This checklist turns the remaining `untested` items from cloud CI into `measured
 
 1. **PHP 8.6.x** with `curl`, `mbstring`, `openssl`, `sockets`, `sodium`, `zip`, `zlib` enabled (`php components/rigmesh-env/bin/rigmesh-env doctor`).
 2. **Composer 2.x** and `composer install` inside `rigmesh`.
-3. **CMake + Visual Studio Build Tools (MSVC)** to compile `rigmesh_hid_bridge.exe`.
+3. **CMake + Visual Studio Build Tools (MSVC)** *(optional)* — only needed to build `rigmesh_hid_bridge.exe` from source; otherwise `scripts/validate-windows.ps1` auto-downloads the latest prebuilt `rigmesh-hid-bridge-*-windows-x86_64.exe` from `Valgorithms/rigmesh-peripherals` releases and verifies it against `SHA256SUMS.txt`.
 4. **ffmpeg** on `PATH` with your GPU vendor encoder (`hevc_nvenc`/`h264_nvenc`, `h264_amf`, `h264_qsv`, or `libx264`).
 5. *(Optional, for live Windows virtual gamepad)* Install **ViGEmBus** separately — `hid_bridge_win32.c` reports gamepad status as `vigembus-untested` until wired to a live ViGEmBus target.
 
@@ -16,7 +16,7 @@ This checklist turns the remaining `untested` items from cloud CI into `measured
 .\scripts\validate-windows.ps1 -Samples 10 -OutFile .\validation-local.json
 ```
 
-This builds `components\rigmesh-peripherals\native\hid_bridge\build\Release\rigmesh_hid_bridge.exe`, runs `ctest -C Release --output-on-failure -V`, runs `php bin/rigmesh validate-hardware`, and prints a pass / untested / fail checklist table. Loopback baseline runs report `public_wan_tested: false` and `provenance: "measured"` with all IP addresses redacted as `[REDACTED]`.
+If CMake is present, this builds `components\rigmesh-peripherals\native\hid_bridge\build\Release\rigmesh_hid_bridge.exe` and runs `ctest -C Release --output-on-failure -V`; otherwise it downloads and SHA-256-verifies the latest prebuilt Windows binary (pass `-SkipHidDownload` for fully offline runs). It then runs `php bin/rigmesh validate-hardware` and prints a pass / untested / fail checklist table. Loopback baseline runs report `public_wan_tested: false` and `provenance: "measured"` with all IP addresses redacted as `[REDACTED]`.
 
 ## 3. Live GPU Video Encoder Benchmark
 

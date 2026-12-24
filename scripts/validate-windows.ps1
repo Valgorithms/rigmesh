@@ -2,6 +2,8 @@ param(
     [switch]$BenchEncoders,
     [switch]$LiveHid,
     [switch]$SkipHidBuild,
+    [switch]$SkipHidDownload,
+    [string]$HidReleaseRepo = 'Valgorithms/rigmesh-peripherals',
     [string]$StunServer = '',
     [string]$StunServer2 = '',
     [string]$UdpPeer = '',
@@ -47,6 +49,52 @@ if (-not $SkipHidBuild -and (Test-Path $hidDir) -and (Test-CommandExists 'cmake'
     Invoke-Checked cmake @('-S', $hidDir, '-B', $hidBuild) | Out-Host
     Invoke-Checked cmake @('--build', $hidBuild, '--config', 'Release') | Out-Host
     Invoke-Checked ctest @('--test-dir', $hidBuild, '-C', 'Release', '--output-on-failure', '-V') | Out-Host
+}
+
+if (-not (Test-Path $hidExe) -and -not $SkipHidDownload) {
+    Write-Host "Checking $HidReleaseRepo latest release for prebuilt rigmesh_hid_bridge.exe..."
+    try {
+        $headers = @{ 'User-Agent' = 'rigmesh-validate-windows' }
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$HidReleaseRepo/releases/latest" -Headers $headers -TimeoutSec 20
+        $exeAsset = $release.assets | Where-Object { $_.name -like 'rigmesh-hid-bridge-*-windows-x86_64.exe' } | Select-Object -First 1
+        $sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+
+        if ($null -eq $exeAsset -or $null -eq $sumsAsset) {
+            Write-Host "No prebuilt Windows HID bridge asset found in $($release.tag_name); continuing without it."
+        } else {
+            $tmpExe = Join-Path $env:TEMP ("rigmesh-hid-" + [guid]::NewGuid().ToString('N') + '.exe')
+            $tmpSums = Join-Path $env:TEMP ("rigmesh-hid-sums-" + [guid]::NewGuid().ToString('N') + '.txt')
+            try {
+                Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers $headers -OutFile $tmpSums -UseBasicParsing
+                $sumsLines = Get-Content -Path $tmpSums
+                $expectedLine = $sumsLines | Where-Object { $_ -match ("\s+\*?" + [regex]::Escape($exeAsset.name) + "$") } | Select-Object -First 1
+                if (-not $expectedLine) {
+                    throw "SHA256SUMS.txt missing checksum entry for $($exeAsset.name)."
+                }
+                $expectedSha = ($expectedLine -split '\s+')[0].Trim().ToLowerInvariant()
+
+                Write-Host "Downloading $($exeAsset.name) from $($release.tag_name)..."
+                Invoke-WebRequest -Uri $exeAsset.browser_download_url -Headers $headers -OutFile $tmpExe -UseBasicParsing
+                $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tmpExe).Hash.ToLowerInvariant()
+                if ($actualSha -ne $expectedSha) {
+                    throw "SHA-256 verification failed for $($exeAsset.name) (expected $expectedSha, got $actualSha)."
+                }
+
+                $destDir = Split-Path -Parent $hidExe
+                if (-not (Test-Path $destDir)) {
+                    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+                }
+                Move-Item -Path $tmpExe -Destination $hidExe -Force
+                Write-Host "Verified SHA-256 and installed $hidExe"
+                Invoke-Checked $hidExe @('--dry-run', '--self-test') | Out-Host
+            } finally {
+                Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
+                Remove-Item -Force $tmpSums -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        Write-Host "Warning: Could not download prebuilt HID bridge ($($_.Exception.Message)); continuing without it."
+    }
 }
 
 $phpArgs = @('bin/rigmesh', 'validate-hardware', '--samples', "$Samples")
