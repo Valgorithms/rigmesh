@@ -43,6 +43,7 @@ use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
+use Valgorithms\Rigmesh\Vgpu\IcdBridgeServer;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
 use function React\Promise\resolve;
@@ -67,6 +68,7 @@ final class Node
     private bool $stopped = false;
     private ?TcpTransportServer $networkServer = null;
     private ?SocketServer $ipcServer = null;
+    private ?IcdBridgeServer $vgpuBridgeServer = null;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
 
@@ -233,6 +235,26 @@ final class Node
                     } catch (Throwable $e) {
                         $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
+                } elseif ($op === 'pool') {
+                    $desc = $this->poolDescriptor();
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                } elseif ($op === 'vgpu-switch') {
+                    if ($this->vgpuPool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no virtual gpu pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $sessionId = (string) ($req->header['session_id'] ?? '');
+                        $target = (string) ($req->header['target_backend_key'] ?? '');
+                        $reason = (string) ($req->header['reason'] ?? 'ipc_switch');
+                        $event = $this->switchVirtualGpu($sessionId, $target, $reason);
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'migration' => $event->toArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'update-check') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->checkForUpdates()])));
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -377,6 +399,22 @@ final class Node
         return $this->vgpuPool->switchBackendLive($sessionId, $targetBackendKey, $reason);
     }
 
+    public function startVgpuBridgeServer(string $authToken, string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->vgpuPool === null) {
+            throw new RuntimeException('No VirtualGpuPool is attached to this node.');
+        }
+        if ($authToken === '') {
+            throw new RuntimeException('vGPU bridge auth token must not be empty.');
+        }
+
+        $server = new IcdBridgeServer($this->vgpuPool, $authToken, $this->loop);
+        $address = $server->listen($uri);
+        $this->vgpuBridgeServer = $server;
+
+        return $address;
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -395,6 +433,65 @@ final class Node
         return $this->updater->checkMany($this->componentVersions);
     }
 
+    /**
+     * Download, SHA-256 verify, and atomically apply a GitHub Release update with rollback on health-check failure.
+     *
+     * @param (callable(string): bool)|null $healthCheck
+     * @return array<string, mixed>
+     */
+    public function applyUpdate(
+        string $repository,
+        string $targetPath,
+        ?string $assetPattern = null,
+        ?callable $healthCheck = null,
+        ?string $stagingDir = null,
+    ): array {
+        if ($this->updater === null) {
+            throw new RuntimeException('No AutoUpdater is configured on this node.');
+        }
+
+        $currentVersion = $this->componentVersions[$repository] ?? '0.0.0';
+        $check = $this->updater->check($repository, $currentVersion, $assetPattern);
+        if (!$check->updateAvailable || $check->release === null) {
+            return [
+                'applied' => false,
+                'rolled_back' => false,
+                'status' => $check->status,
+                'repository' => $repository,
+                'current_version' => $check->currentVersion,
+                'latest_version' => $check->latestVersion,
+                'message' => $check->message,
+            ];
+        }
+
+        $createdStaging = false;
+        $staging = $stagingDir;
+        if ($staging === null || $staging === '') {
+            $staging = dirname($targetPath) . DIRECTORY_SEPARATOR . '.rigmesh-staging-' . bin2hex(random_bytes(4));
+            $createdStaging = true;
+        }
+
+        try {
+            $verifiedPath = $this->updater->downloadAndVerify($check->release, $staging);
+            $checkFn = $healthCheck ?? static fn (string $path): bool => is_file($path) && (int) filesize($path) > 0;
+            $result = $this->updater->applyAtomically($verifiedPath, $targetPath, $checkFn);
+        } finally {
+            if ($createdStaging && is_dir($staging)) {
+                @rmdir($staging);
+            }
+        }
+
+        return [
+            'applied' => $result['applied'],
+            'rolled_back' => $result['rolled_back'],
+            'backup_path' => $result['backup_path'],
+            'error' => $result['error'],
+            'repository' => $repository,
+            'tag_name' => $check->release->tagName,
+            'version' => $check->release->version,
+        ];
+    }
+
     public function stop(): void
     {
         if ($this->stopped) {
@@ -409,6 +506,10 @@ final class Node
         if ($this->ipcServer !== null) {
             $this->ipcServer->close();
             $this->ipcServer = null;
+        }
+        if ($this->vgpuBridgeServer !== null) {
+            $this->vgpuBridgeServer->close();
+            $this->vgpuBridgeServer = null;
         }
         $this->logger->info('Node graceful stop triggered.');
     }
@@ -433,6 +534,13 @@ final class Node
         });
         $this->commands->registerHandler('node.update-check', fn (ControlAction $a): PromiseInterface => resolve($this->checkForUpdates()));
         $this->commands->registerHandler('node.update-apply', function (ControlAction $a): PromiseInterface {
+            $repository = (string) ($a->params['repository'] ?? '');
+            $targetPath = (string) ($a->params['target_path'] ?? '');
+            if ($repository !== '' && $targetPath !== '') {
+                $assetPattern = isset($a->params['asset_pattern']) ? (string) $a->params['asset_pattern'] : null;
+
+                return resolve($this->applyUpdate($repository, $targetPath, $assetPattern));
+            }
             $report = $this->checkForUpdates();
 
             return resolve([
