@@ -242,6 +242,52 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_peripherals_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            active_peer = "desktop"
+            for _ in range(4):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    if p_len:
+                        conn.recv(p_len)
+                    op = hdr.get("op")
+                    if op == "peripherals-status":
+                        out_h = {"ok": True, "attached": True, "active_peer_id": active_peer}
+                    elif op == "peripherals-focus":
+                        active_peer = str(hdr.get("target_peer_id") or ("laptop" if hdr.get("edge") == "right" else active_peer))
+                        out_h = {"ok": True, "active_peer_id": active_peer}
+                    elif op == "peripherals-send":
+                        out_h = {"ok": True, "accepted": True, "kind": hdr["event"]["kind"]}
+                    elif op == "peripherals-release-all":
+                        out_h = {"ok": True, "released_events": 2}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), 0) + hdr_raw)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            self.assertTrue(c.peripherals_status()["attached"])
+            self.assertEqual(c.peripherals_focus(edge="right")["active_peer_id"], "laptop")
+            self.assertTrue(c.peripherals_send({"seq": 1, "timestamp_us": 10, "kind": "pointer_move_rel", "dx": 5, "dy": -2})["accepted"])
+            self.assertEqual(c.peripherals_release_all()["released_events"], 2)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

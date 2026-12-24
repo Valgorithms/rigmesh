@@ -22,6 +22,10 @@ use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\Peripherals\Driver\InputInjectorInterface;
+use Valgorithms\Rigmesh\Peripherals\FocusRouter;
+use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
+use Valgorithms\Rigmesh\Peripherals\PeripheralServer;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
 use Valgorithms\Rigmesh\Placement\MigrationPlanner;
 use Valgorithms\Rigmesh\Placement\PlacementEngine;
@@ -98,6 +102,8 @@ final class Node
     private ?RamServer $ramServer = null;
     private ?NbdBlockServer $ramNbdServer = null;
     private ?IscsiBlockServer $ramIscsiServer = null;
+    private ?PeripheralServer $peripheralServer = null;
+    public readonly ?FocusRouter $focusRouter;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
 
@@ -126,6 +132,9 @@ final class Node
         private readonly ?VirtualRamPool $ramPool = null,
         private readonly ?LocalRamSlab $ramSlab = null,
         ?GuestSessionManager $guestSessions = null,
+        private readonly ?InputInjectorInterface $peripheralInjector = null,
+        ?FocusRouter $focusRouter = null,
+        ?PeripheralServer $peripheralServer = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -135,6 +144,17 @@ final class Node
         $this->placement = $placement ?? new PlacementEngine();
         $this->migration = $migration ?? new MigrationPlanner();
         $this->guestSessions = $guestSessions ?? new GuestSessionManager();
+        $this->focusRouter = $focusRouter;
+        $this->peripheralServer = $peripheralServer ?? (
+            $peripheralInjector !== null
+                ? new PeripheralServer(
+                    injector: $peripheralInjector,
+                    policy: $this->policy,
+                    trustStore: $this->trustStore,
+                    localPeerId: $this->identity->peerId,
+                )
+                : null
+        );
         $this->signals = new SignalController();
         $this->signals->onShutdown(function (string $reason): void {
             $this->logger->info("Shutdown triggered ({$reason}).");
@@ -558,6 +578,50 @@ final class Node
                         $sid = (string) ($req->header['session_id'] ?? '');
                         $conn->end($codec->encode(new Frame(['ok' => true, 'kicked' => $this->kickGuestSession($sid)])));
                     }
+                } elseif ($op === 'peripherals-status') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->peripheralStatus()])));
+                } elseif ($op === 'peripherals-focus') {
+                    if ($this->focusRouter === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no focus router configured'])));
+
+                        return;
+                    }
+                    try {
+                        $target = isset($req->header['target_peer_id']) ? (string) $req->header['target_peer_id'] : '';
+                        $edge = isset($req->header['edge']) ? (string) $req->header['edge'] : '';
+                        $active = $target !== ''
+                            ? $this->focusRouter->switchFocus($target)
+                            : ($edge !== '' ? $this->focusRouter->handleEdgeCrossing($edge) : $this->focusRouter->activePeerId());
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'active_peer_id' => $active])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'peripherals-send') {
+                    if ($this->peripheralServer === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no peripheral server configured'])));
+
+                        return;
+                    }
+                    try {
+                        $rawEvent = $req->header['event'] ?? null;
+                        if (!is_array($rawEvent)) {
+                            throw new RuntimeException('missing event object');
+                        }
+                        $event = HidEvent::fromArray($rawEvent);
+                        $peerId = (string) ($req->header['peer_id'] ?? $this->identity->peerId);
+                        $appId = isset($req->header['application_id']) ? (string) $req->header['application_id'] : null;
+                        $result = $this->peripheralServer->processEvent($peerId, $event, NetworkScope::Loopback, $appId);
+                        if (!$result['accepted'] && !$result['dropped_stale']) {
+                            $conn->end($codec->encode(new Frame(['error' => $result['reason']])));
+
+                            return;
+                        }
+                        $conn->end($codec->encode(new Frame(['ok' => true, ...$result, 'event' => $event->toSafeSummaryArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'peripherals-release-all') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'released_events' => $this->releaseAllPeripherals()])));
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -681,6 +745,8 @@ final class Node
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
             'ram_pool_attached' => $this->ramPool !== null,
+            'peripherals_attached' => $this->peripheralServer !== null,
+            'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
         ]);
     }
 
@@ -1072,6 +1138,54 @@ final class Node
         return $endpoint->connect($candidates);
     }
 
+    public function startPeripheralNetworkListener(string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->peripheralServer === null) {
+            throw new RuntimeException('No PeripheralServer is attached to this node.');
+        }
+
+        return $this->peripheralServer->listenTcp($this->identity, $uri, $this->loop);
+    }
+
+    public function startPeripheralUdpListener(string $uri = '127.0.0.1:0', bool $enableStunResponder = false): string
+    {
+        if ($this->peripheralServer === null) {
+            throw new RuntimeException('No PeripheralServer is attached to this node.');
+        }
+
+        return $this->peripheralServer->listenUdp($this->identity, $uri, $this->loop, $enableStunResponder);
+    }
+
+    /**
+     * @param list<IceCandidate> $candidates
+     * @return PromiseInterface<void>
+     */
+    public function connectPeripheralToBlindRelay(string $relayUri, array $candidates = []): PromiseInterface
+    {
+        if ($this->peripheralServer === null) {
+            throw new RuntimeException('No PeripheralServer is attached to this node.');
+        }
+
+        return $this->peripheralServer->connectRelay($relayUri, $this->identity, $candidates, $this->loop);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function peripheralStatus(): array
+    {
+        return [
+            'attached' => $this->peripheralServer !== null,
+            'server' => $this->peripheralServer?->status(),
+            'topology' => $this->focusRouter?->topologySummary(),
+        ];
+    }
+
+    public function releaseAllPeripherals(): int
+    {
+        return $this->peripheralServer?->releaseAllPeers() ?? 0;
+    }
+
     public function stop(): void
     {
         if ($this->stopped) {
@@ -1080,6 +1194,10 @@ final class Node
         $this->stopped = true;
         $this->policy->triggerEmergencyStop();
         $this->guestSessions->kickAllGuests($this->trustStore);
+        if ($this->peripheralServer !== null) {
+            $this->peripheralServer->close();
+            $this->peripheralServer = null;
+        }
         if ($this->networkServer !== null) {
             $this->networkServer->close();
             $this->networkServer = null;
