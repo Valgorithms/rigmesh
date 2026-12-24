@@ -145,6 +145,26 @@ class RigmeshClient:
             params["session_id"] = session_id
         return self.request("guest-kick", params).header
 
+    def peripherals_status(self) -> dict[str, Any]:
+        return self.request("peripherals-status").header
+
+    def peripherals_focus(self, target_peer_id: str | None = None, edge: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if target_peer_id is not None:
+            params["target_peer_id"] = target_peer_id
+        if edge is not None:
+            params["edge"] = edge
+        return self.request("peripherals-focus", params).header
+
+    def peripherals_send(self, event: dict[str, Any], peer_id: str = "local-ipc", application_id: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"event": event, "peer_id": peer_id}
+        if application_id is not None:
+            params["application_id"] = application_id
+        return self.request("peripherals-send", params).header
+
+    def peripherals_release_all(self) -> dict[str, Any]:
+        return self.request("peripherals-release-all").header
+
     def run_with_fallback(
         self,
         workload_id: str,

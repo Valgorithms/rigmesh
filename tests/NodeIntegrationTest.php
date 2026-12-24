@@ -22,6 +22,13 @@ use Valgorithms\Rigmesh\Hardware\Backend\LoopbackWorkerClient;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
+use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
+use Valgorithms\Rigmesh\Peripherals\FocusRouter;
+use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
+use Valgorithms\Rigmesh\Peripherals\Model\InputEventKind;
+use Valgorithms\Rigmesh\Peripherals\Model\ScreenNode;
+use Valgorithms\Rigmesh\Peripherals\PeripheralClient;
+use Valgorithms\Rigmesh\Peripherals\PeripheralServer;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
 use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
@@ -49,6 +56,7 @@ use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
 use Valgorithms\Rigmesh\Transport\Wan\WanConnector;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
@@ -57,7 +65,7 @@ use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllTwelveComponentSubmodulesAreMountedWithPhp86(): void
+    public function testAllThirteenComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
         $expectedPhp = [
@@ -72,6 +80,7 @@ final class NodeIntegrationTest extends TestCase
             'rigmesh-vgpu',
             'rigmesh-storage',
             'rigmesh-ram',
+            'rigmesh-peripherals',
         ];
 
         foreach ($expectedPhp as $component) {
@@ -1127,6 +1136,157 @@ PY;
         self::assertIsString($postKickErr);
         self::assertStringContainsString('revoked', $postKickErr);
         self::assertFalse($hostNode->trustStore->isTrusted($guestId->peerId));
+    }
+
+    public function testNodeIntegratesPeripheralsLanWanDatagramPanicReleaseAndPythonIpc(): void
+    {
+        $python = self::findPython();
+        if ($python === null) {
+            self::markTestSkipped('No working Python 3 interpreter found for cross-language peripherals IPC test.');
+        }
+
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip', 'zlib'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $hostId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $trust = new TrustStore();
+        $trust->trust($clientId->publicKey, 'remote-ctrl', [
+            CapabilityScope::InputPointer,
+            CapabilityScope::InputKeyboard,
+            CapabilityScope::InputGamepad,
+        ]);
+        $trust->trust($hostId->publicKey, 'local-ipc', [
+            CapabilityScope::InputPointer,
+            CapabilityScope::InputKeyboard,
+            CapabilityScope::InputGamepad,
+        ]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [
+                CapabilityScope::InputPointer,
+                CapabilityScope::InputKeyboard,
+                CapabilityScope::InputGamepad,
+            ],
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 2,
+        );
+
+        $injector = new VirtualInputInjector();
+        $pServer = new PeripheralServer($injector, $policy, $trust, localPeerId: $hostId->peerId);
+        $router = new FocusRouter(
+            [
+                new ScreenNode('desktop', 'Desktop', 2560, 1440, ['right' => 'laptop']),
+                new ScreenNode('laptop', 'Laptop', 1920, 1080, ['left' => 'desktop']),
+            ],
+            'desktop',
+            static function () use ($pServer): void {
+                $pServer->releaseAllPeers();
+            },
+        );
+
+        $node = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $hostId,
+            trustStore: $trust,
+            policy: $policy,
+            peripheralInjector: $injector,
+            focusRouter: $router,
+            peripheralServer: $pServer,
+        );
+
+        // 1. Encrypted UDP WAN datagram fast-path
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($hostId->publicKey, 'host', [CapabilityScope::InputPointer, CapabilityScope::InputKeyboard]);
+        $udpAddr = $node->startPeripheralUdpListener('127.0.0.1:0');
+        $udpTransport = new UdpTransportClient($udpAddr, $clientId, $clientTrust, 3.0, $loop);
+        $pClient = new PeripheralClient($udpTransport);
+        $pClient->sendEvent(new HidEvent(1, 100, InputEventKind::PointerMoveRel, dx: 7, dy: -3), preferDatagram: true);
+
+        // 2. Python RigmeshClient -> Node::startLocalIpcServer() peripherals ops
+        $token = bin2hex(random_bytes(16));
+        $ipcAddr = $node->startLocalIpcServer($token, '127.0.0.1:0');
+        $port = (int) parse_url($ipcAddr, PHP_URL_PORT);
+        $clientPy = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+
+        $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=3.0)
+st = c.status()
+ps = c.peripherals_status()
+fc = c.peripherals_focus(edge="right")
+ev = c.peripherals_send({"seq": 2, "timestamp_us": 200, "kind": "key_down", "code": 4, "pressed": True}, peer_id=sys.argv[4])
+ra = c.peripherals_release_all()
+print(json.dumps({
+    "peripherals_attached": st["peripherals_attached"],
+    "peripherals_listening": st["peripherals_listening"],
+    "driver": ps["server"]["driver"],
+    "active_peer_id": fc["active_peer_id"],
+    "accepted": ev["accepted"],
+    "released_events": ra["released_events"],
+}))
+PY;
+
+        try {
+            $proc = proc_open(
+                [$python, '-c', $pyCode, $clientPy, (string) $port, $token, $hostId->peerId],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            $loop->addTimer(0.8, static function () use ($udpTransport, $node, $loop): void {
+                $udpTransport->close();
+                $node->stop();
+                $loop->stop();
+            });
+            $loop->run();
+
+            $pyOut = trim((string) stream_get_contents($pipes[1]));
+            $pyErr = trim((string) stream_get_contents($pipes[2]));
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            self::assertSame(0, $exit, "Python peripherals IPC failed: {$pyErr}");
+            $decoded = json_decode($pyOut, true);
+            self::assertTrue($decoded['peripherals_attached'] ?? false);
+            self::assertTrue($decoded['peripherals_listening'] ?? false);
+            self::assertSame('virtual-memory', $decoded['driver'] ?? null);
+            self::assertSame('laptop', $decoded['active_peer_id'] ?? null);
+            self::assertTrue($decoded['accepted'] ?? false);
+            self::assertGreaterThanOrEqual(1, $decoded['released_events'] ?? 0);
+
+            $sawDatagramMove = false;
+            foreach ($injector->injectedEvents() as $ev) {
+                if ($ev->kind === InputEventKind::PointerMoveRel && $ev->dx === 7 && $ev->dy === -3) {
+                    $sawDatagramMove = true;
+                }
+            }
+            self::assertTrue($sawDatagramMove);
+            self::assertTrue($node->isStopped());
+        } finally {
+            $udpTransport->close();
+            $node->stop();
+        }
     }
 
     private static function findPython(): ?string

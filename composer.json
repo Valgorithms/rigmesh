@@ -113,6 +113,16 @@
                                                               "valgorithms/rigmesh-ram":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-peripherals",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-peripherals":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -126,6 +136,7 @@
                     "valgorithms/rigmesh-discord":  "@dev",
                     "valgorithms/rigmesh-env":  "@dev",
                     "valgorithms/rigmesh-hardware":  "@dev",
+                    "valgorithms/rigmesh-peripherals":  "@dev",
                     "valgorithms/rigmesh-placement":  "@dev",
                     "valgorithms/rigmesh-protocol":  "@dev",
                     "valgorithms/rigmesh-ram":  "@dev",
