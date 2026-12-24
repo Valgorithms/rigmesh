@@ -3,7 +3,9 @@ param(
     [string]$PhpDir = 'C:\php86',
     [string]$RepoUrl = 'https://github.com/Valgorithms/rigmesh.git',
     [switch]$EnableAutoUpdateTask,
-    [int]$UpdateIntervalHours = 6,
+    [switch]$DisableAutoUpdateTask,
+    [int]$UpdateIntervalMinutes = 15,
+    [int]$UpdateIntervalHours = 0,
     [switch]$IncludeVgpuIcd,
     [switch]$VerifyCapabilities
 )
@@ -170,9 +172,11 @@ if ($IncludeVgpuIcd) {
 }
 & $updateScript @updateParams
 
-if ($EnableAutoUpdateTask) {
-    if ($UpdateIntervalHours -lt 1) {
-        $UpdateIntervalHours = 1
+if (-not $DisableAutoUpdateTask) {
+    $effectiveMinutes = if ($UpdateIntervalHours -gt 0) {
+        $UpdateIntervalHours * 60
+    } else {
+        [Math]::Max(5, $UpdateIntervalMinutes)
     }
     $taskArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$updateScript`" -RepoDir `"$InstallDir`" -PhpDir `"$PhpDir`" -SkipTests -Quiet"
     if ($IncludeVgpuIcd) {
@@ -180,10 +184,10 @@ if ($EnableAutoUpdateTask) {
     }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs
     $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
-    $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $UpdateIntervalHours)
+    $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes $effectiveMinutes)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName 'RigmeshAutoUpdate' -Action $action -Trigger @($triggerLogon, $triggerRepeat) -Settings $settings -Force | Out-Null
-    Write-Host "Registered per-user scheduled task 'RigmeshAutoUpdate' (logon + every $UpdateIntervalHours hour(s))."
+    Write-Host "Registered per-user scheduled task 'RigmeshAutoUpdate' (logon + every $effectiveMinutes minute(s))."
 }
 
 if ($VerifyCapabilities) {

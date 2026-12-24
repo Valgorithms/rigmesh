@@ -577,6 +577,7 @@ if ($cmd === 'serve') {
         'stream-bitrate',
         'stream-width',
         'stream-height',
+        'auto-update-interval',
     ]);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
@@ -593,6 +594,8 @@ if ($cmd === 'serve') {
     $streamBitrate = max(500, min(25_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
     $streamWidth = max(160, (int) ($opts['values']['stream-width'] ?? 1280));
     $streamHeight = max(120, (int) ($opts['values']['stream-height'] ?? 720));
+    $noAutoUpdate = isset($opts['flags']['no-auto-update']);
+    $autoUpdateInterval = $noAutoUpdate ? 0 : max(0, (int) ($opts['values']['auto-update-interval'] ?? 300));
 
     if ($verifyEncoders) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -700,7 +703,62 @@ if ($cmd === 'serve') {
         );
     }
 
-    $loop->addPeriodicTimer(1.0, static function () use ($state, $trustStore, $servePolicy, &$lanPairing, &$activeStreamSessions, &$liveVideoStreamer): void {
+    $exitCode = 0;
+    $updateRestartScheduled = false;
+    $watchedRepos = [
+        'Valgorithms/rigmesh' => $componentVersions['Valgorithms/rigmesh'],
+    ];
+    if ($hidBin !== null && is_file($hidBin . '.version')) {
+        $hidVer = trim((string) file_get_contents($hidBin . '.version'));
+        if ($hidVer !== '') {
+            $watchedRepos['Valgorithms/rigmesh-peripherals'] = $hidVer;
+        }
+    }
+    $updateWatcher = new \Valgorithms\Rigmesh\ReleaseUpdateWatcher(
+        watchedRepositories: $watchedRepos,
+        minIntervalSeconds: max(30, $autoUpdateInterval > 0 ? $autoUpdateInterval : 300),
+    );
+    $triggerUpdateRestart = static function (array $updateInfo, string $reason) use (
+        &$exitCode,
+        &$updateRestartScheduled,
+        &$liveVideoStreamer,
+        &$udpServer,
+        &$discoverySocket,
+        $loop,
+    ): void {
+        if ($updateRestartScheduled) {
+            return;
+        }
+        $updateRestartScheduled = true;
+        $exitCode = \Valgorithms\Rigmesh\ReleaseUpdateWatcher::EXIT_CODE_UPDATE_RESTART;
+        echo json_encode([
+            'schema' => 'rigmesh.serve.update_restart.v1',
+            'repository' => $updateInfo['repository'] ?? null,
+            'current_version' => $updateInfo['current_version'] ?? null,
+            'latest_version' => $updateInfo['latest_version'] ?? null,
+            'tag_name' => $updateInfo['tag_name'] ?? null,
+            'reason' => $reason,
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        fflush(STDOUT);
+        $liveVideoStreamer?->stop();
+        $discoverySocket?->close();
+        $discoverySocket = null;
+        $udpServer?->close();
+        $udpServer = null;
+        $loop->stop();
+    };
+
+    $loop->addPeriodicTimer(1.0, static function () use (
+        $state,
+        $trustStore,
+        $servePolicy,
+        &$lanPairing,
+        &$activeStreamSessions,
+        &$liveVideoStreamer,
+        $updateWatcher,
+        $triggerUpdateRestart,
+        $loop,
+    ): void {
         $state->syncTrustStoreInto($trustStore);
         $lanPairing?->syncPairingWindowFromDisk();
 
@@ -720,13 +778,69 @@ if ($cmd === 'serve') {
             if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
                 $liveVideoStreamer->stop();
             }
+            if ($activeStreamSessions === [] && $updateWatcher->hasPendingUpdate()) {
+                $pending = $updateWatcher->pendingUpdate() ?? [];
+                $loop->addTimer(1.0, static function () use ($triggerUpdateRestart, $pending): void {
+                    $triggerUpdateRestart($pending, 'pending_after_stream_idle');
+                });
+            }
         }
     });
 
-    $rpcHandler = static function (Frame $frame, string $remotePeerId) use ($osEnv, $identity, $label, $pool): Frame {
+    if ($autoUpdateInterval > 0) {
+        $pollSeconds = max(30, min(60, $autoUpdateInterval));
+        $loop->addPeriodicTimer($pollSeconds, static function () use ($updateWatcher, &$activeStreamSessions, $triggerUpdateRestart): void {
+            $res = $updateWatcher->check(force: false, isBusy: $activeStreamSessions !== []);
+            if ($res['should_restart']) {
+                $triggerUpdateRestart($res, 'periodic_github_release');
+            }
+        });
+    }
+
+    $rpcHandler = static function (Frame $frame, string $remotePeerId) use (
+        $osEnv,
+        $identity,
+        $label,
+        $pool,
+        $componentVersions,
+        $updateWatcher,
+        &$activeStreamSessions,
+        $triggerUpdateRestart,
+        $loop,
+    ): Frame {
         $op = (string) ($frame->header['op'] ?? '');
         if ($op === 'ping') {
             return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
+        }
+        if ($op === 'trigger_update') {
+            $res = $updateWatcher->check(force: true, isBusy: $activeStreamSessions !== []);
+            if ($res['should_restart']) {
+                $loop->addTimer(0.25, static function () use ($triggerUpdateRestart, $res): void {
+                    $triggerUpdateRestart($res, 'mesh_trigger_update');
+                });
+
+                return new Frame([
+                    'ok' => true,
+                    'action' => 'update_restart_scheduled',
+                    'repository' => $res['repository'],
+                    'current_version' => $res['current_version'],
+                    'latest_version' => $res['latest_version'],
+                ]);
+            }
+            if ($res['deferred_busy']) {
+                return new Frame([
+                    'ok' => true,
+                    'action' => 'deferred_until_idle',
+                    'latest_version' => $res['latest_version'],
+                ]);
+            }
+
+            return new Frame([
+                'ok' => true,
+                'action' => 'up_to_date',
+                'status' => $res['status'],
+                'current_version' => $componentVersions['Valgorithms/rigmesh'],
+            ]);
         }
         if ($op === 'pool_status') {
             return new Frame(['ok' => true, 'pool' => $pool->descriptor()->toArray()]);
@@ -796,6 +910,9 @@ if ($cmd === 'serve') {
             $streamBitrate,
             &$activeStreamSessions,
             &$liveVideoStreamer,
+            $updateWatcher,
+            $triggerUpdateRestart,
+            $loop,
         ): Frame|\React\Promise\PromiseInterface {
             $peer = $trustStore->get($remotePeerId);
             if ($peer === null || $peer->revoked || $peer->isExpired()) {
@@ -850,6 +967,12 @@ if ($cmd === 'serve') {
                     }
                     if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
                         $liveVideoStreamer->stop();
+                    }
+                    if ($activeStreamSessions === [] && $updateWatcher->hasPendingUpdate()) {
+                        $pending = $updateWatcher->pendingUpdate() ?? [];
+                        $loop->addTimer(1.0, static function () use ($triggerUpdateRestart, $pending): void {
+                            $triggerUpdateRestart($pending, 'pending_after_stream_close');
+                        });
                     }
                 }
 
@@ -921,11 +1044,12 @@ if ($cmd === 'serve') {
         'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
         'verified_features' => $verifiedFeatures,
         'hid_mode' => $hidMode,
+        'auto_update_interval_seconds' => $autoUpdateInterval,
         'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
     ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
     fflush(STDOUT);
     $loop->run();
-    exit(0);
+    exit($exitCode);
 }
 
 if ($cmd === 'mesh-probe') {
@@ -979,6 +1103,60 @@ if ($cmd === 'mesh-probe') {
                 'provenance' => Provenance::Measured->value,
             ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
         });
+    });
+
+    $loop->run();
+    exit(0);
+}
+
+if ($cmd === 'mesh-update') {
+    $opts = parseCliArgs($cmdArgs, ['timeout']);
+    $timeout = max(0.5, (float) ($opts['values']['timeout'] ?? 4.0));
+    $endpoints = $state->loadPeerEndpoints();
+    $loop = Loop::get();
+    $results = [];
+    $promises = [];
+
+    foreach ($trustStore->all() as $peer) {
+        if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+            continue;
+        }
+        $ep = $endpoints[$peer->peerId];
+        $client = new TcpTransportClient('tcp://' . $ep, $identity, $trustStore, $timeout, $loop);
+        $promises[] = $client->sendFrame(new Frame(['op' => 'trigger_update']))->then(
+            static function (Frame $reply) use ($peer, &$results): void {
+                $results[$peer->peerId] = [
+                    'peer_id' => $peer->peerId,
+                    'label' => $peer->label,
+                    'reachable' => true,
+                    'action' => (string) ($reply->header['action'] ?? 'ok'),
+                    'latest_version' => $reply->header['latest_version'] ?? null,
+                    'status' => $reply->header['status'] ?? null,
+                    'error' => null,
+                ];
+            },
+            static function (Throwable $e) use ($peer, &$results): void {
+                $results[$peer->peerId] = [
+                    'peer_id' => $peer->peerId,
+                    'label' => $peer->label,
+                    'reachable' => false,
+                    'action' => 'error',
+                    'latest_version' => null,
+                    'status' => 'unreachable',
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ];
+            },
+        );
+    }
+
+    \React\Promise\all($promises)->then(static function () use (&$results): void {
+        $reachable = count(array_filter($results, static fn (array $r): bool => $r['reachable']));
+        echo json_encode([
+            'schema' => 'rigmesh.mesh_update.v1',
+            'reachable_count' => $reachable,
+            'peers' => array_values($results),
+            'provenance' => Provenance::Measured->value,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
     });
 
     $loop->run();
