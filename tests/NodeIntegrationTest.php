@@ -32,6 +32,9 @@ use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Ram\LocalRamSlab;
+use Valgorithms\Rigmesh\Ram\RemoteRamSlab;
+use Valgorithms\Rigmesh\Ram\VirtualRamPool;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
@@ -48,7 +51,7 @@ use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllElevenComponentSubmodulesAreMountedWithPhp86(): void
+    public function testAllTwelveComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
         $expectedPhp = [
@@ -62,6 +65,7 @@ final class NodeIntegrationTest extends TestCase
             'rigmesh-bench',
             'rigmesh-vgpu',
             'rigmesh-storage',
+            'rigmesh-ram',
         ];
 
         foreach ($expectedPhp as $component) {
@@ -831,6 +835,136 @@ PY;
                 }
                 @rmdir($baseDir);
             }
+        }
+    }
+
+    public function testNodeIntegratesRemoteRamPoolBridgesAndPythonIpc(): void
+    {
+        $python = self::findPython();
+        if ($python === null) {
+            self::markTestSkipped('No working Python 3 interpreter found for cross-language RAM IPC test.');
+        }
+
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip', 'zlib'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'coord', [CapabilityScope::RamPoolRead, CapabilityScope::RamPoolWrite]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'ram-peer', [CapabilityScope::RamPoolRead]);
+
+        $donorPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::RamPoolRead, CapabilityScope::RamPoolWrite],
+            maxSharedRamBytes: 1_048_576,
+            minHostFreeRamPercent: 10.0,
+        );
+        $donorSlab = new LocalRamSlab($serverId->peerId, 'slab-donor', 'Donor RAM', 262_144, 4_096, true, null, Provenance::Simulated);
+        $donorNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $serverId,
+            trustStore: $serverTrust,
+            policy: $donorPolicy,
+            ramSlab: $donorSlab,
+        );
+
+        $ramUri = $donorNode->startRamNetworkListener('127.0.0.1:0');
+        $remoteSlab = new RemoteRamSlab($serverId->peerId, new TcpTransportClient($ramUri, $clientId, $clientTrust, 5.0, $loop), 262_144, 4_096, 'slab-donor', 'Donor RAM', 0, Provenance::Simulated);
+        $pool = new VirtualRamPool('pool-node-ram', 'Node RAM Pool', [$remoteSlab], 4_096, 1, null, 4, true, Provenance::Simulated);
+        $pool->createRegion('swap0', 8_192);
+
+        $coordNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $clientId,
+            trustStore: $clientTrust,
+            ramPool: $pool,
+        );
+
+        $nbdAddr = $coordNode->startRamNbdBridge('swap0', '127.0.0.1:0');
+        $iscsiAddr = $coordNode->startRamIscsiBridge('swap0', '127.0.0.1:0');
+        self::assertStringContainsString('127.0.0.1:', $nbdAddr);
+        self::assertStringContainsString('127.0.0.1:', $iscsiAddr);
+
+        $token = bin2hex(random_bytes(16));
+        $ipcAddr = $coordNode->startLocalIpcServer($token, '127.0.0.1:0');
+        $port = (int) parse_url($ipcAddr, PHP_URL_PORT);
+        $clientPy = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+
+        $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=4.0)
+st = c.status()
+cr = c.ram_region_create("py0", 8192)
+wr = c.ram_write("py0", 128, b"remote-ram-from-python")
+rd = c.ram_read("py0", 128, 22)
+pl = c.ram_pool()
+ds = c.ram_region_destroy("py0")
+print(json.dumps({
+    "ram_pool_attached": st["ram_pool_attached"],
+    "created": cr["region"]["size_bytes"],
+    "written": wr["bytes_written"],
+    "read": rd.payload.decode("utf-8"),
+    "regions": pl["pool"]["region_count"],
+    "destroyed": ds["destroyed"],
+}))
+PY;
+
+        try {
+            $proc = proc_open(
+                [$python, '-c', $pyCode, $clientPy, (string) $port, $token],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            $loop->addTimer(1.5, static function () use ($coordNode, $donorNode, $loop): void {
+                $coordNode->stop();
+                $donorNode->stop();
+                $loop->stop();
+            });
+            $loop->run();
+
+            $pyOut = trim((string) stream_get_contents($pipes[1]));
+            $pyErr = trim((string) stream_get_contents($pipes[2]));
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            self::assertSame(0, $exit, "Python RAM IPC failed: {$pyErr}");
+            $decoded = json_decode($pyOut, true);
+            self::assertTrue($decoded['ram_pool_attached'] ?? false);
+            self::assertSame(8_192, $decoded['created'] ?? null);
+            self::assertSame(22, $decoded['written'] ?? null);
+            self::assertSame('remote-ram-from-python', $decoded['read'] ?? null);
+            self::assertSame(2, $decoded['regions'] ?? null);
+            self::assertTrue($decoded['destroyed'] ?? false);
+            self::assertSame(0, $donorSlab->usedBytes());
+        } finally {
+            $coordNode->stop();
+            $donorNode->stop();
         }
     }
 

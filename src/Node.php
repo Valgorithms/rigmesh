@@ -28,6 +28,7 @@ use Valgorithms\Rigmesh\Placement\PlacementEngine;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
 use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
 use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
+use Valgorithms\Rigmesh\Protocol\Dto\RamPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\StoragePoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuPoolDescriptor;
@@ -39,6 +40,11 @@ use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Ram\Bridge\IscsiBlockServer;
+use Valgorithms\Rigmesh\Ram\Bridge\NbdBlockServer;
+use Valgorithms\Rigmesh\Ram\LocalRamSlab;
+use Valgorithms\Rigmesh\Ram\RamServer;
+use Valgorithms\Rigmesh\Ram\VirtualRamPool;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
@@ -76,6 +82,9 @@ final class Node
     private ?SocketServer $ipcServer = null;
     private ?IcdBridgeServer $vgpuBridgeServer = null;
     private ?StorageServer $storageServer = null;
+    private ?RamServer $ramServer = null;
+    private ?NbdBlockServer $ramNbdServer = null;
+    private ?IscsiBlockServer $ramIscsiServer = null;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
 
@@ -101,6 +110,8 @@ final class Node
         private readonly array $componentVersions = [],
         private readonly ?JailedFilesystemStore $storageStore = null,
         private readonly ?VirtualStoragePool $storagePool = null,
+        private readonly ?VirtualRamPool $ramPool = null,
+        private readonly ?LocalRamSlab $ramSlab = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -399,6 +410,83 @@ final class Node
                     } catch (Throwable $e) {
                         $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
+                } elseif ($op === 'ram-pool') {
+                    $desc = $this->ramPoolDescriptor();
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                } elseif ($op === 'ram-region-create') {
+                    if ($this->ramPool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $region = $this->ramPool->createRegion((string) ($req->header['region_id'] ?? ''), (int) ($req->header['size_bytes'] ?? 0));
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'region' => $region])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'ram-write') {
+                    if ($this->ramPool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $this->ramPool->writeRange(
+                            (string) ($req->header['region_id'] ?? ''),
+                            max(0, (int) ($req->header['offset'] ?? 0)),
+                            $req->payload,
+                        )->then(
+                            static function (int $written) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['ok' => true, 'bytes_written' => $written])));
+                            },
+                            static function (Throwable $e) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            }
+                        );
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'ram-read') {
+                    if ($this->ramPool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $this->ramPool->readRange(
+                            (string) ($req->header['region_id'] ?? ''),
+                            max(0, (int) ($req->header['offset'] ?? 0)),
+                            max(0, (int) ($req->header['length'] ?? 0)),
+                        )->then(
+                            static function (string $bytes) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['ok' => true, 'length' => strlen($bytes)], $bytes)));
+                            },
+                            static function (Throwable $e) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            }
+                        );
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'ram-region-destroy') {
+                    if ($this->ramPool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $this->ramPool->destroyRegion((string) ($req->header['region_id'] ?? ''))->then(
+                            static function (bool $destroyed) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['ok' => true, 'destroyed' => $destroyed])));
+                            },
+                            static function (Throwable $e) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            }
+                        );
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -512,6 +600,7 @@ final class Node
             'auto_updater_attached' => $this->updater !== null,
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
+            'ram_pool_attached' => $this->ramPool !== null,
         ]);
     }
 
@@ -606,6 +695,53 @@ final class Node
         $server = $this->createStorageServer($chunkStore);
         $address = $server->listen($this->identity, $uri, $this->loop);
         $this->storageServer = $server;
+
+        return $address;
+    }
+
+    public function ramPoolDescriptor(): ?RamPoolDescriptor
+    {
+        return $this->ramPool?->descriptor();
+    }
+
+    public function startRamNetworkListener(string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->ramSlab === null) {
+            throw new RuntimeException('No LocalRamSlab is attached to this node.');
+        }
+        if (!$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start RAM pool listener: SharePolicy disables network sharing.');
+        }
+        $server = new RamServer($this->ramSlab, $this->policy, $this->trustStore);
+        $address = $server->listen($this->identity, $uri, $this->loop);
+        $this->ramServer = $server;
+
+        return $address;
+    }
+
+    public function startRamNbdBridge(string $regionId, string $uri = '127.0.0.1:0', string $exportName = 'rigmesh-ram0'): string
+    {
+        if ($this->ramPool === null) {
+            throw new RuntimeException('No VirtualRamPool is attached to this node.');
+        }
+        $server = new NbdBlockServer($this->ramPool, $regionId, $exportName, $this->loop);
+        $address = $server->listen($uri);
+        $this->ramNbdServer = $server;
+
+        return $address;
+    }
+
+    public function startRamIscsiBridge(
+        string $regionId,
+        string $uri = '127.0.0.1:0',
+        string $targetIqn = 'iqn.2026-12.com.valgorithms:rigmesh-ram0',
+    ): string {
+        if ($this->ramPool === null) {
+            throw new RuntimeException('No VirtualRamPool is attached to this node.');
+        }
+        $server = new IscsiBlockServer($this->ramPool, $regionId, $targetIqn, $this->loop);
+        $address = $server->listen($uri);
+        $this->ramIscsiServer = $server;
 
         return $address;
     }
@@ -711,6 +847,20 @@ final class Node
             $this->storageServer = null;
         }
         $this->storageStore?->abortAllUploads();
+        if ($this->ramNbdServer !== null) {
+            $this->ramNbdServer->close();
+            $this->ramNbdServer = null;
+        }
+        if ($this->ramIscsiServer !== null) {
+            $this->ramIscsiServer->close();
+            $this->ramIscsiServer = null;
+        }
+        if ($this->ramServer !== null) {
+            $this->ramServer->close();
+            $this->ramServer = null;
+        }
+        $this->ramPool?->zeroizeAll();
+        $this->ramSlab?->zeroizeAll();
         $this->logger->info('Node graceful stop triggered.');
     }
 

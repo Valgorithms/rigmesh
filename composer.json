@@ -103,6 +103,16 @@
                                                               "valgorithms/rigmesh-storage":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-ram",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-ram":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -118,6 +128,7 @@
                     "valgorithms/rigmesh-hardware":  "@dev",
                     "valgorithms/rigmesh-placement":  "@dev",
                     "valgorithms/rigmesh-protocol":  "@dev",
+                    "valgorithms/rigmesh-ram":  "@dev",
                     "valgorithms/rigmesh-security":  "@dev",
                     "valgorithms/rigmesh-storage":  "@dev",
                     "valgorithms/rigmesh-transport":  "@dev",

@@ -42,3 +42,7 @@
 	path = components/rigmesh-storage
 	url = https://github.com/Valgorithms/rigmesh-storage.git
 	branch = master
+[submodule "components/rigmesh-ram"]
+	path = components/rigmesh-ram
+	url = https://github.com/Valgorithms/rigmesh-ram.git
+	branch = master

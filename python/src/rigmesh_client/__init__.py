@@ -98,6 +98,21 @@ class RigmeshClient:
     def storage_pool_get(self, key: str) -> IpcFrame:
         return self.request("storage-pool-get", {"key": key})
 
+    def ram_pool(self) -> dict[str, Any]:
+        return self.request("ram-pool").header
+
+    def ram_region_create(self, region_id: str, size_bytes: int) -> dict[str, Any]:
+        return self.request("ram-region-create", {"region_id": region_id, "size_bytes": size_bytes}).header
+
+    def ram_write(self, region_id: str, offset: int, data: bytes) -> dict[str, Any]:
+        return self.request("ram-write", {"region_id": region_id, "offset": offset}, data).header
+
+    def ram_read(self, region_id: str, offset: int, length: int) -> IpcFrame:
+        return self.request("ram-read", {"region_id": region_id, "offset": offset, "length": length})
+
+    def ram_region_destroy(self, region_id: str) -> dict[str, Any]:
+        return self.request("ram-region-destroy", {"region_id": region_id}).header
+
     def run_with_fallback(
         self,
         workload_id: str,
