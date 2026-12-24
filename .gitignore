@@ -16,3 +16,5 @@ __pycache__/
 *.key
 .DS_Store
 Thumbs.db
+/.rigmesh-update.lock
+/validation-*.json
