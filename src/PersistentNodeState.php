@@ -1,0 +1,461 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh;
+
+use InvalidArgumentException;
+use JsonException;
+use RuntimeException;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\TrustedPeer;
+use Valgorithms\Rigmesh\Security\TrustStore;
+
+/**
+ * Persists local Ed25519 identity, paired TrustStore, peer endpoints, and verified hardware features
+ * outside the git working tree so pairing and verified capabilities survive restarts and auto-updates.
+ */
+final class PersistentNodeState
+{
+    public readonly string $stateDir;
+
+    public function __construct(?string $stateDir = null)
+    {
+        $resolved = $stateDir !== null && trim($stateDir) !== ''
+            ? trim($stateDir)
+            : self::defaultStateDir();
+        $this->stateDir = rtrim($resolved, '/\\');
+    }
+
+    public static function defaultStateDir(): string
+    {
+        $envDir = getenv('RIGMESH_STATE_DIR');
+        if (is_string($envDir) && trim($envDir) !== '') {
+            return trim($envDir);
+        }
+
+        if (PHP_OS_FAMILY === 'Windows') {
+            $localAppData = getenv('LOCALAPPDATA');
+            if (is_string($localAppData) && trim($localAppData) !== '') {
+                return rtrim($localAppData, '/\\') . DIRECTORY_SEPARATOR . 'Rigmesh' . DIRECTORY_SEPARATOR . 'state';
+            }
+            $userProfile = getenv('USERPROFILE');
+            if (is_string($userProfile) && trim($userProfile) !== '') {
+                return rtrim($userProfile, '/\\') . DIRECTORY_SEPARATOR . '.rigmesh' . DIRECTORY_SEPARATOR . 'state';
+            }
+        }
+
+        $xdg = getenv('XDG_CONFIG_HOME');
+        if (is_string($xdg) && trim($xdg) !== '') {
+            return rtrim($xdg, '/\\') . DIRECTORY_SEPARATOR . 'rigmesh' . DIRECTORY_SEPARATOR . 'state';
+        }
+        $home = getenv('HOME');
+        if (is_string($home) && trim($home) !== '') {
+            return rtrim($home, '/\\') . DIRECTORY_SEPARATOR . '.config' . DIRECTORY_SEPARATOR . 'rigmesh' . DIRECTORY_SEPARATOR . 'state';
+        }
+
+        return sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-state';
+    }
+
+    public function loadOrCreateIdentity(): DeviceIdentity
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'identity.json';
+        if (is_file($path)) {
+            return DeviceIdentity::loadFromFile($path);
+        }
+
+        $this->ensureDir();
+        $identity = DeviceIdentity::generate();
+        $identity->saveToFile($path);
+
+        return $identity;
+    }
+
+    public function loadTrustStore(): TrustStore
+    {
+        $store = new TrustStore();
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'trust.json';
+        if (!is_file($path)) {
+            return $store;
+        }
+
+        $data = $this->readJsonFile($path);
+        $peers = is_array($data['peers'] ?? null) ? $data['peers'] : [];
+        foreach ($peers as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $pubB64 = (string) ($row['public_key_b64'] ?? '');
+            $pubKey = base64_decode($pubB64, true);
+            if (!is_string($pubKey) || strlen($pubKey) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                continue;
+            }
+            $derivedPeerId = DeviceIdentity::peerIdFromPublicKey($pubKey);
+            $claimedPeerId = trim((string) ($row['peer_id'] ?? $derivedPeerId));
+            if ($claimedPeerId !== $derivedPeerId) {
+                continue;
+            }
+            $scopes = self::parseScopes(is_array($row['scopes'] ?? null) ? $row['scopes'] : []);
+            $tier = PeerTrustTier::tryFrom((string) ($row['trust_tier'] ?? 'owner_device')) ?? PeerTrustTier::OwnerDevice;
+            $expires = isset($row['expires_at_unix']) ? (int) $row['expires_at_unix'] : null;
+            $apps = [];
+            if (is_array($row['allowed_applications'] ?? null)) {
+                foreach ($row['allowed_applications'] as $app) {
+                    $trimmed = trim((string) $app);
+                    if ($trimmed !== '') {
+                        $apps[] = $trimmed;
+                    }
+                }
+            }
+            $store->trust($pubKey, (string) ($row['label'] ?? 'paired-peer'), $scopes, $tier, $expires, $apps);
+            if (($row['revoked'] ?? false) === true) {
+                $store->revoke($derivedPeerId);
+            }
+        }
+
+        return $store;
+    }
+
+    public function saveTrustStore(TrustStore $trustStore): void
+    {
+        $rows = [];
+        foreach ($trustStore->all() as $peer) {
+            $rows[] = [
+                'peer_id' => $peer->peerId,
+                'public_key_b64' => base64_encode($peer->publicKey),
+                'label' => $peer->label,
+                'scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes),
+                'revoked' => $peer->revoked,
+                'trust_tier' => $peer->trustTier->value,
+                'expires_at_unix' => $peer->expiresAtUnix,
+                'allowed_applications' => array_values($peer->allowedApplications),
+            ];
+        }
+
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'trust.json', [
+            'schema' => 'rigmesh.trust.v1',
+            'peers' => $rows,
+        ]);
+    }
+
+    /**
+     * Reload trust.json into an active TrustStore so a running daemon picks up newly paired or revoked peers.
+     */
+    public function syncTrustStoreInto(TrustStore $target): void
+    {
+        $disk = $this->loadTrustStore();
+        $seen = [];
+        foreach ($disk->all() as $peer) {
+            $seen[$peer->peerId] = true;
+            $target->trust(
+                $peer->publicKey,
+                $peer->label,
+                $peer->grantedScopes,
+                $peer->trustTier,
+                $peer->expiresAtUnix,
+                $peer->allowedApplications,
+            );
+            if ($peer->revoked) {
+                $target->revoke($peer->peerId);
+            }
+        }
+
+        foreach ($target->all() as $existing) {
+            if (!isset($seen[$existing->peerId]) && !$existing->revoked) {
+                $target->revoke($existing->peerId);
+            }
+        }
+    }
+
+    /**
+     * @return array<string, string> peer_id => host:port
+     */
+    public function loadPeerEndpoints(): array
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'peers.json';
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $data = $this->readJsonFile($path);
+        $raw = is_array($data['endpoints'] ?? null) ? $data['endpoints'] : [];
+        $out = [];
+        foreach ($raw as $peerId => $endpoint) {
+            if (is_string($peerId) && $peerId !== '' && is_string($endpoint)) {
+                $clean = self::normalizeEndpoint($endpoint);
+                if ($clean !== '') {
+                    $out[$peerId] = $clean;
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    public function savePeerEndpoint(string $peerId, string $endpoint): void
+    {
+        $clean = self::normalizeEndpoint($endpoint);
+        if ($clean === '') {
+            return;
+        }
+        $endpoints = $this->loadPeerEndpoints();
+        $endpoints[$peerId] = $clean;
+
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'peers.json', [
+            'schema' => 'rigmesh.peers.v1',
+            'endpoints' => $endpoints,
+        ]);
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function loadVerifiedFeatures(): array
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'verified_features.json';
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $data = $this->readJsonFile($path);
+        $raw = is_array($data['features'] ?? null) ? $data['features'] : [];
+        $out = [];
+        foreach ($raw as $feature) {
+            if (is_string($feature)) {
+                $norm = strtolower(trim($feature));
+                if ($norm !== '' && !in_array($norm, $out, true)) {
+                    $out[] = $norm;
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<string> $features
+     */
+    public function saveVerifiedFeatures(array $features): void
+    {
+        $norm = [];
+        foreach ($features as $feature) {
+            $token = strtolower(trim($feature));
+            if ($token !== '' && !in_array($token, $norm, true)) {
+                $norm[] = $token;
+            }
+        }
+
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'verified_features.json', [
+            'schema' => 'rigmesh.verified_features.v1',
+            'updated_at_unix' => time(),
+            'features' => $norm,
+        ]);
+    }
+
+    /**
+     * @param list<string>|null $scopes
+     * @return array<string, mixed>
+     */
+    public function createPairingOffer(
+        DeviceIdentity $identity,
+        string $label = 'rigmesh-node',
+        ?array $scopes = null,
+        ?string $endpoint = null,
+    ): array {
+        $effectiveScopes = $scopes !== null && $scopes !== []
+            ? array_values(array_unique(array_map(static fn (string $s): string => strtolower(trim($s)), $scopes)))
+            : ['observe', 'compute', 'stream_view', 'input_pointer', 'input_gamepad', 'input_keyboard'];
+        $offer = [
+            'schema' => 'rigmesh.pairing.offer.v1',
+            'peer_id' => $identity->peerId,
+            'public_key_b64' => base64_encode($identity->publicKey),
+            'label' => trim($label) !== '' ? trim($label) : 'rigmesh-node',
+            'scopes' => $effectiveScopes,
+        ];
+        if ($endpoint !== null) {
+            $clean = self::normalizeEndpoint($endpoint);
+            if ($clean !== '') {
+                $offer['endpoint'] = $clean;
+            }
+        }
+
+        return $offer;
+    }
+
+    /**
+     * Produce an invite JSON bundle compatible with Android WanInviteClient.parseInviteBundle().
+     *
+     * @param list<string>|null $scopes
+     * @return array<string, mixed>
+     */
+    public function createAndroidInviteBundle(
+        DeviceIdentity $identity,
+        string $label,
+        string $endpoint,
+        ?array $scopes = null,
+        int $ttlSeconds = 86_400,
+        int $maxBitrateKbps = 12_000,
+    ): array {
+        $cleanEndpoint = self::normalizeEndpoint($endpoint);
+        if ($cleanEndpoint === '') {
+            throw new InvalidArgumentException('An endpoint (host:port) is required for --android-invite.');
+        }
+
+        $code = implode('-', [
+            strtoupper(bin2hex(random_bytes(2))),
+            strtoupper(bin2hex(random_bytes(2))),
+            strtoupper(bin2hex(random_bytes(2))),
+            strtoupper(bin2hex(random_bytes(2))),
+        ]);
+        $effectiveScopes = $scopes !== null && $scopes !== []
+            ? array_values(array_unique(array_map(static fn (string $s): string => strtolower(trim($s)), $scopes)))
+            : ['observe', 'compute', 'stream_view', 'input_pointer', 'input_gamepad'];
+
+        return [
+            'invite_code' => $code,
+            'host_peer_id' => $identity->peerId,
+            'host_public_key_b64' => base64_encode($identity->publicKey),
+            'host_label' => trim($label) !== '' ? trim($label) : 'rigmesh-host',
+            'endpoint' => $cleanEndpoint,
+            'scopes' => $effectiveScopes,
+            'allowed_applications' => [],
+            'max_bitrate_kbps' => max(500, $maxBitrateKbps),
+            'expires_at_unix' => time() + max(60, $ttlSeconds),
+            'wan_allowed' => true,
+        ];
+    }
+
+    /**
+     * Accept either rigmesh.pairing.offer.v1 JSON or an Android WanInviteClient bundle JSON,
+     * verify the Ed25519 peer_id binding, and persist to trust.json and peers.json.
+     *
+     * @param list<string>|null $scopesOverride
+     * @return array{peer: TrustedPeer, endpoint: ?string}
+     */
+    public function acceptPairingOffer(
+        string $json,
+        ?string $endpointOverride = null,
+        ?string $labelOverride = null,
+        ?array $scopesOverride = null,
+    ): array {
+        try {
+            $decoded = json_decode($json, true, 16, JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new InvalidArgumentException('Invalid pairing JSON payload.', 0, $e);
+        }
+        if (!is_array($decoded)) {
+            throw new InvalidArgumentException('Pairing payload must be a JSON object.');
+        }
+
+        $isInviteBundle = isset($decoded['host_peer_id']) || isset($decoded['host_public_key_b64']);
+        $claimedPeerId = trim((string) ($isInviteBundle ? ($decoded['host_peer_id'] ?? '') : ($decoded['peer_id'] ?? '')));
+        $pubB64 = trim((string) ($isInviteBundle ? ($decoded['host_public_key_b64'] ?? '') : ($decoded['public_key_b64'] ?? '')));
+        $pubKey = base64_decode($pubB64, true);
+        if (!is_string($pubKey) || strlen($pubKey) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+            throw new InvalidArgumentException('Invalid Ed25519 public key length in pairing payload.');
+        }
+
+        $derivedPeerId = DeviceIdentity::peerIdFromPublicKey($pubKey);
+        if ($claimedPeerId === '' || !hash_equals($derivedPeerId, $claimedPeerId)) {
+            throw new RuntimeException('Pairing peer_id does not match Ed25519 public key.');
+        }
+
+        $rawLabel = $labelOverride !== null && trim($labelOverride) !== ''
+            ? trim($labelOverride)
+            : trim((string) ($isInviteBundle ? ($decoded['host_label'] ?? 'paired-peer') : ($decoded['label'] ?? 'paired-peer')));
+        $label = PrivacySanitizer::sanitizeString($rawLabel !== '' ? $rawLabel : 'paired-peer');
+
+        $rawScopes = $scopesOverride !== null && $scopesOverride !== []
+            ? $scopesOverride
+            : (is_array($decoded['scopes'] ?? null) ? $decoded['scopes'] : ['observe', 'compute']);
+        $scopes = self::parseScopes($rawScopes);
+        if ($scopes === []) {
+            $scopes = [CapabilityScope::Observe, CapabilityScope::Compute];
+        }
+
+        $endpoint = $endpointOverride !== null && trim($endpointOverride) !== ''
+            ? self::normalizeEndpoint($endpointOverride)
+            : (isset($decoded['endpoint']) && is_string($decoded['endpoint']) ? self::normalizeEndpoint($decoded['endpoint']) : '');
+
+        $store = $this->loadTrustStore();
+        $peer = $store->trust($pubKey, $label, $scopes, PeerTrustTier::OwnerDevice);
+        $this->saveTrustStore($store);
+
+        if ($endpoint !== '') {
+            $this->savePeerEndpoint($peer->peerId, $endpoint);
+        }
+
+        return [
+            'peer' => $peer,
+            'endpoint' => $endpoint !== '' ? $endpoint : null,
+        ];
+    }
+
+    public static function normalizeEndpoint(string $endpoint): string
+    {
+        $trimmed = trim($endpoint);
+        $trimmed = (string) preg_replace('#^(tcp|udp)://#i', '', $trimmed);
+
+        return rtrim($trimmed, '/');
+    }
+
+    /**
+     * @param array<mixed> $rawScopes
+     * @return list<CapabilityScope>
+     */
+    private static function parseScopes(array $rawScopes): array
+    {
+        $out = [];
+        foreach ($rawScopes as $item) {
+            $parsed = CapabilityScope::tryFrom(strtolower(trim((string) $item)));
+            if ($parsed !== null && !in_array($parsed, $out, true)) {
+                $out[] = $parsed;
+            }
+        }
+
+        return $out;
+    }
+
+    private function ensureDir(): void
+    {
+        if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 0700, true) && !is_dir($this->stateDir)) {
+            throw new RuntimeException("Failed to create Rigmesh state directory: {$this->stateDir}");
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function readJsonFile(string $path): array
+    {
+        $raw = @file_get_contents($path);
+        if (!is_string($raw)) {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function writeJsonFile(string $path, array $payload): void
+    {
+        $this->ensureDir();
+        $encoded = json_encode($payload, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        if (file_put_contents($tmp, $encoded) === false) {
+            throw new RuntimeException("Failed to write state file: {$path}");
+        }
+        @chmod($tmp, 0600);
+        if (!rename($tmp, $path)) {
+            @unlink($tmp);
+            throw new RuntimeException("Failed to finalize state file: {$path}");
+        }
+        @chmod($path, 0600);
+    }
+}

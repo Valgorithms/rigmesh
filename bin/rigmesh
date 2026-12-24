@@ -22,12 +22,28 @@ use Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
+use Valgorithms\Rigmesh\Peripherals\Driver\NativeBridgeInjector;
+use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
+use Valgorithms\Rigmesh\PersistentNodeState;
+use Valgorithms\Rigmesh\Placement\CapabilityMatcher;
+use Valgorithms\Rigmesh\Protocol\Dto\CapabilityRequirement;
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
+use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\ShareConfig;
+use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Transport\TcpTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
@@ -67,9 +83,88 @@ function detectRepoVersion(string $dir, string $fallback): string
     return $fallback;
 }
 
+/**
+ * @param list<string> $rawArgs
+ * @return array{flags: array<string, bool>, values: array<string, string>, positionals: list<string>}
+ */
+function parseCliArgs(array $rawArgs, array $valueOptions = []): array
+{
+    $flags = [];
+    $values = [];
+    $positionals = [];
+    $count = count($rawArgs);
+    for ($i = 0; $i < $count; $i++) {
+        $arg = $rawArgs[$i];
+        if (str_starts_with($arg, '--')) {
+            $eqPos = strpos($arg, '=');
+            if ($eqPos !== false) {
+                $name = substr($arg, 2, $eqPos - 2);
+                $values[$name] = substr($arg, $eqPos + 1);
+                continue;
+            }
+            $name = substr($arg, 2);
+            if (in_array($name, $valueOptions, true) && isset($rawArgs[$i + 1])) {
+                $values[$name] = $rawArgs[++$i];
+                continue;
+            }
+            $flags[$name] = true;
+            continue;
+        }
+        $positionals[] = $arg;
+    }
+
+    return ['flags' => $flags, 'values' => $values, 'positionals' => $positionals];
+}
+
+/**
+ * @return list<string>
+ */
+function splitCsv(string $raw): array
+{
+    if (trim($raw) === '') {
+        return [];
+    }
+
+    return array_values(array_filter(array_map('trim', explode(',', $raw)), static fn (string $v): bool => $v !== ''));
+}
+
+function findHidBridgeBinary(string $root): ?string
+{
+    foreach ([
+        $root . '/components/rigmesh-peripherals/native/hid_bridge/build/Release/rigmesh_hid_bridge.exe',
+        $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge.exe',
+        $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge',
+    ] as $candidate) {
+        if (is_file($candidate)) {
+            return $candidate;
+        }
+    }
+
+    return null;
+}
+
+// Extract global --state-dir before subcommand parsing.
+$stateDirOverride = null;
+$filteredArgv = [];
+for ($i = 1; $i < count($argv); $i++) {
+    $arg = $argv[$i];
+    if ($arg === '--state-dir' && isset($argv[$i + 1])) {
+        $stateDirOverride = $argv[++$i];
+        continue;
+    }
+    if (str_starts_with($arg, '--state-dir=')) {
+        $stateDirOverride = substr($arg, strlen('--state-dir='));
+        continue;
+    }
+    $filteredArgv[] = $arg;
+}
+
+$cmd = $filteredArgv[0] ?? 'status';
+$cmdArgs = array_slice($filteredArgv, 1);
+
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.10.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.11.1'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -89,6 +184,11 @@ foreach ([
 ] as $component) {
     $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
 }
+
+$state = new PersistentNodeState($stateDirOverride);
+$identity = $state->loadOrCreateIdentity();
+$trustStore = $state->loadTrustStore();
+$verifiedFeatures = $state->loadVerifiedFeatures();
 
 $runner = new ProcOpenCommandRunner();
 $pythonCmd = PHP_OS_FAMILY === 'Windows' ? ['py', '-3', '--version'] : ['python3', '--version'];
@@ -125,16 +225,437 @@ $node = new Node(
     doctor: $doctor,
     hardware: new HardwareRegistry([new PhpCpuBackend($osEnv)]),
     osEnv: $osEnv,
+    identity: $identity,
+    trustStore: $trustStore,
     vgpuPool: $pool,
     updater: $updater,
     componentVersions: $componentVersions,
     storageStore: $storageStore,
+    localFeatures: $verifiedFeatures,
 );
 
-$cmd = $argv[1] ?? 'status';
+if ($cmd === 'identity') {
+    echo json_encode([
+        'peer_id' => $identity->peerId,
+        'public_key_b64' => base64_encode($identity->publicKey),
+        'os_env' => $osEnv->value,
+        'trusted_peer_count' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
+        'verified_features' => $verifiedFeatures,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'pair-offer') {
+    $opts = parseCliArgs($cmdArgs, ['label', 'endpoint', 'scopes', 'ttl']);
+    $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
+    $endpoint = $opts['values']['endpoint'] ?? null;
+    $scopes = isset($opts['values']['scopes']) ? splitCsv($opts['values']['scopes']) : null;
+    if (isset($opts['flags']['android-invite'])) {
+        $ttl = max(60, (int) ($opts['values']['ttl'] ?? 86_400));
+        try {
+            $bundle = $state->createAndroidInviteBundle($identity, $label, (string) $endpoint, $scopes, $ttl);
+        } catch (Throwable $e) {
+            fwrite(STDERR, PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+        echo json_encode($bundle, JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(0);
+    }
+
+    $offer = $state->createPairingOffer($identity, $label, $scopes, $endpoint);
+    echo json_encode($offer, JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'pair-accept') {
+    $opts = parseCliArgs($cmdArgs, ['endpoint', 'label', 'scopes']);
+    $rawInput = $opts['positionals'][0] ?? '';
+    if ($rawInput === '') {
+        fwrite(STDERR, "Usage: php bin/rigmesh pair-accept <json-or-file> [--endpoint host:port] [--label name] [--scopes csv]\n");
+        exit(1);
+    }
+    $json = is_file($rawInput) ? (string) file_get_contents($rawInput) : $rawInput;
+    $endpointOverride = $opts['values']['endpoint'] ?? null;
+    $labelOverride = $opts['values']['label'] ?? null;
+    $scopesOverride = isset($opts['values']['scopes']) ? splitCsv($opts['values']['scopes']) : null;
+    try {
+        $accepted = $state->acceptPairingOffer($json, $endpointOverride, $labelOverride, $scopesOverride);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Pair accept failed: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+    $peer = $accepted['peer'];
+    echo json_encode([
+        'ok' => true,
+        'peer_id' => $peer->peerId,
+        'label' => $peer->label,
+        'scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes),
+        'endpoint_saved' => $accepted['endpoint'] !== null,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'peers') {
+    $opts = parseCliArgs($cmdArgs);
+    $showEndpoints = isset($opts['flags']['show-endpoints']);
+    $endpoints = $state->loadPeerEndpoints();
+    $items = [];
+    foreach ($trustStore->all() as $peer) {
+        $row = [
+            'peer_id' => $peer->peerId,
+            'label' => $peer->label,
+            'scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes),
+            'trust_tier' => $peer->trustTier->value,
+            'revoked' => $peer->revoked,
+            'endpoint_configured' => isset($endpoints[$peer->peerId]),
+        ];
+        if ($showEndpoints && isset($endpoints[$peer->peerId])) {
+            $row['endpoint'] = $endpoints[$peer->peerId];
+        }
+        $items[] = $row;
+    }
+    echo json_encode(['count' => count($items), 'peers' => $items], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'serve') {
+    $opts = parseCliArgs($cmdArgs, ['listen', 'label']);
+    $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
+    $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
+    $verifyEncoders = isset($opts['flags']['verify-encoders']);
+    $liveHid = isset($opts['flags']['live-hid']);
+    $noUdp = isset($opts['flags']['no-udp']);
+
+    if ($verifyEncoders) {
+        $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
+        $benchmarks = is_array($bench['benchmarks'] ?? null) ? $bench['benchmarks'] : [];
+        $verified = [];
+        foreach ($benchmarks as $enc => $entry) {
+            if (is_string($enc) && $enc !== '' && is_array($entry) && ($entry['passed'] ?? false) === true) {
+                $verified[] = $enc;
+            }
+        }
+        $verifiedFeatures = $verified;
+        $state->saveVerifiedFeatures($verifiedFeatures);
+    }
+
+    $hidBin = findHidBridgeBinary($root);
+    if ($hidBin !== null) {
+        $injector = new NativeBridgeInjector($hidBin, dryRun: !$liveHid);
+        $hidMode = $liveHid ? 'native-live' : 'native-dry-run';
+    } else {
+        $injector = new VirtualInputInjector();
+        $hidMode = 'virtual-simulated';
+    }
+
+    $servePolicy = new SharePolicy(
+        networkEnabled: true,
+        enabledScopes: [
+            CapabilityScope::Observe,
+            CapabilityScope::Compute,
+            CapabilityScope::StreamView,
+            CapabilityScope::InputPointer,
+            CapabilityScope::InputGamepad,
+            CapabilityScope::InputKeyboard,
+        ],
+        wanEnabled: true,
+        allowGuestSharing: true,
+    );
+
+    $streamEncoder = new SyntheticCaptureEncoder();
+    $streamServer = new \Valgorithms\Rigmesh\Stream\StreamServer($streamEncoder, $servePolicy, $trustStore, $osEnv);
+    $peripheralServer = new \Valgorithms\Rigmesh\Peripherals\PeripheralServer(
+        injector: $injector,
+        policy: $servePolicy,
+        trustStore: $trustStore,
+        localPeerId: $identity->peerId,
+    );
+
+    $serveNode = new Node(
+        doctor: $doctor,
+        hardware: new HardwareRegistry([new PhpCpuBackend($osEnv)]),
+        osEnv: $osEnv,
+        identity: $identity,
+        trustStore: $trustStore,
+        policy: $servePolicy,
+        vgpuPool: $pool,
+        updater: $updater,
+        componentVersions: $componentVersions,
+        storageStore: $storageStore,
+        peripheralServer: $peripheralServer,
+        streamEncoder: $streamEncoder,
+        streamServer: $streamServer,
+        localFeatures: $verifiedFeatures,
+    );
+
+    $loop = Loop::get();
+    $loop->addPeriodicTimer(2.0, static function () use ($state, $trustStore): void {
+        $state->syncTrustStoreInto($trustStore);
+    });
+
+    $rpcHandler = static function (Frame $frame, string $remotePeerId) use ($osEnv, $identity, $label, $pool): Frame {
+        $op = (string) ($frame->header['op'] ?? '');
+        if ($op === 'ping') {
+            return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
+        }
+        if ($op === 'pool_status') {
+            return new Frame(['ok' => true, 'pool' => $pool->descriptor()->toArray()]);
+        }
+        if ($op === 'run') {
+            $wid = (string) ($frame->header['workload_id'] ?? 'default');
+
+            return new Frame(
+                [
+                    'ok' => true,
+                    'executed_on' => $osEnv->value,
+                    'peer_id' => $identity->peerId,
+                    'workload_id' => $wid,
+                ],
+                "executed({$label}|{$identity->peerId}):" . $frame->payload,
+            );
+        }
+
+        return new Frame(['error' => "unsupported op: {$op}"]);
+    };
+
+    $tcpAddr = $serveNode->startNetworkListener($rpcHandler, $listen);
+
+    $udpServer = null;
+    $udpAddr = null;
+    if (!$noUdp) {
+        $matcher = new CapabilityMatcher();
+        $udpHandler = static function (Frame $frame, string $remotePeerId) use (
+            $trustStore,
+            $streamServer,
+            $peripheralServer,
+            $serveNode,
+            $rpcHandler,
+            $matcher,
+        ): Frame|\React\Promise\PromiseInterface {
+            $peer = $trustStore->get($remotePeerId);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                return new Frame(['error' => 'untrusted, expired, or revoked peer']);
+            }
+            $op = (string) ($frame->header['op'] ?? '');
+            if (str_starts_with($op, 'stream_')) {
+                return $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+            }
+            if (str_starts_with($op, 'peripheral_')) {
+                return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+            }
+            if ($op === 'capabilities') {
+                return $serveNode->localCapabilityProfile()->then(
+                    static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
+                );
+            }
+            if ($op === 'run' && isset($frame->header['capability_requirement']) && is_array($frame->header['capability_requirement'])) {
+                $req = CapabilityRequirement::fromArray($frame->header['capability_requirement']);
+                if (!$req->isEmpty()) {
+                    return $serveNode->localCapabilityProfile()->then(
+                        static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame {
+                            $match = $matcher->evaluate($profile, $req, CapabilityScope::Compute);
+                            if (!$match->capable) {
+                                return new Frame([
+                                    'error' => 'capability_unsupported',
+                                    'missing_requirements' => $match->missingRequirements,
+                                ]);
+                            }
+
+                            return $rpcHandler($frame, $remotePeerId);
+                        }
+                    );
+                }
+            }
+
+            return $rpcHandler($frame, $remotePeerId);
+        };
+
+        $udpServer = new UdpTransportServer(
+            identity: $identity,
+            trustStore: $trustStore,
+            handler: $udpHandler,
+            loop: $loop,
+            codec: null,
+            datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer): void {
+                $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
+            },
+            enableStunResponder: true,
+        );
+        $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
+        $udpAddr = $udpServer->listen($udpListen);
+    }
+
+    $serveNode->signals->onShutdown(static function () use (&$udpServer, $loop): void {
+        $udpServer?->close();
+        $udpServer = null;
+        $loop->stop();
+    });
+    $serveNode->signals->attach($loop);
+
+    echo json_encode([
+        'schema' => 'rigmesh.serve.ready.v1',
+        'peer_id' => $identity->peerId,
+        'label' => $label,
+        'tcp_address' => $tcpAddr,
+        'udp_address' => $udpAddr,
+        'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
+        'verified_features' => $verifiedFeatures,
+        'hid_mode' => $hidMode,
+    ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    fflush(STDOUT);
+    $loop->run();
+    exit(0);
+}
+
+if ($cmd === 'mesh-probe') {
+    $opts = parseCliArgs($cmdArgs, ['timeout']);
+    $timeout = max(0.5, (float) ($opts['values']['timeout'] ?? 4.0));
+    $endpoints = $state->loadPeerEndpoints();
+    $loop = Loop::get();
+    $results = [];
+    $promises = [];
+
+    foreach ($trustStore->all() as $peer) {
+        if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+            continue;
+        }
+        $endpoint = $endpoints[$peer->peerId];
+        $client = new TcpTransportClient('tcp://' . $endpoint, $identity, $trustStore, $timeout, $loop);
+        $startNs = hrtime(true);
+        $promises[] = $client->sendFrame(new Frame(['op' => 'capabilities']))->then(
+            static function (Frame $reply) use (&$results, $peer, $startNs): void {
+                $rttMs = round((hrtime(true) - $startNs) / 1_000_000.0, 2);
+                $rawProfile = is_array($reply->header['profile'] ?? null) ? $reply->header['profile'] : [];
+                $results[$peer->peerId] = [
+                    'peer_id' => $peer->peerId,
+                    'label' => $peer->label,
+                    'reachable' => true,
+                    'rtt_ms' => $rttMs,
+                    'profile' => $rawProfile,
+                    'provenance' => Provenance::Measured->value,
+                ];
+            },
+            static function (Throwable $e) use (&$results, $peer): void {
+                $results[$peer->peerId] = [
+                    'peer_id' => $peer->peerId,
+                    'label' => $peer->label,
+                    'reachable' => false,
+                    'rtt_ms' => null,
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                    'provenance' => Provenance::Measured->value,
+                ];
+            },
+        );
+    }
+
+    $node->localCapabilityProfile()->then(static function (NodeCapabilityProfile $local) use ($promises, &$results): void {
+        \React\Promise\all($promises)->then(static function () use ($local, &$results): void {
+            $reachable = count(array_filter($results, static fn (array $r): bool => $r['reachable']));
+            echo json_encode([
+                'local' => $local->toArray(),
+                'reachable_count' => $reachable,
+                'peers' => array_values($results),
+                'provenance' => Provenance::Measured->value,
+            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        });
+    });
+
+    $loop->run();
+    exit(0);
+}
+
+if ($cmd === 'delegate-test') {
+    $opts = parseCliArgs($cmdArgs, [
+        'workload',
+        'require-vendor',
+        'require-feature',
+        'require-any-feature',
+        'require-os',
+        'require-kind',
+        'payload',
+        'timeout',
+    ]);
+    $workloadId = $opts['values']['workload'] ?? 'mesh.delegate_test';
+    $payload = $opts['values']['payload'] ?? 'hello-rigmesh';
+    $timeout = max(0.5, (float) ($opts['values']['timeout'] ?? 5.0));
+
+    $reqOs = [];
+    foreach (splitCsv($opts['values']['require-os'] ?? '') as $rawOs) {
+        $parsed = OsEnvironment::tryFrom(strtolower($rawOs));
+        if ($parsed !== null) {
+            $reqOs[] = $parsed;
+        }
+    }
+    $reqKinds = [];
+    foreach (splitCsv($opts['values']['require-kind'] ?? '') as $rawKind) {
+        $parsed = DeviceKind::tryFrom(strtolower($rawKind));
+        if ($parsed !== null) {
+            $reqKinds[] = $parsed;
+        }
+    }
+
+    $req = new CapabilityRequirement(
+        requiredVendors: splitCsv($opts['values']['require-vendor'] ?? ''),
+        requiredDeviceKinds: $reqKinds,
+        requiredFeatures: splitCsv($opts['values']['require-feature'] ?? ''),
+        requiredAnyFeatures: splitCsv($opts['values']['require-any-feature'] ?? ''),
+        requiredOsEnvs: $reqOs,
+        allowDegradedLocalFallback: isset($opts['flags']['allow-degraded']),
+    );
+    $spec = new WorkloadSpec(id: $workloadId, capabilityRequirement: $req);
+
+    $endpoints = $state->loadPeerEndpoints();
+    $loop = Loop::get();
+    $probes = [];
+    foreach ($trustStore->all() as $peer) {
+        if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+            continue;
+        }
+        $client = new TcpTransportClient('tcp://' . $endpoints[$peer->peerId], $identity, $trustStore, $timeout, $loop);
+        $startNs = hrtime(true);
+        $probes[] = $client->sendFrame(new Frame(['op' => 'capabilities']))->then(
+            static function (Frame $reply) use ($node, $client, $peer, $startNs): void {
+                $rawProfile = $reply->header['profile'] ?? null;
+                if (!is_array($rawProfile)) {
+                    return;
+                }
+                $rttMs = round((hrtime(true) - $startNs) / 1_000_000.0, 2);
+                $p = NodeCapabilityProfile::fromArray($rawProfile);
+                $node->peerDirectory->registerPeer(new NodeCapabilityProfile(
+                    peerId: $peer->peerId,
+                    label: $p->label !== '' ? $p->label : $peer->label,
+                    osEnv: $p->osEnv,
+                    devices: $p->devices,
+                    features: $p->features,
+                    offeredScopes: $p->offeredScopes,
+                    healthy: $p->healthy,
+                    isLocal: false,
+                    estimatedRttMs: $rttMs,
+                    availableRamBytes: $p->availableRamBytes,
+                    provenance: Provenance::Measured,
+                ), $client);
+            },
+            static function (Throwable $_): void {
+            },
+        );
+    }
+
+    \React\Promise\all($probes)->then(static function () use ($node, $spec, $payload, $identity): void {
+        $node->delegateWorkload(
+            $spec,
+            $payload,
+            static fn (string $p): string => "local({$identity->peerId}):" . $p,
+        )->then(static function (array $result): void {
+            echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        });
+    });
+
+    $loop->run();
+    exit(0);
+}
 
 if ($cmd === 'serve-relay') {
-    $uri = $argv[2] ?? '127.0.0.1:0';
+    $uri = $cmdArgs[0] ?? '127.0.0.1:0';
     $relay = new \Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer($node->identity);
     $address = $relay->listen($uri);
     echo json_encode([
@@ -147,7 +668,7 @@ if ($cmd === 'serve-relay') {
 }
 
 if ($cmd === 'serve-vgpu') {
-    $uri = $argv[2] ?? '127.0.0.1:0';
+    $uri = $cmdArgs[0] ?? '127.0.0.1:0';
     $envToken = getenv('RIGMESH_VGPU_TOKEN');
     $generated = $envToken === false || $envToken === '';
     $token = $generated ? bin2hex(random_bytes(16)) : $envToken;
@@ -177,40 +698,31 @@ if ($cmd === 'validate-hardware') {
     $samples = 8;
     $outFile = null;
 
-    for ($i = 2; $i < count($argv); $i++) {
-        $arg = $argv[$i];
+    for ($i = 0; $i < count($cmdArgs); $i++) {
+        $arg = $cmdArgs[$i];
         if ($arg === '--bench-encoders') {
             $benchEncoders = true;
         } elseif ($arg === '--live-hid') {
             $liveHid = true;
-        } elseif ($arg === '--hid-bin' && isset($argv[$i + 1])) {
-            $hidBin = $argv[++$i];
-        } elseif ($arg === '--stun' && isset($argv[$i + 1])) {
-            $stun = $argv[++$i];
-        } elseif ($arg === '--stun2' && isset($argv[$i + 1])) {
-            $stun2 = $argv[++$i];
-        } elseif ($arg === '--udp-peer' && isset($argv[$i + 1])) {
-            $udpPeer = $argv[++$i];
-        } elseif ($arg === '--relay' && isset($argv[$i + 1])) {
-            $relay = $argv[++$i];
-        } elseif ($arg === '--samples' && isset($argv[$i + 1])) {
-            $samples = max(1, (int) $argv[++$i]);
-        } elseif ($arg === '--out' && isset($argv[$i + 1])) {
-            $outFile = $argv[++$i];
+        } elseif ($arg === '--hid-bin' && isset($cmdArgs[$i + 1])) {
+            $hidBin = $cmdArgs[++$i];
+        } elseif ($arg === '--stun' && isset($cmdArgs[$i + 1])) {
+            $stun = $cmdArgs[++$i];
+        } elseif ($arg === '--stun2' && isset($cmdArgs[$i + 1])) {
+            $stun2 = $cmdArgs[++$i];
+        } elseif ($arg === '--udp-peer' && isset($cmdArgs[$i + 1])) {
+            $udpPeer = $cmdArgs[++$i];
+        } elseif ($arg === '--relay' && isset($cmdArgs[$i + 1])) {
+            $relay = $cmdArgs[++$i];
+        } elseif ($arg === '--samples' && isset($cmdArgs[$i + 1])) {
+            $samples = max(1, (int) $cmdArgs[++$i]);
+        } elseif ($arg === '--out' && isset($cmdArgs[$i + 1])) {
+            $outFile = $cmdArgs[++$i];
         }
     }
 
     if ($hidBin === null) {
-        foreach ([
-            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/Release/rigmesh_hid_bridge.exe',
-            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge.exe',
-            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge',
-        ] as $candidate) {
-            if (is_file($candidate)) {
-                $hidBin = $candidate;
-                break;
-            }
-        }
+        $hidBin = findHidBridgeBinary($root);
     }
 
     $harness = new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv);
@@ -249,8 +761,8 @@ $promise = match ($cmd) {
     'ram-pool' => React\Promise\resolve($node->ramPoolDescriptor()?->toArray() ?? ['available' => false]),
     'peripherals-status' => React\Promise\resolve($node->peripheralStatus()),
     'stream-status' => React\Promise\resolve($node->streamStatus()),
-    'capabilities' => (static function () use ($node, $osEnv, $argv): React\Promise\PromiseInterface {
-        $verifyEncoders = in_array('--verify-encoders', array_slice($argv, 2), true);
+    'capabilities' => (static function () use ($node, $osEnv, $cmdArgs, $state): React\Promise\PromiseInterface {
+        $verifyEncoders = in_array('--verify-encoders', $cmdArgs, true);
         $verifiedEncoders = [];
         $untestedEncoders = [];
         $failedEncoders = [];
@@ -269,6 +781,7 @@ $promise = match ($cmd) {
                     $failedEncoders[] = $enc;
                 }
             }
+            $state->saveVerifiedFeatures($verifiedEncoders);
             $encoderProvenance = $verifiedEncoders !== [] ? Provenance::Measured->value : Provenance::Untested->value;
         } else {
             $probe = \Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe::probeHost($osEnv);
@@ -290,18 +803,17 @@ $promise = match ($cmd) {
             'encoder_probe_provenance' => $encoderProvenance,
         ]);
     })(),
-    'vgpu-switch' => (static function () use ($pool, $node, $argv): React\Promise\PromiseInterface {
-        $target = $argv[2] ?? 'local:cpu.0';
-        $reason = $argv[3] ?? 'cli_switch';
+    'vgpu-switch' => (static function () use ($pool, $node, $cmdArgs): React\Promise\PromiseInterface {
+        $target = $cmdArgs[0] ?? 'local:cpu.0';
+        $reason = $cmdArgs[1] ?? 'cli_switch';
         $sess = $pool->openSession('cli-session');
 
         return React\Promise\resolve($node->switchVirtualGpu($sess->sessionId, $target, $reason)->toArray());
     })(),
     'update-check' => React\Promise\resolve($node->checkForUpdates()),
-    'update-binaries' => (static function () use ($updater, $root, $osEnv, $argv): React\Promise\PromiseInterface {
-        $extraArgs = array_slice($argv, 2);
-        $includeVgpu = in_array('--include-vgpu', $extraArgs, true);
-        $dryRun = in_array('--dry-run', $extraArgs, true);
+    'update-binaries' => (static function () use ($updater, $root, $osEnv, $cmdArgs): React\Promise\PromiseInterface {
+        $includeVgpu = in_array('--include-vgpu', $cmdArgs, true);
+        $dryRun = in_array('--dry-run', $cmdArgs, true);
         $binUpdater = new \Valgorithms\Rigmesh\NativeBinaryUpdater($updater, $root, $osEnv);
 
         return React\Promise\resolve($binUpdater->sync($includeVgpu, $dryRun));

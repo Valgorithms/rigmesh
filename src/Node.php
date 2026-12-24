@@ -1547,7 +1547,7 @@ final class Node
         }
 
         $op = (string) ($frame->header['op'] ?? '');
-        $effectiveScope = $op === 'capabilities' ? CapabilityScope::Observe : $requiredScope;
+        $effectiveScope = in_array($op, ['capabilities', 'pool_status', 'ping'], true) ? CapabilityScope::Observe : $requiredScope;
         $context = [
             'network_scope' => $networkScope,
             'active_guest_count' => count($this->guestSessions->activeSessions()),

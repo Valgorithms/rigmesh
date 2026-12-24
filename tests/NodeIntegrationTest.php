@@ -2124,6 +2124,157 @@ PY;
         }
     }
 
+    public function testPersistentNodeStatePairingOfferAndLiveMeshCli(): void
+    {
+        $baseDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-cli-mesh-' . bin2hex(random_bytes(4));
+        $dirA = $baseDir . DIRECTORY_SEPARATOR . 'node-a';
+        $dirB = $baseDir . DIRECTORY_SEPARATOR . 'node-b';
+        $root = dirname(__DIR__);
+        $bin = $root . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
+
+        $runCli = static function (array $cliArgs) use ($root, $bin): array {
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, $bin, ...$cliArgs],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $root,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            return ['exit' => $exit, 'stdout' => trim($out), 'stderr' => trim($err)];
+        };
+
+        $serverProc = null;
+        $serverPipes = [];
+
+        try {
+            // 1. Unit-level PersistentNodeState checks
+            $stateA = new \Valgorithms\Rigmesh\PersistentNodeState($dirA);
+            $stateB = new \Valgorithms\Rigmesh\PersistentNodeState($dirB);
+
+            $idA1 = $stateA->loadOrCreateIdentity();
+            $idA2 = $stateA->loadOrCreateIdentity();
+            self::assertSame($idA1->peerId, $idA2->peerId);
+
+            $idB = $stateB->loadOrCreateIdentity();
+            $stateB->saveVerifiedFeatures(['av1_nvenc']);
+            self::assertSame(['av1_nvenc'], $stateB->loadVerifiedFeatures());
+
+            $invite = $stateA->createAndroidInviteBundle($idA1, 'aurora', '127.0.0.1:45120');
+            self::assertMatchesRegularExpression('/^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/', $invite['invite_code']);
+            self::assertSame($idA1->peerId, $invite['host_peer_id']);
+
+            $spoofed = $stateA->createPairingOffer($idA1, 'spoof');
+            $spoofed['peer_id'] = 'peer_000000000000000000000000';
+            try {
+                $stateB->acceptPairingOffer((string) json_encode($spoofed));
+                self::fail('Expected spoofed peer_id to be rejected.');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('does not match', $e->getMessage());
+            }
+
+            // 2. CLI pair-offer & pair-accept round-trip
+            $offerARes = $runCli(['--state-dir', $dirA, 'pair-offer', '--label', 'node-a', '--scopes', 'observe,compute']);
+            self::assertSame(0, $offerARes['exit'], $offerARes['stderr']);
+            $offerBRes = $runCli(['--state-dir', $dirB, 'pair-offer', '--label', 'node-b', '--scopes', 'observe,compute']);
+            self::assertSame(0, $offerBRes['exit'], $offerBRes['stderr']);
+
+            $acceptARes = $runCli(['--state-dir', $dirB, 'pair-accept', $offerARes['stdout']]);
+            self::assertSame(0, $acceptARes['exit'], $acceptARes['stderr']);
+            $acceptBRes = $runCli(['--state-dir', $dirA, 'pair-accept', $offerBRes['stdout']]);
+            self::assertSame(0, $acceptBRes['exit'], $acceptBRes['stderr']);
+
+            // 3. Spawn live serve daemon for Node B on loopback ephemeral port
+            $serverProc = proc_open(
+                [PHP_BINARY, $bin, '--state-dir', $dirB, 'serve', '--listen', '127.0.0.1:0', '--no-udp', '--label', 'peer-b'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $serverPipes,
+                $root,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($serverProc);
+            fclose($serverPipes[0]);
+
+            $readyLine = trim((string) fgets($serverPipes[1]));
+            $ready = json_decode($readyLine, true);
+            if (!is_array($ready) || ($ready['schema'] ?? '') !== 'rigmesh.serve.ready.v1') {
+                $srvErr = (string) stream_get_contents($serverPipes[2]);
+                self::fail("serve did not emit ready JSON (got '{$readyLine}'). Stderr: {$srvErr}");
+            }
+            self::assertSame($idB->peerId, $ready['peer_id']);
+            self::assertSame(['av1_nvenc'], $ready['verified_features']);
+
+            $tcpAddress = (string) $ready['tcp_address'];
+            $stateA->savePeerEndpoint($idB->peerId, $tcpAddress);
+
+            // 4. mesh-probe discovers Node B over encrypted TCP with live RTT and av1_nvenc
+            $probeRes = $runCli(['--state-dir', $dirA, 'mesh-probe', '--timeout', '3.0']);
+            self::assertSame(0, $probeRes['exit'], $probeRes['stderr']);
+            $probe = json_decode($probeRes['stdout'], true);
+            self::assertIsArray($probe);
+            self::assertSame(1, $probe['reachable_count'] ?? null);
+            self::assertTrue($probe['peers'][0]['reachable'] ?? false);
+            self::assertIsNumeric($probe['peers'][0]['rtt_ms'] ?? null);
+            self::assertContains('av1_nvenc', $probe['peers'][0]['profile']['features'] ?? []);
+
+            // 5. delegate-test delegates av1_nvenc workload from Node A (lacking it) to Node B
+            $delRes = $runCli([
+                '--state-dir', $dirA,
+                'delegate-test',
+                '--require-feature', 'av1_nvenc',
+                '--payload', 'hello-mesh',
+                '--timeout', '3.0',
+            ]);
+            self::assertSame(0, $delRes['exit'], $delRes['stderr']);
+            $delegated = json_decode($delRes['stdout'], true);
+            self::assertIsArray($delegated);
+            self::assertTrue($delegated['ok'] ?? false);
+            self::assertSame('remote', $delegated['executed_on'] ?? null);
+            self::assertTrue($delegated['delegated_due_to_local_incapability'] ?? false);
+            self::assertSame($idB->peerId, $delegated['executed_peer_id'] ?? null);
+            self::assertStringContainsString('executed(peer-b|', (string) ($delegated['result'] ?? ''));
+            self::assertStringContainsString('hello-mesh', (string) ($delegated['result'] ?? ''));
+        } finally {
+            if (is_resource($serverProc)) {
+                proc_terminate($serverProc);
+                foreach ($serverPipes as $pipe) {
+                    if (is_resource($pipe)) {
+                        fclose($pipe);
+                    }
+                }
+                proc_close($serverProc);
+            }
+            $cleanup = static function (string $dir) use (&$cleanup): void {
+                if (!is_dir($dir)) {
+                    return;
+                }
+                foreach (scandir($dir) ?: [] as $item) {
+                    if ($item === '.' || $item === '..') {
+                        continue;
+                    }
+                    $p = $dir . DIRECTORY_SEPARATOR . $item;
+                    if (is_dir($p)) {
+                        $cleanup($p);
+                    } else {
+                        @unlink($p);
+                    }
+                }
+                @rmdir($dir);
+            };
+            $cleanup($baseDir);
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'
