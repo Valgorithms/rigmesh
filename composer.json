@@ -123,6 +123,16 @@
                                                               "valgorithms/rigmesh-peripherals":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-stream",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-stream":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -142,6 +152,7 @@
                     "valgorithms/rigmesh-ram":  "@dev",
                     "valgorithms/rigmesh-security":  "@dev",
                     "valgorithms/rigmesh-storage":  "@dev",
+                    "valgorithms/rigmesh-stream":  "@dev",
                     "valgorithms/rigmesh-transport":  "@dev",
                     "valgorithms/rigmesh-vgpu":  "@dev"
                 },

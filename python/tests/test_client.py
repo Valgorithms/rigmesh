@@ -288,6 +288,58 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_stream_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            sessions: dict[str, dict[str, object]] = {}
+            for _ in range(5):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    if p_len:
+                        conn.recv(p_len)
+                    op = hdr.get("op")
+                    if op == "stream-status":
+                        out_h = {"ok": True, "attached": True, "active_sessions": len(sessions)}
+                    elif op == "stream-open":
+                        sid = "strm_123"
+                        sessions[sid] = {"session_id": sid, "application_id": hdr["application_id"]}
+                        out_h = {"ok": True, "session": sessions[sid]}
+                    elif op == "stream-feedback":
+                        out_h = {"ok": True, "action": "severe_drop_tier_down", "idr_requested": True}
+                    elif op == "stream-request-idr":
+                        out_h = {"ok": True, "session": {"session_id": hdr["session_id"], "idr_pending": True}}
+                    elif op == "stream-close":
+                        out_h = {"ok": True, "closed": sessions.pop(hdr["session_id"], None) is not None}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), 0) + hdr_raw)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            self.assertTrue(c.stream_status()["attached"])
+            op = c.stream_open("demo-game")
+            self.assertEqual(op["session"]["session_id"], "strm_123")
+            fb = c.stream_feedback({"session_id": "strm_123", "packet_loss_percent": 6.0, "rtt_ms": 140.0})
+            self.assertTrue(fb["idr_requested"])
+            self.assertTrue(c.stream_request_idr("strm_123")["session"]["idr_pending"])
+            self.assertTrue(c.stream_close("strm_123")["closed"])
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

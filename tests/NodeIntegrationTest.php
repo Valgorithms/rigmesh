@@ -53,6 +53,14 @@ use Valgorithms\Rigmesh\Storage\LocalChunkStore;
 use Valgorithms\Rigmesh\Storage\ShareConfig;
 use Valgorithms\Rigmesh\Storage\StorageClient;
 use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
+use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\Model\StreamSessionDescriptor;
+use Valgorithms\Rigmesh\Stream\StreamClient;
+use Valgorithms\Rigmesh\Stream\StreamServer;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
@@ -65,7 +73,7 @@ use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllThirteenComponentSubmodulesAreMountedWithPhp86(): void
+    public function testAllFourteenComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
         $expectedPhp = [
@@ -81,6 +89,7 @@ final class NodeIntegrationTest extends TestCase
             'rigmesh-storage',
             'rigmesh-ram',
             'rigmesh-peripherals',
+            'rigmesh-stream',
         ];
 
         foreach ($expectedPhp as $component) {
@@ -1286,6 +1295,157 @@ PY;
         } finally {
             $udpTransport->close();
             $node->stop();
+        }
+    }
+
+    public function testNodeIntegratesStreamWanUdpFragmentsAbrIdrRelayAndPythonIpc(): void
+    {
+        $python = self::findPython();
+        if ($python === null) {
+            self::markTestSkipped('No working Python 3 interpreter found for cross-language stream IPC test.');
+        }
+
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip', 'zlib'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $hostId = DeviceIdentity::generate();
+        $guestId = DeviceIdentity::generate();
+        $relayId = DeviceIdentity::generate();
+
+        $trust = new TrustStore();
+        $trust->trust($guestId->publicKey, 'guest-viewer', [CapabilityScope::StreamView], PeerTrustTier::TimeBoxedGuest, allowedApplications: ['demo-game']);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StreamView],
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 1,
+            maxWanBitrateKbps: 12_000,
+            allowedGuestApplications: ['demo-game'],
+        );
+
+        $encoder = new SyntheticCaptureEncoder();
+        $streamServer = new StreamServer($encoder, $policy, $trust, OsEnvironment::LinuxNative);
+
+        $hostNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $hostId,
+            trustStore: $trust,
+            policy: $policy,
+            streamEncoder: $encoder,
+            streamServer: $streamServer,
+        );
+        $relayNode = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $relayId,
+            policy: new SharePolicy(networkEnabled: true, wanEnabled: true),
+        );
+
+        $relayUri = $relayNode->startBlindRelayServer('127.0.0.1:0');
+        $udpAddr = $hostNode->startStreamUdpListener('127.0.0.1:0');
+        $guestTrust = new TrustStore();
+        $guestTrust->trust($hostId->publicKey, 'host', [CapabilityScope::StreamView]);
+
+        $udpTransport = new UdpTransportClient($udpAddr, $guestId, $guestTrust, 3.0, $loop);
+        $udpClient = new StreamClient($udpTransport);
+        $udpFrames = [];
+        $pushedFrags = 0;
+        $udpClient->onFrame(static function (EncodedFrame $f) use (&$udpFrames): void {
+            $udpFrames[] = $f;
+        });
+
+        $hostNode->connectStreamToBlindRelay($relayUri)->then(static function () use ($udpClient, $streamServer, &$pushedFrags): void {
+            $udpClient->openSession('demo-game', StreamProfile::presets()['1080p60_high'])->then(static function (StreamSessionDescriptor $s) use ($streamServer, &$pushedFrags): void {
+                $pushedFrags = $streamServer->pushNextVideoFrameToUdp($s->sessionId);
+            });
+        });
+
+        $token = bin2hex(random_bytes(16));
+        $ipcAddr = $hostNode->startLocalIpcServer($token, '127.0.0.1:0');
+        $port = (int) parse_url($ipcAddr, PHP_URL_PORT);
+        $clientPy = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+
+        $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=3.0)
+st = c.status()
+ss = c.stream_status()
+op = c.stream_open("demo-game", profile={"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 25000})
+sid = op["session"]["session_id"]
+fb = c.stream_feedback({"session_id": sid, "packet_loss_percent": 6.0, "rtt_ms": 140.0, "jitter_ms": 20.0})
+idr = c.stream_request_idr(sid)
+cl = c.stream_close(sid)
+print(json.dumps({
+    "stream_attached": st["stream_attached"],
+    "stream_listening": st["stream_listening"],
+    "encoder": ss["server"]["encoder"],
+    "opened_kbps": op["session"]["profile"]["bitrate_kbps"],
+    "abr_kbps": fb["session"]["profile"]["bitrate_kbps"],
+    "idr_pending": idr["session"]["idr_pending"],
+    "closed": cl["closed"],
+}))
+PY;
+
+        try {
+            $proc = proc_open(
+                [$python, '-c', $pyCode, $clientPy, (string) $port, $token],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            $loop->addTimer(0.8, static function () use ($udpTransport, $hostNode, $relayNode, $loop): void {
+                $udpTransport->close();
+                $hostNode->stop();
+                $relayNode->stop();
+                $loop->stop();
+            });
+            $loop->run();
+
+            $pyOut = trim((string) stream_get_contents($pipes[1]));
+            $pyErr = trim((string) stream_get_contents($pipes[2]));
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            self::assertSame(0, $exit, "Python stream IPC failed: {$pyErr}");
+            $decoded = json_decode($pyOut, true);
+            self::assertTrue($decoded['stream_attached'] ?? false);
+            self::assertTrue($decoded['stream_listening'] ?? false);
+            self::assertSame('synthetic-offline', $decoded['encoder'] ?? null);
+            self::assertSame(12_000, $decoded['opened_kbps'] ?? null);
+            self::assertSame(7_800, $decoded['abr_kbps'] ?? null);
+            self::assertTrue($decoded['idr_pending'] ?? false);
+            self::assertTrue($decoded['closed'] ?? false);
+            self::assertGreaterThanOrEqual(3, $pushedFrags);
+            self::assertCount(1, $udpFrames);
+            self::assertSame(3200, strlen($udpFrames[0]->payload));
+            self::assertTrue($hostNode->isStopped());
+        } finally {
+            $udpTransport->close();
+            $hostNode->stop();
+            $relayNode->stop();
         }
     }
 

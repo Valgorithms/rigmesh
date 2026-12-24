@@ -165,6 +165,29 @@ class RigmeshClient:
     def peripherals_release_all(self) -> dict[str, Any]:
         return self.request("peripherals-release-all").header
 
+    def stream_status(self) -> dict[str, Any]:
+        return self.request("stream-status").header
+
+    def stream_open(
+        self,
+        application_id: str,
+        profile: dict[str, Any] | None = None,
+        peer_id: str = "local-ipc",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"application_id": application_id, "peer_id": peer_id}
+        if profile is not None:
+            params["profile"] = profile
+        return self.request("stream-open", params).header
+
+    def stream_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]:
+        return self.request("stream-feedback", {"feedback": feedback}).header
+
+    def stream_request_idr(self, session_id: str) -> dict[str, Any]:
+        return self.request("stream-request-idr", {"session_id": session_id}).header
+
+    def stream_close(self, session_id: str) -> dict[str, Any]:
+        return self.request("stream-close", {"session_id": session_id}).header
+
     def run_with_fallback(
         self,
         workload_id: str,
