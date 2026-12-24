@@ -898,6 +898,8 @@
     waitingForKeyframe = true;
     lastDecodedCount = 0;
     lastDecoderError = '';
+    lastSentAbsX = -1;
+    lastSentAbsY = -1;
     if (clearCanvas && canvas && ctx) {
       ctx.fillStyle = '#000';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1195,12 +1197,19 @@
     return m;
   }
 
-  function flushPendingMouse() {
+  let lastSentAbsX = -1;
+  let lastSentAbsY = -1;
+
+  function flushPendingMouse(force = false) {
     if (pendingRelTimer) {
       clearTimeout(pendingRelTimer);
       pendingRelTimer = 0;
     }
     if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+      if (!force && ws && ws.bufferedAmount > 4096) {
+        pendingRelTimer = setTimeout(() => flushPendingMouse(false), MOUSE_THROTTLE_MS);
+        return;
+      }
       const dx = pendingRelDx;
       const dy = pendingRelDy;
       pendingRelDx = 0;
@@ -1215,32 +1224,44 @@
     pendingRelDy += dy;
     const elapsed = performance.now() - lastRelSentAt;
     if (elapsed >= MOUSE_THROTTLE_MS && !pendingRelTimer) {
-      flushPendingMouse();
+      flushPendingMouse(false);
     } else if (!pendingRelTimer) {
-      pendingRelTimer = setTimeout(flushPendingMouse, Math.max(1, MOUSE_THROTTLE_MS - elapsed));
+      pendingRelTimer = setTimeout(() => flushPendingMouse(false), Math.max(1, MOUSE_THROTTLE_MS - elapsed));
     }
   }
 
-  function flushPendingAbs() {
+  function flushPendingAbs(force = false) {
     if (pendingAbsTimer) {
       clearTimeout(pendingAbsTimer);
       pendingAbsTimer = 0;
     }
     if (pendingAbsPt !== null) {
+      if (!force && ws && ws.bufferedAmount > 4096) {
+        pendingAbsTimer = setTimeout(() => flushPendingAbs(false), MOUSE_THROTTLE_MS);
+        return;
+      }
       const pt = pendingAbsPt;
       pendingAbsPt = null;
+      if (!force && pt.x === lastSentAbsX && pt.y === lastSentAbsY) {
+        return;
+      }
+      lastSentAbsX = pt.x;
+      lastSentAbsY = pt.y;
       lastAbsSentAt = performance.now();
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
     }
   }
 
   function scheduleAbsMouse(pt) {
+    if (pt.x === lastSentAbsX && pt.y === lastSentAbsY && pendingAbsPt === null) {
+      return;
+    }
     pendingAbsPt = pt;
     const elapsed = performance.now() - lastAbsSentAt;
     if (elapsed >= MOUSE_THROTTLE_MS && !pendingAbsTimer) {
-      flushPendingAbs();
+      flushPendingAbs(false);
     } else if (!pendingAbsTimer) {
-      pendingAbsTimer = setTimeout(flushPendingAbs, Math.max(1, MOUSE_THROTTLE_MS - elapsed));
+      pendingAbsTimer = setTimeout(() => flushPendingAbs(false), Math.max(1, MOUSE_THROTTLE_MS - elapsed));
     }
   }
 
@@ -1385,7 +1406,7 @@
       waitingForKeyframe = false;
     }
     if (!decoder || decoder.state !== 'configured' || waitingForKeyframe) return;
-    if (decoder.decodeQueueSize > 2 && !isKeyframe) {
+    if (decoder.decodeQueueSize > 1 && !isKeyframe) {
       waitingForKeyframe = true;
       sendJson({ type: 'request_idr' });
       return;
@@ -1823,8 +1844,8 @@
   });
   $('connectBtn').addEventListener('click', () => connectToPeer($('targetInput').value || $('peerSelect').value));
   $('disconnectBtn').addEventListener('click', () => {
-    flushPendingMouse();
-    flushPendingAbs();
+    flushPendingMouse(true);
+    flushPendingAbs(true);
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     sendJson({ type: 'disconnect' });
   });
@@ -1860,8 +1881,8 @@
     }
   });
   $('releaseBtn').addEventListener('click', () => {
-    flushPendingMouse();
-    flushPendingAbs();
+    flushPendingMouse(true);
+    flushPendingAbs(true);
     sendJson({ type: 'release_all' });
   });
   $('hideHudBtn').addEventListener('click', () => setHudVisible(false));
@@ -1879,7 +1900,7 @@
       canvas.setPointerCapture?.(ev.pointerId);
       touchPointerDown = true;
       const pt = mapCanvasToAbs(ev);
-      flushPendingAbs();
+      flushPendingAbs(true);
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
       sendJson({ type: 'mouse_btn', code: 0, pressed: true });
       return;
@@ -1887,12 +1908,12 @@
     ev.preventDefault();
     canvas.focus({ preventScroll: true });
     if (document.pointerLockElement === canvas) {
-      flushPendingMouse();
+      flushPendingMouse(true);
       sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
     } else {
       canvas.setPointerCapture?.(ev.pointerId);
       const pt = mapCanvasToAbs(ev);
-      flushPendingAbs();
+      flushPendingAbs(true);
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
       sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
     }
@@ -1918,7 +1939,7 @@
       if (!touchPointerDown) return;
       touchPointerDown = false;
       try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
-      flushPendingAbs();
+      flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
       sendJson({ type: 'mouse_btn', code: 0, pressed: false });
@@ -1927,10 +1948,10 @@
     if (!viewerConnected) return;
     try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
     if (document.pointerLockElement === canvas) {
-      flushPendingMouse();
+      flushPendingMouse(true);
       sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
     } else {
-      flushPendingAbs();
+      flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
       sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
@@ -1942,9 +1963,9 @@
     if (!viewerConnected) return;
     ev.preventDefault();
     if (inputMode === 'pc' && document.pointerLockElement === canvas) {
-      flushPendingMouse();
+      flushPendingMouse(true);
     } else {
-      flushPendingAbs();
+      flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
       sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
     }
@@ -1968,8 +1989,8 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
-      flushPendingMouse();
-      flushPendingAbs();
+      flushPendingMouse(true);
+      flushPendingAbs(true);
       sendJson({ type: 'key', code: hid, pressed: true });
     }
   });
@@ -1978,30 +1999,30 @@
     const hid = HID_KEY_MAP[ev.code];
     if (hid) {
       ev.preventDefault();
-      flushPendingMouse();
-      flushPendingAbs();
+      flushPendingMouse(true);
+      flushPendingAbs(true);
       sendJson({ type: 'key', code: hid, pressed: false });
     }
   });
   canvas.addEventListener('blur', () => {
     if (viewerConnected && document.pointerLockElement !== canvas) {
-      flushPendingMouse();
-      flushPendingAbs();
+      flushPendingMouse(true);
+      flushPendingAbs(true);
       sendJson({ type: 'release_all' });
     }
   });
   document.addEventListener('pointerlockchange', () => {
     updateLockButton();
     if (viewerConnected && inputMode === 'pc' && document.pointerLockElement !== canvas) {
-      flushPendingMouse();
+      flushPendingMouse(true);
       sendJson({ type: 'release_all' });
     }
   });
   window.addEventListener('blur', () => {
     if (viewerConnected) {
       touchPointerDown = false;
-      flushPendingMouse();
-      flushPendingAbs();
+      flushPendingMouse(true);
+      flushPendingAbs(true);
       sendJson({ type: 'release_all' });
     }
   });

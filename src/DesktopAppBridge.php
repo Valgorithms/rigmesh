@@ -249,9 +249,7 @@ final class DesktopAppBridge
 
                     return;
                 }
-                foreach ($frames as $frame) {
-                    $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
-                }
+                $this->processWsFrameBatch($connId, $frames);
 
                 return;
             }
@@ -398,38 +396,76 @@ final class DesktopAppBridge
         });
     }
 
+    /**
+     * @param list<array{opcode: int, payload: string}> $frames
+     */
+    private function processWsFrameBatch(int $connId, array $frames): void
+    {
+        /** @var list<array<string, mixed>> $textBatch */
+        $textBatch = [];
+        $flushText = function () use ($connId, &$textBatch): void {
+            if ($textBatch === []) {
+                return;
+            }
+            $entry = $this->wsClients[$connId] ?? null;
+            if ($entry === null) {
+                $textBatch = [];
+
+                return;
+            }
+            foreach (ViewerWebBridge::coalesceControlMessages($textBatch) as $msg) {
+                $this->handleWsMessage($connId, $entry['conn'], $msg);
+            }
+            $textBatch = [];
+        };
+
+        foreach ($frames as $frame) {
+            $entry = $this->wsClients[$connId] ?? null;
+            if ($entry === null) {
+                $textBatch = [];
+
+                return;
+            }
+            $opcode = $frame['opcode'];
+            $payload = $frame['payload'];
+            if ($opcode === 0x8) {
+                $flushText();
+                $this->dropWsClient($connId);
+
+                return;
+            }
+            if ($opcode === 0x9) {
+                $entry['conn']->write(ViewerWebBridge::encodeWsFrame($payload, 0xA));
+                continue;
+            }
+            if ($opcode !== 0x1 || $payload === '') {
+                continue;
+            }
+            try {
+                /** @var mixed $msg */
+                $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            } catch (Throwable) {
+                continue;
+            }
+            if (is_array($msg)) {
+                $textBatch[] = $msg;
+            }
+        }
+
+        $flushText();
+    }
+
     private function handleWsFrame(int $connId, int $opcode, string $payload): void
     {
-        $entry = $this->wsClients[$connId] ?? null;
-        if ($entry === null) {
-            return;
-        }
-        if ($opcode === 0x8) {
-            $this->dropWsClient($connId);
+        $this->processWsFrameBatch($connId, [['opcode' => $opcode, 'payload' => $payload]]);
+    }
 
-            return;
-        }
-        if ($opcode === 0x9) {
-            $entry['conn']->write(ViewerWebBridge::encodeWsFrame($payload, 0xA));
-
-            return;
-        }
-        if ($opcode !== 0x1 || $payload === '') {
-            return;
-        }
-
-        try {
-            /** @var mixed $msg */
-            $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
-        } catch (Throwable) {
-            return;
-        }
-        if (!is_array($msg)) {
-            return;
-        }
-
+    /**
+     * @param array<string, mixed> $msg
+     */
+    private function handleWsMessage(int $connId, ConnectionInterface $conn, array $msg): void
+    {
         $type = (string) ($msg['type'] ?? '');
-        $conn = $entry['conn'];
 
         // Forward remote screen/control events to the composed ViewerWebBridge.
         if (in_array($type, [

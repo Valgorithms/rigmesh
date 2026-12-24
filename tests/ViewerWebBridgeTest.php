@@ -572,6 +572,28 @@ final class ViewerWebBridgeTest extends TestCase
         }
     }
 
+    public function testCoalesceControlMessagesPreservesCausalOrder(): void
+    {
+        $messages = [
+            ['type' => 'mouse_abs', 'x' => 100, 'y' => 100],
+            ['type' => 'mouse_abs', 'x' => 200, 'y' => 250],
+            ['type' => 'mouse_abs', 'x' => 500, 'y' => 600],
+            ['type' => 'mouse_btn', 'code' => 0, 'pressed' => true],
+            ['type' => 'mouse_rel', 'dx' => 10, 'dy' => -5],
+            ['type' => 'mouse_rel', 'dx' => 15, 'dy' => 20],
+            ['type' => 'key', 'code' => 0x04, 'pressed' => true],
+            ['type' => 'mouse_rel', 'dx' => 5, 'dy' => 5],
+        ];
+
+        $out = ViewerWebBridge::coalesceControlMessages($messages);
+        self::assertCount(5, $out);
+        self::assertSame(['type' => 'mouse_abs', 'x' => 500, 'y' => 600], $out[0]);
+        self::assertSame(['type' => 'mouse_btn', 'code' => 0, 'pressed' => true], $out[1]);
+        self::assertSame(['type' => 'mouse_rel', 'dx' => 25, 'dy' => 15], $out[2]);
+        self::assertSame(['type' => 'key', 'code' => 0x04, 'pressed' => true], $out[3]);
+        self::assertSame(['type' => 'mouse_rel', 'dx' => 5, 'dy' => 5], $out[4]);
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";

@@ -1137,6 +1137,9 @@ if ($cmd === 'serve') {
                 $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
             },
             enableStunResponder: true,
+            datagramBatchHandler: static function (array $batch) use ($peripheralServer): void {
+                $peripheralServer->handleDatagramBatch($batch, NetworkScope::WanDirect);
+            },
         );
         $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
         $udpAddr = $udpServer->listen($udpListen);
@@ -1998,6 +2001,9 @@ if ($cmd === 'desktop') {
                         $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
                     },
                     enableStunResponder: true,
+                    datagramBatchHandler: static function (array $batch) use ($peripheralServer): void {
+                        $peripheralServer->handleDatagramBatch($batch, NetworkScope::WanDirect);
+                    },
                 );
                 $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
                 $udpAddr = $udpServer->listen($udpListen);
