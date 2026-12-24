@@ -1,0 +1,930 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh;
+
+use React\EventLoop\Loop;
+use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
+use React\Promise\PromiseInterface;
+use React\Socket\ConnectionInterface;
+use React\Socket\SocketServer;
+use RuntimeException;
+use Throwable;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+
+use function React\Promise\resolve;
+
+/**
+ * Loopback-only (127.0.0.1) authenticated HTTP + RFC 6455 WebSocket bridge powering
+ * the Rigmesh Desktop Control Center. Composes ViewerWebBridge so users can manage
+ * their host node, pair devices, probe/delegate workloads, update the mesh, and view
+ * or control remote PC/Android screens from a single desktop window.
+ */
+final class DesktopAppBridge
+{
+    public const int MAX_LOG_ENTRIES = 80;
+
+    private readonly LoopInterface $loop;
+    private readonly string $sessionToken;
+    private readonly string $htmlTemplate;
+
+    /** @var array<string, callable> */
+    private readonly array $callbacks;
+
+    private ?SocketServer $server = null;
+    private int $boundPort = 0;
+
+    /** @var array<int, array{conn: ConnectionInterface, buf: string}> */
+    private array $wsClients = [];
+
+    /** @var list<array{ts: string, level: string, message: string}> */
+    private array $logs = [];
+
+    private ?TimerInterface $stateTimer = null;
+    private bool $lastPairingOpen = false;
+    private int $lastActiveIncomingStreams = 0;
+
+    /**
+     * @param array<string, callable> $callbacks
+     */
+    public function __construct(
+        private readonly DeviceIdentity $identity,
+        private readonly TrustStore $trustStore,
+        private readonly PersistentNodeState $state,
+        private readonly ViewerWebBridge $viewer,
+        ?LoopInterface $loop = null,
+        private readonly string $appVersion = '0.17.0',
+        private readonly string $localLabel = 'rigmesh-node',
+        private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
+        array $callbacks = [],
+        ?string $sessionToken = null,
+        ?string $htmlTemplateOverride = null,
+    ) {
+        $this->loop = $loop ?? Loop::get();
+        $this->callbacks = $callbacks;
+        $this->sessionToken = ($sessionToken !== null && trim($sessionToken) !== '')
+            ? trim($sessionToken)
+            : bin2hex(random_bytes(16));
+
+        if ($htmlTemplateOverride !== null) {
+            $this->htmlTemplate = $htmlTemplateOverride;
+        } else {
+            $uiPath = __DIR__ . DIRECTORY_SEPARATOR . 'DesktopUi.html';
+            $html = is_file($uiPath) ? file_get_contents($uiPath) : false;
+            if (!is_string($html) || $html === '') {
+                throw new RuntimeException('Desktop UI asset missing: ' . $uiPath);
+            }
+            $this->htmlTemplate = $html;
+        }
+
+        $this->viewer->setBinaryBroadcastHook(function (string $packed): void {
+            $this->broadcastBinary($packed);
+        });
+        $this->viewer->setStatusBroadcastHook(function (array $status): void {
+            $this->broadcastJson([...$status, 'type' => 'viewer_status']);
+        });
+    }
+
+    /**
+     * @return array{host: string, port: int, token: string, url: string}
+     */
+    public function start(int $port = 0): array
+    {
+        if ($this->server !== null) {
+            return $this->endpointInfo();
+        }
+        $bindPort = max(0, min(65535, $port));
+        $server = new SocketServer("127.0.0.1:{$bindPort}", [], $this->loop);
+        $rawAddr = (string) $server->getAddress();
+        [, $actualPort] = StunCodec::splitHostPort((string) preg_replace('#^tcp://#i', '', $rawAddr));
+        $this->server = $server;
+        $this->boundPort = $actualPort;
+
+        $server->on('connection', function (ConnectionInterface $conn): void {
+            $this->handleNewConnection($conn);
+        });
+
+        $this->stateTimer = $this->loop->addPeriodicTimer(1.0, function (): void {
+            if ($this->wsClients === []) {
+                return;
+            }
+            $host = $this->readHostStatus();
+            $pairingOpen = (bool) (($host['pairing']['open'] ?? false) === true);
+            $incoming = (int) ($host['active_stream_sessions'] ?? 0);
+            if ($pairingOpen || $this->lastPairingOpen || $incoming !== $this->lastActiveIncomingStreams) {
+                $this->lastPairingOpen = $pairingOpen;
+                $this->lastActiveIncomingStreams = $incoming;
+                $this->broadcastDesktopStatus();
+            }
+        });
+
+        return $this->endpointInfo();
+    }
+
+    /**
+     * @return array{host: string, port: int, token: string, url: string}
+     */
+    public function endpointInfo(): array
+    {
+        return [
+            'host' => '127.0.0.1',
+            'port' => $this->boundPort,
+            'token' => $this->sessionToken,
+            'url' => "http://127.0.0.1:{$this->boundPort}/?token={$this->sessionToken}",
+        ];
+    }
+
+    public function close(): void
+    {
+        if ($this->stateTimer !== null) {
+            $this->loop->cancelTimer($this->stateTimer);
+            $this->stateTimer = null;
+        }
+        $this->viewer->setBinaryBroadcastHook(null);
+        $this->viewer->setStatusBroadcastHook(null);
+        $this->viewer->close();
+
+        foreach ($this->wsClients as $id => $entry) {
+            unset($this->wsClients[$id]);
+            try {
+                $entry['conn']->close();
+            } catch (Throwable) {
+            }
+        }
+        if ($this->server !== null) {
+            $this->server->close();
+            $this->server = null;
+        }
+    }
+
+    public function pushLog(string $level, string $message): void
+    {
+        $cleanLevel = in_array($level, ['info', 'warn', 'error'], true) ? $level : 'info';
+        $cleanMsg = PrivacySanitizer::sanitizeString(trim($message));
+        if ($cleanMsg === '') {
+            return;
+        }
+        $entry = [
+            'ts' => gmdate('H:i:s'),
+            'level' => $cleanLevel,
+            'message' => $cleanMsg,
+        ];
+        $this->logs[] = $entry;
+        if (count($this->logs) > self::MAX_LOG_ENTRIES) {
+            $this->logs = array_slice($this->logs, -self::MAX_LOG_ENTRIES);
+        }
+        $this->broadcastJson(['type' => 'log_entry', 'entry' => $entry]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function desktopStatusPayload(): array
+    {
+        $host = $this->readHostStatus();
+        $prefs = $this->state->loadDesktopPrefs();
+        $peers = $this->buildPeerList();
+        $verifiedFeatures = $this->state->loadVerifiedFeatures();
+        $lastUpdate = $this->readLastUpdateFile();
+
+        return [
+            'type' => 'desktop_status',
+            'app_version' => $this->appVersion,
+            'pid' => getmypid(),
+            'local' => [
+                'peer_id' => $this->identity->peerId,
+                'label' => $this->localLabel,
+                'os_env' => $this->osEnv->value,
+                'verified_features' => $verifiedFeatures,
+                'host' => $host,
+            ],
+            'prefs' => $prefs,
+            'peers' => $peers,
+            'last_update' => $lastUpdate,
+            'logs' => $this->logs,
+            'viewer_connected' => $this->viewer->isConnected(),
+        ];
+    }
+
+    public function broadcastDesktopStatus(): void
+    {
+        if ($this->wsClients === []) {
+            return;
+        }
+        $this->broadcastJson($this->desktopStatusPayload());
+    }
+
+    /**
+     * @param array<string, mixed> $extra
+     */
+    public function broadcastNotice(string $type, array $extra = []): void
+    {
+        $this->broadcastJson([...$extra, 'type' => $type]);
+    }
+
+    private function handleNewConnection(ConnectionInterface $conn): void
+    {
+        $reqBuf = '';
+        $upgraded = false;
+        $connId = spl_object_id($conn);
+
+        $conn->on('data', function (string $chunk) use ($conn, $connId, &$reqBuf, &$upgraded): void {
+            if ($upgraded) {
+                if (!isset($this->wsClients[$connId])) {
+                    return;
+                }
+                $this->wsClients[$connId]['buf'] .= $chunk;
+                try {
+                    $frames = ViewerWebBridge::decodeWsFrames($this->wsClients[$connId]['buf']);
+                } catch (Throwable) {
+                    $this->dropWsClient($connId);
+
+                    return;
+                }
+                foreach ($frames as $frame) {
+                    $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
+                }
+
+                return;
+            }
+
+            $reqBuf .= $chunk;
+            if (strlen($reqBuf) > 16_384) {
+                $this->sendHttpResponse($conn, 431, 'Request Header Fields Too Large', 'text/plain', 'Header too large.');
+
+                return;
+            }
+            $headerEnd = strpos($reqBuf, "\r\n\r\n");
+            if ($headerEnd === false) {
+                return;
+            }
+
+            $rawHeader = substr($reqBuf, 0, $headerEnd);
+            $trailing = substr($reqBuf, $headerEnd + 4);
+            $lines = explode("\r\n", $rawHeader);
+            $requestLine = array_shift($lines) ?? '';
+            $parts = explode(' ', $requestLine);
+            $method = strtoupper($parts[0] ?? '');
+            $rawTarget = $parts[1] ?? '/';
+
+            $headers = [];
+            foreach ($lines as $line) {
+                $colon = strpos($line, ':');
+                if ($colon === false) {
+                    continue;
+                }
+                $k = strtolower(trim(substr($line, 0, $colon)));
+                $v = trim(substr($line, $colon + 1));
+                $headers[$k] = $v;
+            }
+
+            $parsedUrl = parse_url($rawTarget);
+            $path = is_array($parsedUrl) ? (string) ($parsedUrl['path'] ?? '/') : '/';
+            $query = [];
+            if (is_array($parsedUrl) && isset($parsedUrl['query'])) {
+                parse_str((string) $parsedUrl['query'], $query);
+            }
+            $providedToken = is_string($query['token'] ?? null) ? $query['token'] : '';
+            if (!hash_equals($this->sessionToken, $providedToken)) {
+                $this->sendHttpResponse($conn, 403, 'Forbidden', 'text/plain', 'Invalid or missing desktop token.');
+
+                return;
+            }
+
+            if ($method !== 'GET') {
+                $this->sendHttpResponse($conn, 405, 'Method Not Allowed', 'text/plain', 'Only GET is supported.');
+
+                return;
+            }
+
+            if ($path === '/') {
+                $csp = "default-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws://127.0.0.1:{$this->boundPort} ws://localhost:{$this->boundPort} http://127.0.0.1:{$this->boundPort} http://localhost:{$this->boundPort}";
+                $extraHeaders = [
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Cache-Control' => 'no-store',
+                    'Content-Security-Policy' => $csp,
+                ];
+                $this->sendHttpResponse($conn, 200, 'OK', 'text/html; charset=utf-8', $this->htmlTemplate, $extraHeaders);
+
+                return;
+            }
+
+            if ($path === '/api/ping') {
+                $body = json_encode([
+                    'ok' => true,
+                    'schema' => 'rigmesh.desktop.ping.v1',
+                    'version' => $this->appVersion,
+                    'pid' => getmypid(),
+                    'url' => $this->endpointInfo()['url'],
+                ], JSON_UNESCAPED_SLASHES) ?: '{"ok":true}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
+            if ($path === '/api/state') {
+                $body = json_encode($this->desktopStatusPayload(), JSON_UNESCAPED_SLASHES) ?: '{}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
+            if ($path === '/ws') {
+                $origin = $headers['origin'] ?? '';
+                if ($origin !== '') {
+                    $normOrigin = strtolower(rtrim($origin, '/'));
+                    $allowedA = "http://127.0.0.1:{$this->boundPort}";
+                    $allowedB = "http://localhost:{$this->boundPort}";
+                    if ($normOrigin !== $allowedA && $normOrigin !== $allowedB) {
+                        $this->sendHttpResponse($conn, 403, 'Forbidden', 'text/plain', 'Cross-origin WebSocket rejected.');
+
+                        return;
+                    }
+                }
+                $wsKey = $headers['sec-websocket-key'] ?? '';
+                if ($wsKey === '') {
+                    $this->sendHttpResponse($conn, 400, 'Bad Request', 'text/plain', 'Missing Sec-WebSocket-Key.');
+
+                    return;
+                }
+                $accept = base64_encode(sha1($wsKey . ViewerWebBridge::WS_GUID, true));
+                $upgradeReply = "HTTP/1.1 101 Switching Protocols\r\n"
+                    . "Upgrade: websocket\r\n"
+                    . "Connection: Upgrade\r\n"
+                    . "Sec-WebSocket-Accept: {$accept}\r\n"
+                    . "\r\n";
+                $conn->write($upgradeReply);
+                $upgraded = true;
+                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing];
+
+                $this->sendWsJson($conn, $this->desktopStatusPayload());
+                $this->sendWsJson($conn, [...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+                $cachedKeyframe = $this->viewer->lastKeyframeMessage();
+                if ($this->viewer->isConnected() && $cachedKeyframe !== null) {
+                    $conn->write(ViewerWebBridge::encodeWsFrame($cachedKeyframe, 0x2));
+                }
+
+                if ($trailing !== '') {
+                    try {
+                        $frames = ViewerWebBridge::decodeWsFrames($this->wsClients[$connId]['buf']);
+                        foreach ($frames as $frame) {
+                            $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
+                        }
+                    } catch (Throwable) {
+                        $this->dropWsClient($connId);
+                    }
+                }
+
+                return;
+            }
+
+            $this->sendHttpResponse($conn, 404, 'Not Found', 'text/plain', 'Not found.');
+        });
+
+        $conn->on('close', function () use ($connId): void {
+            unset($this->wsClients[$connId]);
+        });
+        $conn->on('error', function () use ($connId): void {
+            unset($this->wsClients[$connId]);
+        });
+    }
+
+    private function handleWsFrame(int $connId, int $opcode, string $payload): void
+    {
+        $entry = $this->wsClients[$connId] ?? null;
+        if ($entry === null) {
+            return;
+        }
+        if ($opcode === 0x8) {
+            $this->dropWsClient($connId);
+
+            return;
+        }
+        if ($opcode === 0x9) {
+            $entry['conn']->write(ViewerWebBridge::encodeWsFrame($payload, 0xA));
+
+            return;
+        }
+        if ($opcode !== 0x1 || $payload === '') {
+            return;
+        }
+
+        try {
+            /** @var mixed $msg */
+            $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            return;
+        }
+        if (!is_array($msg)) {
+            return;
+        }
+
+        $type = (string) ($msg['type'] ?? '');
+        $conn = $entry['conn'];
+
+        // Forward remote screen/control events to the composed ViewerWebBridge.
+        if (in_array($type, [
+            'connect',
+            'disconnect',
+            'request_idr',
+            'release_all',
+            'mouse_rel',
+            'mouse_abs',
+            'mouse_btn',
+            'mouse_wheel',
+            'key',
+            'android_nav',
+        ], true)) {
+            $this->viewer->handleControlMessage($msg);
+
+            return;
+        }
+
+        if ($type === 'update_viewer_prefs') {
+            $width = max(160, min(3840, (int) ($msg['width'] ?? 1280)));
+            $height = max(120, min(2160, (int) ($msg['height'] ?? 720)));
+            $fps = max(15, min(120, (int) ($msg['fps'] ?? 30)));
+            $bitrate = max(500, min(25_000, (int) ($msg['bitrate'] ?? 4000)));
+            $this->viewer->updateStreamProfile($width, $height, $fps, $bitrate);
+            $this->state->saveDesktopPrefs([
+                'default_width' => $width,
+                'default_height' => $height,
+                'default_fps' => $fps,
+                'default_bitrate_kbps' => $bitrate,
+            ]);
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'get_state') {
+            $this->sendWsJson($conn, $this->desktopStatusPayload());
+            $this->sendWsJson($conn, [...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+
+            return;
+        }
+
+        if ($type === 'toggle_live_hid') {
+            $live = (bool) ($msg['live'] ?? false);
+            $result = $this->invokeSync('toggle_live_hid', [$live], ['ok' => false, 'error' => 'Not supported in this mode.']);
+            if (($result['ok'] ?? false) === true) {
+                $effectiveLive = (bool) ($result['live'] ?? false);
+                $this->state->saveDesktopPrefs(['live_hid' => $effectiveLive]);
+                $this->pushLog('info', 'Host input mode set to ' . ($effectiveLive ? 'LIVE OS input' : 'Safe Dry-Run') . '.');
+            } else {
+                $this->pushLog('warn', 'Failed to switch input mode: ' . (string) ($result['error'] ?? 'unknown error'));
+            }
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'set_emergency_stop') {
+            $stopped = (bool) ($msg['stopped'] ?? false);
+            $this->invokeSync('set_emergency_stop', [$stopped], ['ok' => false]);
+            $this->pushLog($stopped ? 'warn' : 'info', $stopped ? 'Emergency Stop activated — all incoming control halted.' : 'Emergency Stop cleared — hosting resumed.');
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'open_pairing') {
+            $ttl = max(30, min(900, (int) ($msg['ttl'] ?? 300)));
+            $res = $this->invokeSync('open_pairing_window', [$ttl], ['ok' => false, 'error' => 'Host listener is offline.']);
+            if (($res['ok'] ?? false) === true) {
+                $this->pushLog('info', 'LAN pairing window opened for ' . $ttl . 's.');
+            } else {
+                $this->pushLog('error', 'Could not open pairing window: ' . (string) ($res['error'] ?? 'error'));
+            }
+            $this->sendWsJson($conn, [...$res, 'type' => 'pairing_result']);
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'close_pairing') {
+            $this->invokeSync('close_pairing_window', [], ['ok' => true]);
+            $this->pushLog('info', 'LAN pairing window closed.');
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'lan_discover') {
+            $res = $this->invokeSync('lan_discover', [], ['ok' => true, 'peers' => []]);
+            $this->sendWsJson($conn, [...$res, 'type' => 'discover_result']);
+
+            return;
+        }
+
+        if ($type === 'lan_pair_join') {
+            $host = trim((string) ($msg['host'] ?? ''));
+            $pin = trim((string) ($msg['pin'] ?? ''));
+            $discPort = max(1, min(65535, (int) ($msg['discovery_port'] ?? LanPairingService::DEFAULT_DISCOVERY_PORT)));
+            $expectedPeerId = isset($msg['expected_peer_id']) && trim((string) $msg['expected_peer_id']) !== ''
+                ? trim((string) $msg['expected_peer_id'])
+                : null;
+            $res = $this->invokeSync('lan_pair_join', [$host, $pin, $discPort, $expectedPeerId], ['ok' => false, 'error' => 'LAN pairing unavailable.']);
+            if (($res['ok'] ?? false) === true) {
+                $this->state->syncTrustStoreInto($this->trustStore);
+                $this->invokeSync('update_peer_notice', [], []);
+                $this->pushLog('info', 'Paired with ' . (string) ($res['label'] ?? 'peer') . '.');
+            } else {
+                $this->pushLog('error', 'LAN pairing failed: ' . (string) ($res['error'] ?? 'error'));
+            }
+            $this->sendWsJson($conn, [...$res, 'type' => 'pair_join_result']);
+            $this->broadcastDesktopStatus();
+            $this->broadcastJson([...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+
+            return;
+        }
+
+        if ($type === 'create_android_invite') {
+            $endpoint = trim((string) ($msg['endpoint'] ?? ''));
+            $label = trim((string) ($msg['label'] ?? $this->localLabel));
+            $res = $this->invokeSync('create_android_invite', [$endpoint, $label], ['ok' => false, 'error' => 'Invite generation unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'invite_result']);
+
+            return;
+        }
+
+        if ($type === 'accept_pairing_json') {
+            $json = (string) ($msg['json'] ?? '');
+            $label = isset($msg['label']) && trim((string) $msg['label']) !== '' ? trim((string) $msg['label']) : null;
+            $endpoint = isset($msg['endpoint']) && trim((string) $msg['endpoint']) !== '' ? trim((string) $msg['endpoint']) : null;
+            $res = $this->invokeSync('accept_pairing_json', [$json, $label, $endpoint], ['ok' => false, 'error' => 'Import unavailable.']);
+            if (($res['ok'] ?? false) === true) {
+                $this->state->syncTrustStoreInto($this->trustStore);
+                $this->invokeSync('update_peer_notice', [], []);
+                $this->pushLog('info', 'Imported trusted peer: ' . (string) ($res['label'] ?? 'peer') . '.');
+            } else {
+                $this->pushLog('error', 'Invite import failed: ' . (string) ($res['error'] ?? 'error'));
+            }
+            $this->sendWsJson($conn, [...$res, 'type' => 'pair_accept_result']);
+            $this->broadcastDesktopStatus();
+            $this->broadcastJson([...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+
+            return;
+        }
+
+        if ($type === 'revoke_peer') {
+            $peerId = trim((string) ($msg['peer_id'] ?? ''));
+            $ok = $this->state->revokePeer($peerId);
+            if ($ok) {
+                $this->state->syncTrustStoreInto($this->trustStore);
+                $this->invokeSync('update_peer_notice', [], []);
+                $this->pushLog('warn', 'Revoked peer trust: ' . $peerId);
+            }
+            $this->sendWsJson($conn, ['type' => 'revoke_result', 'ok' => $ok, 'peer_id' => $peerId]);
+            $this->broadcastDesktopStatus();
+            $this->broadcastJson([...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+
+            return;
+        }
+
+        if ($type === 'update_peer') {
+            $peerId = trim((string) ($msg['peer_id'] ?? ''));
+            $label = isset($msg['label']) ? trim((string) $msg['label']) : null;
+            $endpoint = isset($msg['endpoint']) ? trim((string) $msg['endpoint']) : null;
+            $ok = $this->state->updatePeer($peerId, $label, $endpoint);
+            if ($ok) {
+                $this->state->syncTrustStoreInto($this->trustStore);
+                $this->invokeSync('update_peer_notice', [], []);
+                $this->pushLog('info', 'Updated peer details for ' . $peerId);
+            }
+            $this->sendWsJson($conn, ['type' => 'update_peer_result', 'ok' => $ok, 'peer_id' => $peerId]);
+            $this->broadcastDesktopStatus();
+            $this->broadcastJson([...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+
+            return;
+        }
+
+        if ($type === 'probe_mesh') {
+            $this->invokeAsync('probe_mesh', [], ['ok' => true, 'reachable_count' => 0, 'peers' => []])
+                ->then(
+                    function (array $res) use ($connId): void {
+                        $this->sendWsJsonToId($connId, [...$res, 'type' => 'probe_result']);
+                    },
+                    function (Throwable $e) use ($connId): void {
+                        $this->sendWsJsonToId($connId, [
+                            'type' => 'probe_result',
+                            'ok' => false,
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                            'peers' => [],
+                        ]);
+                    },
+                );
+
+            return;
+        }
+
+        if ($type === 'mesh_update') {
+            $this->pushLog('info', 'Sending update check trigger to paired devices...');
+            $this->invokeAsync('mesh_update', [], ['ok' => true, 'reachable_count' => 0, 'peers' => []])
+                ->then(
+                    function (array $res) use ($connId): void {
+                        $this->pushLog('info', 'Mesh update nudge reached ' . (int) ($res['reachable_count'] ?? 0) . ' device(s).');
+                        $this->sendWsJsonToId($connId, [...$res, 'type' => 'mesh_update_result']);
+                    },
+                    function (Throwable $e) use ($connId): void {
+                        $err = PrivacySanitizer::sanitizeString($e->getMessage());
+                        $this->pushLog('error', 'Mesh update failed: ' . $err);
+                        $this->sendWsJsonToId($connId, ['type' => 'mesh_update_result', 'ok' => false, 'error' => $err, 'peers' => []]);
+                    },
+                );
+
+            return;
+        }
+
+        if ($type === 'delegate_test') {
+            $params = [
+                'require_feature' => (string) ($msg['require_feature'] ?? ''),
+                'require_any_feature' => (string) ($msg['require_any_feature'] ?? ''),
+                'require_os' => (string) ($msg['require_os'] ?? ''),
+                'require_kind' => (string) ($msg['require_kind'] ?? ''),
+                'require_vendor' => (string) ($msg['require_vendor'] ?? ''),
+                'payload' => (string) ($msg['payload'] ?? 'hello-rigmesh'),
+                'allow_degraded' => (bool) ($msg['allow_degraded'] ?? false),
+            ];
+            $this->invokeAsync('delegate_test', [$params], ['ok' => false, 'error' => 'Delegation unavailable.'])
+                ->then(
+                    function (array $res) use ($connId): void {
+                        $this->sendWsJsonToId($connId, [...$res, 'type' => 'delegate_result']);
+                    },
+                    function (Throwable $e) use ($connId): void {
+                        $this->sendWsJsonToId($connId, [
+                            'type' => 'delegate_result',
+                            'ok' => false,
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                        ]);
+                    },
+                );
+
+            return;
+        }
+
+        if ($type === 'verify_encoders') {
+            $this->sendWsJson($conn, ['type' => 'toast', 'level' => 'info', 'message' => 'Benchmarking hardware encoders...']);
+            $this->pushLog('info', 'Started hardware encoder verification benchmark...');
+            $this->loop->addTimer(0.05, function () use ($connId): void {
+                $res = $this->invokeSync('verify_encoders', [], ['ok' => false, 'error' => 'Encoder benchmark unavailable.']);
+                if (($res['ok'] ?? false) === true) {
+                    $count = is_array($res['verified_encoders'] ?? null) ? count($res['verified_encoders']) : 0;
+                    $this->pushLog('info', "Encoder verification finished ({$count} verified).");
+                } else {
+                    $this->pushLog('error', 'Encoder verification failed: ' . (string) ($res['error'] ?? 'error'));
+                }
+                $this->sendWsJsonToId($connId, [...$res, 'type' => 'verify_encoders_result']);
+                $this->broadcastDesktopStatus();
+            });
+
+            return;
+        }
+
+        if ($type === 'check_updates') {
+            $force = (bool) ($msg['force'] ?? true);
+            $res = $this->invokeSync('check_updates', [$force], ['ok' => false, 'status' => 'unavailable']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'update_check_result']);
+            $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'apply_local_update') {
+            $this->pushLog('info', 'Applying Rigmesh update and restarting...');
+            $this->broadcastNotice('restarting_for_update', ['message' => 'Applying Rigmesh update and restarting...']);
+            $this->invokeSync('apply_local_update', [], ['ok' => true]);
+
+            return;
+        }
+
+        if ($type === 'shutdown_app') {
+            $this->pushLog('info', 'Shutting down Rigmesh Desktop...');
+            $this->broadcastNotice('shutting_down', ['message' => 'Shutting down Rigmesh Desktop...']);
+            $this->invokeSync('shutdown_app', [], []);
+        }
+    }
+
+    /**
+     * @param list<mixed> $args
+     * @param array<string, mixed> $fallback
+     * @return array<string, mixed>
+     */
+    private function invokeSync(string $name, array $args, array $fallback): array
+    {
+        $cb = $this->callbacks[$name] ?? null;
+        if (!is_callable($cb)) {
+            return $fallback;
+        }
+        try {
+            $out = $cb(...$args);
+
+            return is_array($out) ? $out : $fallback;
+        } catch (Throwable $e) {
+            return [
+                'ok' => false,
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ];
+        }
+    }
+
+    /**
+     * @param list<mixed> $args
+     * @param array<string, mixed> $fallback
+     * @return PromiseInterface<array<string, mixed>>
+     */
+    private function invokeAsync(string $name, array $args, array $fallback): PromiseInterface
+    {
+        $cb = $this->callbacks[$name] ?? null;
+        if (!is_callable($cb)) {
+            return resolve($fallback);
+        }
+        try {
+            $out = $cb(...$args);
+            if ($out instanceof PromiseInterface) {
+                return $out->then(
+                    static fn ($r): array => is_array($r) ? $r : $fallback,
+                );
+            }
+
+            return resolve(is_array($out) ? $out : $fallback);
+        } catch (Throwable $e) {
+            return resolve([
+                'ok' => false,
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]);
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function readHostStatus(): array
+    {
+        $fallback = [
+            'listening' => false,
+            'host_error' => null,
+            'tcp_address' => null,
+            'udp_address' => null,
+            'lan_discovery_address' => null,
+            'hid_mode' => 'virtual-simulated',
+            'hid_live' => false,
+            'has_native_hid' => false,
+            'emergency_stopped' => false,
+            'active_stream_sessions' => 0,
+            'stream_video_mode' => 'synthetic',
+            'ffmpeg_available' => false,
+            'auto_update_interval_seconds' => 0,
+            'pending_update' => null,
+            'pairing' => [
+                'open' => false,
+                'formatted_pin' => null,
+                'remaining_seconds' => 0,
+                'attempts_left' => 0,
+                'expires_at_unix' => 0,
+            ],
+        ];
+        $res = $this->invokeSync('get_host_status', [], $fallback);
+
+        return [...$fallback, ...$res];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function buildPeerList(): array
+    {
+        $disk = $this->state->loadTrustStore();
+        $endpoints = $this->state->loadPeerEndpoints();
+        $out = [];
+        foreach ($disk->all() as $peer) {
+            if ($peer->revoked) {
+                continue;
+            }
+            $out[] = [
+                'peer_id' => $peer->peerId,
+                'label' => $peer->label,
+                'endpoint' => $endpoints[$peer->peerId] ?? '',
+                'scopes' => array_map(static fn ($s): string => $s->value, $peer->grantedScopes),
+                'trust_tier' => $peer->trustTier->value,
+                'expired' => $peer->isExpired(),
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function readLastUpdateFile(): ?array
+    {
+        $candidates = [];
+        $localAppData = getenv('LOCALAPPDATA');
+        if (is_string($localAppData) && trim($localAppData) !== '') {
+            $candidates[] = rtrim($localAppData, '/\\') . DIRECTORY_SEPARATOR . 'Rigmesh' . DIRECTORY_SEPARATOR . 'last-update.json';
+        }
+        $candidates[] = dirname($this->state->stateDir) . DIRECTORY_SEPARATOR . 'last-update.json';
+        foreach ($candidates as $path) {
+            if (!is_file($path)) {
+                continue;
+            }
+            $raw = @file_get_contents($path);
+            if (!is_string($raw) || trim($raw) === '') {
+                continue;
+            }
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, string> $extraHeaders
+     */
+    private function sendHttpResponse(
+        ConnectionInterface $conn,
+        int $code,
+        string $reason,
+        string $contentType,
+        string $body,
+        array $extraHeaders = [],
+    ): void {
+        $resp = "HTTP/1.1 {$code} {$reason}\r\n"
+            . "Content-Type: {$contentType}\r\n"
+            . 'Content-Length: ' . strlen($body) . "\r\n"
+            . "Connection: close\r\n";
+        foreach ($extraHeaders as $k => $v) {
+            $resp .= "{$k}: {$v}\r\n";
+        }
+        $resp .= "\r\n" . $body;
+        $conn->end($resp);
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function broadcastJson(array $payload): void
+    {
+        if ($this->wsClients === []) {
+            return;
+        }
+        $json = json_encode($payload, JSON_UNESCAPED_SLASHES) ?: '{}';
+        $wire = ViewerWebBridge::encodeWsFrame($json, 0x1);
+        foreach ($this->wsClients as $entry) {
+            $entry['conn']->write($wire);
+        }
+    }
+
+    private function broadcastBinary(string $payload): void
+    {
+        if ($this->wsClients === []) {
+            return;
+        }
+        $wire = ViewerWebBridge::encodeWsFrame($payload, 0x2);
+        foreach ($this->wsClients as $entry) {
+            $entry['conn']->write($wire);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function sendWsJson(ConnectionInterface $conn, array $payload): void
+    {
+        $json = json_encode($payload, JSON_UNESCAPED_SLASHES) ?: '{}';
+        $conn->write(ViewerWebBridge::encodeWsFrame($json, 0x1));
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function sendWsJsonToId(int $connId, array $payload): void
+    {
+        $entry = $this->wsClients[$connId] ?? null;
+        if ($entry !== null) {
+            $this->sendWsJson($entry['conn'], $payload);
+        }
+    }
+
+    private function dropWsClient(int $connId): void
+    {
+        $entry = $this->wsClients[$connId] ?? null;
+        unset($this->wsClients[$connId]);
+        if ($entry !== null) {
+            try {
+                $entry['conn']->close();
+            } catch (Throwable) {
+            }
+        }
+    }
+}

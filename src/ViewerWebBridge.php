@@ -75,16 +75,22 @@ final class ViewerWebBridge
     private string $lastError = '';
     private ?string $lastKeyframeMessage = null;
 
+    /** @var (callable(string, bool): void)|null */
+    private $binaryBroadcastHook = null;
+
+    /** @var (callable(array<string, mixed>): void)|null */
+    private $statusBroadcastHook = null;
+
     public function __construct(
         private readonly DeviceIdentity $identity,
         private readonly TrustStore $trustStore,
         private readonly PersistentNodeState $state,
         ?LoopInterface $loop = null,
         private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
-        private readonly int $defaultWidth = 1280,
-        private readonly int $defaultHeight = 720,
-        private readonly int $defaultFps = 30,
-        private readonly int $defaultBitrateKbps = 4000,
+        private int $defaultWidth = 1280,
+        private int $defaultHeight = 720,
+        private int $defaultFps = 30,
+        private int $defaultBitrateKbps = 4000,
         ?string $sessionToken = null,
     ) {
         $this->loop = $loop ?? Loop::get();
@@ -100,6 +106,40 @@ final class ViewerWebBridge
             throw new RuntimeException('Viewer UI asset missing: ' . $uiPath);
         }
         $this->htmlTemplate = $html;
+    }
+
+    /**
+     * @param (callable(string, bool): void)|null $hook
+     */
+    public function setBinaryBroadcastHook(?callable $hook): void
+    {
+        $this->binaryBroadcastHook = $hook;
+    }
+
+    /**
+     * @param (callable(array<string, mixed>): void)|null $hook
+     */
+    public function setStatusBroadcastHook(?callable $hook): void
+    {
+        $this->statusBroadcastHook = $hook;
+    }
+
+    public function isConnected(): bool
+    {
+        return $this->connected;
+    }
+
+    public function lastKeyframeMessage(): ?string
+    {
+        return $this->lastKeyframeMessage;
+    }
+
+    public function updateStreamProfile(int $width, int $height, int $fps, int $bitrateKbps): void
+    {
+        $this->defaultWidth = max(160, min(3840, $width));
+        $this->defaultHeight = max(120, min(2160, $height));
+        $this->defaultFps = max(15, min(120, $fps));
+        $this->defaultBitrateKbps = max(500, min(25_000, $bitrateKbps));
     }
 
     /**
@@ -716,8 +756,29 @@ final class ViewerWebBridge
             return;
         }
 
+        $this->handleControlMessage($msg);
+    }
+
+    /**
+     * @param array<string, mixed> $msg
+     */
+    public function handleControlMessage(array $msg): void
+    {
         $type = (string) ($msg['type'] ?? '');
         if ($type === 'connect') {
+            if (
+                isset($msg['width'])
+                || isset($msg['height'])
+                || isset($msg['fps'])
+                || isset($msg['bitrate'])
+            ) {
+                $this->updateStreamProfile(
+                    (int) ($msg['width'] ?? $this->defaultWidth),
+                    (int) ($msg['height'] ?? $this->defaultHeight),
+                    (int) ($msg['fps'] ?? $this->defaultFps),
+                    (int) ($msg['bitrate'] ?? $this->defaultBitrateKbps),
+                );
+            }
             $target = (string) ($msg['target'] ?? '');
             $this->connect($target);
 
@@ -922,9 +983,14 @@ final class ViewerWebBridge
         if ($frame->isKeyframe) {
             $this->lastKeyframeMessage = $packed;
         }
-        $wire = self::encodeWsFrame($packed, 0x2);
-        foreach ($this->wsClients as $entry) {
-            $entry['conn']->write($wire);
+        if ($this->binaryBroadcastHook !== null) {
+            ($this->binaryBroadcastHook)($packed, $frame->isKeyframe);
+        }
+        if ($this->wsClients !== []) {
+            $wire = self::encodeWsFrame($packed, 0x2);
+            foreach ($this->wsClients as $entry) {
+                $entry['conn']->write($wire);
+            }
         }
     }
 
@@ -971,10 +1037,15 @@ final class ViewerWebBridge
 
     private function broadcastStatus(): void
     {
+        $payload = null;
+        if ($this->statusBroadcastHook !== null) {
+            $payload = $this->statusPayload();
+            ($this->statusBroadcastHook)($payload);
+        }
         if ($this->wsClients === []) {
             return;
         }
-        $json = json_encode($this->statusPayload(), JSON_UNESCAPED_SLASHES) ?: '{}';
+        $json = json_encode($payload ?? $this->statusPayload(), JSON_UNESCAPED_SLASHES) ?: '{}';
         $wire = self::encodeWsFrame($json, 0x1);
         foreach ($this->wsClients as $entry) {
             $entry['conn']->write($wire);

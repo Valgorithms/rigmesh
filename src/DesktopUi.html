@@ -1,0 +1,1750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rigmesh Desktop</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%230c1426' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpolygon points='32,12 50,22 50,42 32,52 14,42 14,22' fill='none' stroke='%2338bdf8' stroke-width='3' stroke-linejoin='round'/%3E%3Cline x1='32' y1='12' x2='32' y2='32' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Cline x1='50' y1='42' x2='32' y2='32' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Cline x1='14' y1='42' x2='32' y2='32' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Ccircle cx='32' cy='32' r='4.5' fill='%23e0f2fe'/%3E%3Ccircle cx='32' cy='12' r='3' fill='%237dd3fc'/%3E%3Ccircle cx='50' cy='22' r='3' fill='%237dd3fc'/%3E%3Ccircle cx='50' cy='42' r='3' fill='%237dd3fc'/%3E%3Ccircle cx='32' cy='52' r='3' fill='%237dd3fc'/%3E%3Ccircle cx='14' cy='42' r='3' fill='%237dd3fc'/%3E%3Ccircle cx='14' cy='22' r='3' fill='%237dd3fc'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #060a13;
+    --sidebar: #0b1120;
+    --surface: #11192c;
+    --surface-2: #162038;
+    --border: rgba(148, 163, 184, 0.22);
+    --border-strong: rgba(56, 189, 248, 0.48);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-bg: #0369a1;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  .app {
+    display: flex;
+    width: 100%;
+    height: 100%;
+  }
+  /* Sidebar */
+  .sidebar {
+    width: 224px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    gap: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 2px 6px 8px;
+  }
+  .brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+  .brand-ver {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .nav-btn {
+    width: 100%;
+    height: 38px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .nav-btn:hover {
+    color: var(--text);
+    background: rgba(148, 163, 184, 0.08);
+  }
+  .nav-btn.active {
+    color: #fff;
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.36);
+  }
+  .nav-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.7;
+    flex-shrink: 0;
+  }
+  .nav-btn.active .nav-dot {
+    background: var(--accent);
+    opacity: 1;
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+  }
+  .host-panel {
+    margin-top: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .host-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .host-status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .status-dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, 0.65); }
+  .status-dot.warn { background: var(--warn); }
+  .status-dot.danger { background: var(--danger); box-shadow: 0 0 8px rgba(248, 113, 113, 0.65); }
+  .host-meta {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+  /* Main */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100%;
+    background: radial-gradient(circle at 80% -10%, rgba(14, 165, 233, 0.08), transparent 45%), var(--bg);
+  }
+  .topbar {
+    height: 54px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(11, 17, 32, 0.72);
+    backdrop-filter: blur(8px);
+  }
+  .topbar h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .topbar-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.copyable { cursor: pointer; }
+  .pill.copyable:hover { border-color: var(--accent); color: var(--text); }
+  .pill.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.08); }
+  .pill.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.08); }
+  .pill.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.08); }
+  .pill.accent { color: #e0f2fe; border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.14); }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11px;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    color: #bae6fd;
+  }
+  .chip.muted {
+    background: rgba(148, 163, 184, 0.1);
+    border-color: rgba(148, 163, 184, 0.2);
+    color: var(--muted);
+  }
+  .chip.clickable { cursor: pointer; }
+  .chip.clickable:hover { border-color: var(--accent); color: #fff; }
+  button, select, input, textarea {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: #0d1526;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  button {
+    height: 32px;
+    padding: 0 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: var(--accent-bg); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: #0284c7; }
+  button.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.08); }
+  button.danger-solid { background: #b91c1c; border-color: #ef4444; color: #fff; }
+  button.success { background: #047857; border-color: var(--ok); color: #fff; }
+  button.warn { background: rgba(245, 158, 11, 0.16); border-color: var(--warn); color: #fde68a; }
+  button.small { height: 27px; padding: 0 9px; font-size: 11px; }
+  button.active { background: #1e3a5f; border-color: var(--accent); color: #fff; }
+  input, select {
+    height: 32px;
+    padding: 0 10px;
+  }
+  textarea {
+    width: 100%;
+    padding: 8px 10px;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+  /* Content Views */
+  .views {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+  }
+  .view {
+    display: none;
+    width: 100%;
+    height: 100%;
+    overflow-y: auto;
+    padding: 18px;
+  }
+  .view.active { display: block; }
+  .view.viewer-view {
+    padding: 0;
+    overflow: hidden;
+    background: #000;
+    position: relative;
+  }
+  .view.viewer-view.active { display: block; }
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px;
+    margin-bottom: 14px;
+  }
+  .card h2, .card h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+    font-weight: 650;
+  }
+  .card-sub {
+    color: var(--muted);
+    font-size: 12px;
+    margin: 0 0 12px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+  }
+  .peers-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 14px;
+  }
+  .peer-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .peer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .peer-name {
+    font-size: 15px;
+    font-weight: 650;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .peer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: auto;
+    padding-top: 4px;
+  }
+  .edit-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .edit-row input { flex: 1; min-width: 120px; }
+  /* Big PIN */
+  .pin-box {
+    text-align: center;
+    padding: 18px;
+    margin: 12px 0;
+    border-radius: 12px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px dashed rgba(56, 189, 248, 0.5);
+  }
+  .pin-digits {
+    font-size: 38px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    color: #e0f2fe;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .pin-meta {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .disc-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    margin-top: 8px;
+  }
+  .disc-info { flex: 1; min-width: 160px; }
+  .form-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .form-row input { flex: 1; min-width: 150px; }
+  /* Tables & Logs */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    margin-top: 10px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  .log-list {
+    max-height: 210px;
+    overflow-y: auto;
+    background: #080d19;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+  .log-info { color: #cbd5e1; }
+  .log-warn { color: var(--warn); }
+  .log-error { color: var(--danger); }
+  .result-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: #091020;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  /* Remote Screen Viewer */
+  #viewerStage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+  }
+  #videoCanvas {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  #videoCanvas.fill { object-fit: cover; }
+  #viewerToolbar {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+  }
+  #viewerToolbar.hidden { display: none; }
+  #viewerToolbar button, #viewerToolbar select, #viewerToolbar input {
+    height: 28px;
+    font-size: 11px;
+    padding: 0 8px;
+  }
+  #targetInput { width: 135px; }
+  #showHudBtn {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 25;
+    display: none;
+    opacity: 0.72;
+  }
+  #showHudBtn.visible { display: inline-flex; }
+  #viewerStats {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  #viewerStats .live { color: var(--ok); font-weight: 700; }
+  #viewerBanner {
+    position: absolute;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 20;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    max-width: 90%;
+    text-align: center;
+  }
+  #viewerBanner.hidden { display: none; }
+  /* Toast & Reconnect Overlay */
+  #toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 100;
+    padding: 10px 14px;
+    border-radius: 9px;
+    background: #1e293b;
+    border: 1px solid var(--border-strong);
+    color: #fff;
+    font-size: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    display: none;
+  }
+  #toast.visible { display: block; }
+  #reconnectBanner {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 90;
+    background: #78350f;
+    color: #fef3c7;
+    text-align: center;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    display: none;
+  }
+  #reconnectBanner.visible { display: block; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="reconnectBanner">Reconnecting to Rigmesh backend...</div>
+<div id="toast"></div>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg width="32" height="32" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="2" y="2" width="60" height="60" rx="14" fill="#0c1426" stroke="#38bdf8" stroke-width="2.5"></rect>
+        <polygon points="32,12 50,22 50,42 32,52 14,42 14,22" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linejoin="round"></polygon>
+        <line x1="32" y1="12" x2="32" y2="32" stroke="#38bdf8" stroke-width="2.5"></line>
+        <line x1="50" y1="42" x2="32" y2="32" stroke="#38bdf8" stroke-width="2.5"></line>
+        <line x1="14" y1="42" x2="32" y2="32" stroke="#38bdf8" stroke-width="2.5"></line>
+        <circle cx="32" cy="32" r="4.5" fill="#e0f2fe"></circle>
+      </svg>
+      <div>
+        <div class="brand-title">Rigmesh</div>
+        <div class="brand-ver" id="sidebarVersion">v—</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-btn active" data-tab="devices"><span class="nav-dot"></span>Devices</button>
+      <button class="nav-btn" data-tab="viewer"><span class="nav-dot"></span>Remote Screen</button>
+      <button class="nav-btn" data-tab="pair"><span class="nav-dot"></span>Pair Devices</button>
+      <button class="nav-btn" data-tab="system"><span class="nav-dot"></span>System &amp; Lab</button>
+    </nav>
+
+    <div class="host-panel">
+      <div class="host-title">This PC Host</div>
+      <div class="host-status-row">
+        <span class="status-dot" id="hostStatusDot"></span>
+        <span id="hostStatusLabel">Starting...</span>
+      </div>
+      <div class="host-meta" id="hostMeta">Streams: 0 • Mode: —</div>
+      <div class="switch-row">
+        <span>Live Input</span>
+        <button id="toggleHidBtn" class="small">Dry-Run</button>
+      </div>
+      <button id="emergencyStopBtn" class="danger small">Emergency Stop</button>
+    </div>
+  </aside>
+
+  <section class="main">
+    <header class="topbar">
+      <h1 id="pageTitle">Devices</h1>
+      <span class="pill copyable" id="localPeerPill" title="Click to copy local Peer ID">peer: —</span>
+      <span class="pill" id="hostUpdatePill">Auto-update: —</span>
+      <div class="topbar-right">
+        <button id="updateBannerBtn" class="warn small hidden">Update Available</button>
+        <button id="quitBtn" class="small">Quit Rigmesh</button>
+        <button id="quitConfirmBtn" class="danger-solid small hidden">Confirm Quit</button>
+        <button id="quitCancelBtn" class="small hidden">Cancel</button>
+      </div>
+    </header>
+
+    <div class="views">
+      <!-- TAB 1: DEVICES -->
+      <div class="view active" id="view-devices">
+        <div class="action-bar">
+          <button id="probeMeshBtn" class="primary">Probe Mesh</button>
+          <button id="updateAllBtn">Update All Devices</button>
+          <button id="gotoPairBtn">+ Pair Device</button>
+          <span class="mono" id="probeSummary"></span>
+        </div>
+
+        <div class="card">
+          <div class="peer-header">
+            <div class="peer-name">
+              <span class="status-dot ok"></span>
+              <span id="localCardLabel">This PC</span>
+              <span class="chip" id="localCardOs">—</span>
+            </div>
+            <span class="mono" id="localCardPeerId">—</span>
+          </div>
+          <div class="host-meta" id="localCardDetails" style="margin:6px 0 8px;">Loading local host status...</div>
+          <div class="chips" id="localFeatureChips"></div>
+        </div>
+
+        <div class="peers-grid" id="peersGrid"></div>
+      </div>
+
+      <!-- TAB 2: REMOTE SCREEN -->
+      <div class="view viewer-view" id="view-viewer">
+        <div id="viewerStage">
+          <canvas id="videoCanvas" width="1280" height="720"></canvas>
+          <div id="viewerToolbar">
+            <select id="peerSelect" title="Paired devices">
+              <option value="">Select device...</option>
+            </select>
+            <input id="targetInput" type="text" placeholder="label or host:port" />
+            <select id="resSelect" title="Resolution">
+              <option value="1280x720">720p</option>
+              <option value="1920x1080">1080p</option>
+            </select>
+            <select id="fpsSelect" title="Target FPS">
+              <option value="30">30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+            <select id="bitrateSelect" title="Max Bitrate">
+              <option value="4000">4 Mbps</option>
+              <option value="8000">8 Mbps</option>
+              <option value="12000">12 Mbps</option>
+            </select>
+            <button id="connectBtn" class="primary">Connect</button>
+            <button id="disconnectBtn">Disconnect</button>
+            <button id="modePcBtn" class="active">PC Mode</button>
+            <button id="modeTouchBtn">Touch Mode</button>
+            <button id="navBackBtn">Back</button>
+            <button id="navHomeBtn">Home</button>
+            <button id="navRecentsBtn">Recents</button>
+            <button id="scaleBtn">Fit</button>
+            <button id="fullscreenBtn">Fullscreen</button>
+            <button id="releaseBtn" class="danger">Release All</button>
+            <button id="hideHudBtn" title="Hide toolbar (F9)">Hide</button>
+            <span id="viewerStats">Disconnected</span>
+          </div>
+          <button id="showHudBtn">HUD (F9)</button>
+          <div id="viewerBanner">Select a paired device and click Connect.</div>
+        </div>
+      </div>
+
+      <!-- TAB 3: PAIR DEVICES -->
+      <div class="view" id="view-pair">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Host a 6-Digit LAN PIN</h2>
+            <p class="card-sub">Open a temporary pairing window so your other PC or Android phone can pair securely over your local network.</p>
+            <div class="form-row">
+              <button id="openPinBtn" class="primary">Open 6-Digit PIN</button>
+              <button id="closePinBtn" class="hidden">Close Window</button>
+            </div>
+            <div class="pin-box hidden" id="pinBox">
+              <div class="pin-digits" id="pinDigits">--- ---</div>
+              <div class="pin-meta" id="pinMeta">Waiting...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Scan LAN &amp; Pair</h2>
+            <p class="card-sub">Find Rigmesh hosts on your local network and enter the 6-digit PIN displayed on that device.</p>
+            <div class="form-row">
+              <button id="scanLanBtn" class="primary">Scan LAN</button>
+            </div>
+            <div id="discoveredList"></div>
+            <div class="result-box" style="margin-top:12px;">
+              <div style="font-weight:600;margin-bottom:6px;">Manual LAN IP &amp; PIN</div>
+              <div class="form-row">
+                <input id="manualHostInput" type="text" placeholder="Host IP (no port)" />
+                <input id="manualPinInput" type="text" placeholder="6-digit PIN" maxlength="7" style="max-width:110px;" />
+                <button id="manualPairBtn">Pair</button>
+              </div>
+              <div class="mono" id="pairJoinStatus"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>Create Android / WAN Invite Bundle</h2>
+            <p class="card-sub">Generate a signed JSON invite bundle to paste into the Rigmesh Android app or share for WAN connections.</p>
+            <div class="form-row">
+              <input id="inviteEndpointInput" type="text" placeholder="Endpoint host:port (e.g. your-host:45120)" />
+              <input id="inviteLabelInput" type="text" placeholder="Label (optional)" style="max-width:160px;" />
+            </div>
+            <div class="form-row">
+              <button id="createInviteBtn" class="primary">Generate Invite JSON</button>
+              <button id="copyInviteBtn" class="hidden">Copy JSON</button>
+            </div>
+            <textarea id="inviteOutput" rows="5" readonly placeholder="Generated invite bundle JSON will appear here..."></textarea>
+          </div>
+
+          <div class="card">
+            <h2>Import Pairing Offer / Invite JSON</h2>
+            <p class="card-sub">Trust a device by pasting its pairing offer JSON or Android invite bundle.</p>
+            <textarea id="importJsonInput" rows="4" placeholder='{"schema":"rigmesh.pairing.offer.v1",...}'></textarea>
+            <div class="form-row" style="margin-top:8px;">
+              <input id="importLabelInput" type="text" placeholder="Label override (optional)" />
+              <input id="importEndpointInput" type="text" placeholder="Endpoint host:port (optional)" />
+              <button id="importJsonBtn" class="primary">Import &amp; Trust</button>
+            </div>
+            <div class="mono" id="importJsonStatus"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: SYSTEM & LAB -->
+      <div class="view" id="view-system">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Auto-Updates</h2>
+            <p class="card-sub">Background ETag checks monitor GitHub Releases with zero quota impact when unchanged and defer restarts while streaming.</p>
+            <div id="updateSummary" class="result-box" style="margin-top:0;margin-bottom:10px;">Version: —</div>
+            <div class="form-row">
+              <button id="checkUpdatesBtn" class="primary">Check for Updates</button>
+              <button id="applyUpdateBtn" class="warn">Update &amp; Restart This PC</button>
+              <button id="systemUpdateAllBtn">Nudge All Paired Devices</button>
+            </div>
+            <div class="mono" id="updateActionStatus"></div>
+          </div>
+
+          <div class="card">
+            <h2>Hardware &amp; Encoders</h2>
+            <p class="card-sub">Verify which hardware video encoders work on this PC and persist them for capability-aware delegation.</p>
+            <div id="hwSummary" class="result-box" style="margin-top:0;margin-bottom:10px;">Loading...</div>
+            <button id="verifyEncodersBtn" class="primary">Verify Hardware Encoders</button>
+            <div id="encoderTableWrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Delegation Test Lab</h2>
+          <p class="card-sub">Test whether a task runs locally or delegates automatically to a capable peer in your mesh.</p>
+          <div class="chips" style="margin-bottom:10px;">
+            <span class="chip clickable" data-req-feature="nnapi">nnapi</span>
+            <span class="chip clickable" data-req-feature="hevc_nvenc">hevc_nvenc</span>
+            <span class="chip clickable" data-req-feature="h264_nvenc">h264_nvenc</span>
+            <span class="chip clickable" data-req-feature="vulkan">vulkan</span>
+            <span class="chip clickable" data-req-feature="libx264">libx264</span>
+          </div>
+          <div class="form-row">
+            <input id="delFeatureInput" type="text" placeholder="Required feature (e.g. nnapi)" />
+            <input id="delOsInput" type="text" placeholder="OS (windows/android/linux)" style="max-width:170px;" />
+            <input id="delKindInput" type="text" placeholder="Kind (gpu/npu/cpu)" style="max-width:140px;" />
+            <button id="runDelegateBtn" class="primary">Run Delegation Test</button>
+          </div>
+          <div id="delegateResultBox" class="result-box hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>Live Activity Log</h2>
+          <div class="log-list" id="logList"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const HID_KEY_MAP = {
+    KeyA: 0x04, KeyB: 0x05, KeyC: 0x06, KeyD: 0x07, KeyE: 0x08, KeyF: 0x09,
+    KeyG: 0x0A, KeyH: 0x0B, KeyI: 0x0C, KeyJ: 0x0D, KeyK: 0x0E, KeyL: 0x0F,
+    KeyM: 0x10, KeyN: 0x11, KeyO: 0x12, KeyP: 0x13, KeyQ: 0x14, KeyR: 0x15,
+    KeyS: 0x16, KeyT: 0x17, KeyU: 0x18, KeyV: 0x19, KeyW: 0x1A, KeyX: 0x1B,
+    KeyY: 0x1C, KeyZ: 0x1D,
+    Digit1: 0x1E, Digit2: 0x1F, Digit3: 0x20, Digit4: 0x21, Digit5: 0x22,
+    Digit6: 0x23, Digit7: 0x24, Digit8: 0x25, Digit9: 0x26, Digit0: 0x27,
+    Enter: 0x28, Escape: 0x29, Backspace: 0x2A, Tab: 0x2B, Space: 0x2C,
+    ScrollLock: 0x47, ArrowRight: 0x4F, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
+    ControlLeft: 0xE0, ShiftLeft: 0xE1, AltLeft: 0xE2,
+    ControlRight: 0xE4, ShiftRight: 0xE5, AltRight: 0xE6,
+  };
+
+  const TAB_TITLES = {
+    devices: 'Devices',
+    viewer: 'Remote Screen',
+    pair: 'Pair Devices',
+    system: 'System & Lab',
+  };
+
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const initialPeerParam = (params.get('peer') || '').trim();
+  const wsUrl = `ws://${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+
+  let ws = null;
+  let reconnectTimer = null;
+  let autoPeerHandled = false;
+  let currentTab = 'devices';
+  let desktopState = null;
+  let probeMap = new Map();
+  let editingPeerId = null;
+  let toastTimer = null;
+  let quitting = false;
+
+  // Viewer state
+  let viewerConnected = false;
+  let inputMode = 'pc';
+  let autoModeSetForSession = false;
+  let scaleMode = 'fit';
+  let touchPointerDown = false;
+  let decoder = null;
+  let currentCodecString = '';
+  let waitingForKeyframe = true;
+  let lastDecodedCount = 0;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  function showToast(text, durationMs = 3200) {
+    const el = $('toast');
+    el.textContent = text;
+    el.classList.add('visible');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('visible'), durationMs);
+  }
+
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function switchTab(tab) {
+    if (!TAB_TITLES[tab]) return;
+    currentTab = tab;
+    $('pageTitle').textContent = TAB_TITLES[tab];
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tab);
+    });
+    document.querySelectorAll('.view').forEach((v) => {
+      v.classList.toggle('active', v.id === `view-${tab}`);
+    });
+    if (tab !== 'viewer' && document.pointerLockElement === $('videoCanvas')) {
+      document.exitPointerLock();
+    }
+  }
+
+  function copyText(text, label) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => showToast(`Copied ${label}`)).catch(() => showToast(text));
+    } else {
+      showToast(text);
+    }
+  }
+
+  function selectedViewerProfile() {
+    const [w, h] = ($('resSelect').value || '1280x720').split('x').map((n) => parseInt(n, 10));
+    const fps = parseInt($('fpsSelect').value || '30', 10);
+    const bitrate = parseInt($('bitrateSelect').value || '4000', 10);
+    return {
+      width: Number.isFinite(w) ? w : 1280,
+      height: Number.isFinite(h) ? h : 720,
+      fps: Number.isFinite(fps) ? fps : 30,
+      bitrate: Number.isFinite(bitrate) ? bitrate : 4000,
+    };
+  }
+
+  function connectToPeer(target) {
+    const clean = (target || '').trim();
+    if (!clean) {
+      showToast('Select a paired device or enter host:port first.');
+      return;
+    }
+    switchTab('viewer');
+    $('targetInput').value = clean;
+    $('peerSelect').value = clean;
+    lastDecodedCount = 0;
+    waitingForKeyframe = true;
+    showViewerBanner(`Connecting encrypted UDP stream to ${clean}...`);
+    sendJson({ type: 'connect', target: clean, ...selectedViewerProfile() });
+  }
+
+  function renderDesktopState(st) {
+    desktopState = st;
+    const local = st.local || {};
+    const host = local.host || {};
+    const ver = st.app_version || '—';
+
+    $('sidebarVersion').textContent = `v${ver}`;
+    $('localPeerPill').textContent = `peer: ${(local.peer_id || '—').slice(0, 14)}`;
+    $('localPeerPill').dataset.fullPeer = local.peer_id || '';
+    $('localCardLabel').textContent = local.label || 'This PC';
+    $('localCardOs').textContent = local.os_env || 'unknown';
+    $('localCardPeerId').textContent = local.peer_id || '';
+
+    const updSec = Number(host.auto_update_interval_seconds || 0);
+    $('hostUpdatePill').textContent = updSec > 0 ? `Auto-update: ${Math.round(updSec / 60)}m` : 'Auto-update: off';
+    $('hostUpdatePill').className = updSec > 0 ? 'pill ok' : 'pill';
+
+    const pending = host.pending_update;
+    const bannerBtn = $('updateBannerBtn');
+    if (pending && pending.latest_version) {
+      bannerBtn.textContent = `Update to v${pending.latest_version}`;
+      bannerBtn.classList.remove('hidden');
+    } else {
+      bannerBtn.classList.add('hidden');
+    }
+
+    // Host sidebar panel
+    const dot = $('hostStatusDot');
+    const lbl = $('hostStatusLabel');
+    if (host.emergency_stopped) {
+      dot.className = 'status-dot danger';
+      lbl.textContent = 'Emergency Stopped';
+    } else if (host.listening) {
+      dot.className = 'status-dot ok';
+      lbl.textContent = host.tcp_address ? `Hosting ${host.tcp_address.replace(/^tcp:\/\//i, '')}` : 'Hosting Active';
+    } else {
+      dot.className = 'status-dot warn';
+      lbl.textContent = host.host_error ? 'Host Port Busy' : 'Host Offline';
+    }
+    const streamsCount = Number(host.active_stream_sessions || 0);
+    $('hostMeta').textContent = `Streams: ${streamsCount} • ${host.hid_mode || '—'}${host.host_error ? ' • ' + host.host_error : ''}`;
+
+    const hidBtn = $('toggleHidBtn');
+    if (!host.has_native_hid) {
+      hidBtn.textContent = 'Simulated';
+      hidBtn.className = 'small';
+      hidBtn.disabled = true;
+    } else if (host.hid_live) {
+      hidBtn.textContent = 'LIVE ON';
+      hidBtn.className = 'small success';
+      hidBtn.disabled = false;
+    } else {
+      hidBtn.textContent = 'Dry-Run';
+      hidBtn.className = 'small';
+      hidBtn.disabled = false;
+    }
+
+    const stopBtn = $('emergencyStopBtn');
+    if (host.emergency_stopped) {
+      stopBtn.textContent = 'Resume Hosting';
+      stopBtn.className = 'success small';
+    } else {
+      stopBtn.textContent = 'Emergency Stop';
+      stopBtn.className = 'danger small';
+    }
+
+    // Local details card
+    const features = Array.isArray(local.verified_features) ? local.verified_features : [];
+    $('localCardDetails').textContent = `Video: ${host.stream_video_mode || 'synthetic'} • ffmpeg: ${host.ffmpeg_available ? 'ready' : 'missing'} • Native HID: ${host.has_native_hid ? (host.hid_live ? 'LIVE' : 'dry-run') : 'missing'} • Incoming streams: ${streamsCount}`;
+    const featWrap = $('localFeatureChips');
+    featWrap.innerHTML = features.length
+      ? features.map((f) => `<span class="chip">${esc(f)}</span>`).join('')
+      : '<span class="chip muted">No verified encoders yet (run Verify Hardware Encoders in System &amp; Lab)</span>';
+
+    // Sync viewer profile dropdowns once if disconnected
+    if (st.prefs && !viewerConnected) {
+      const resVal = `${st.prefs.default_width}x${st.prefs.default_height}`;
+      if ([...$('resSelect').options].some((o) => o.value === resVal)) $('resSelect').value = resVal;
+      const fpsVal = String(st.prefs.default_fps);
+      if ([...$('fpsSelect').options].some((o) => o.value === fpsVal)) $('fpsSelect').value = fpsVal;
+      const brVal = String(st.prefs.default_bitrate_kbps);
+      if ([...$('bitrateSelect').options].some((o) => o.value === brVal)) $('bitrateSelect').value = brVal;
+    }
+
+    // Pairing window box
+    const pairing = host.pairing || {};
+    if (pairing.open && pairing.formatted_pin) {
+      $('pinBox').classList.remove('hidden');
+      $('closePinBtn').classList.remove('hidden');
+      $('pinDigits').textContent = pairing.formatted_pin;
+      $('pinMeta').textContent = `Expires in ${pairing.remaining_seconds || 0}s • Attempts left: ${pairing.attempts_left || 0}`;
+    } else {
+      $('pinBox').classList.add('hidden');
+      $('closePinBtn').classList.add('hidden');
+    }
+
+    // System summaries
+    const lastUpd = st.last_update;
+    let updText = `Current version: v${ver} • Background polling: ${updSec > 0 ? Math.round(updSec / 60) + ' min' : 'disabled'}`;
+    if (pending && pending.latest_version) {
+      updText += `<br><strong style="color:#fde68a">Pending update: ${esc(pending.repository || 'rigmesh')} v${esc(pending.latest_version)}</strong>`;
+    }
+    if (lastUpd && lastUpd.timestamp_utc) {
+      updText += `<br><span class="mono">Last background run: ${esc(lastUpd.timestamp_utc)} • ok=${esc(lastUpd.ok)} • git_updated=${esc(lastUpd.updated_git)} • binaries=${esc(lastUpd.binaries_updated)}</span>`;
+    }
+    $('updateSummary').innerHTML = updText;
+    $('hwSummary').innerHTML = `ffmpeg: <strong>${host.ffmpeg_available ? 'Available' : 'Missing'}</strong> • Native HID bridge: <strong>${host.has_native_hid ? 'Installed' : 'Not installed'}</strong> • Active video: <span class="mono">${esc(host.stream_video_mode || 'synthetic')}</span>`;
+
+    // Logs
+    renderLogs(st.logs || []);
+
+    // Peers
+    renderPeers(st.peers || []);
+    updatePeersDropdown(st.peers || []);
+
+    if (initialPeerParam && !autoPeerHandled) {
+      autoPeerHandled = true;
+      setTimeout(() => connectToPeer(initialPeerParam), 150);
+    }
+  }
+
+  function renderLogs(entries) {
+    const el = $('logList');
+    if (!entries.length) {
+      el.innerHTML = '<div class="mono">No events recorded yet.</div>';
+      return;
+    }
+    el.innerHTML = entries.map((e) => (
+      `<div class="log-${esc(e.level || 'info')}">[${esc(e.ts || '')}] ${esc(e.message || '')}</div>`
+    )).join('');
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function renderPeers(peers) {
+    const grid = $('peersGrid');
+    if (!peers.length) {
+      grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;padding:28px;"><h3>No paired devices yet</h3><p class="card-sub">Use Pair Devices to open a 6-digit PIN or scan your LAN.</p></div>';
+      return;
+    }
+    grid.innerHTML = peers.map((peer) => {
+      const probe = probeMap.get(peer.peer_id);
+      let statusDot = 'status-dot';
+      let statusText = 'Unprobed';
+      let osBadge = '';
+      let deviceLines = '';
+      let featChips = '';
+      if (probe) {
+        if (probe.reachable) {
+          statusDot = 'status-dot ok';
+          statusText = `${probe.rtt_ms} ms`;
+          const prof = probe.profile || {};
+          if (prof.os_env) osBadge = `<span class="chip">${esc(prof.os_env)}</span>`;
+          if (Array.isArray(prof.devices) && prof.devices.length) {
+            deviceLines = `<div class="host-meta">${prof.devices.map((d) => esc(d.name || d.id)).join(' • ')}</div>`;
+          }
+          if (Array.isArray(prof.features) && prof.features.length) {
+            featChips = `<div class="chips">${prof.features.map((f) => `<span class="chip">${esc(f)}</span>`).join('')}</div>`;
+          }
+        } else {
+          statusDot = 'status-dot danger';
+          statusText = 'Offline';
+          if (probe.error) {
+            deviceLines = `<div class="host-meta" style="color:#fca5a5">${esc(probe.error)}</div>`;
+          }
+        }
+      }
+
+      const editHtml = editingPeerId === peer.peer_id
+        ? `<div class="edit-row">
+            <input type="text" data-edit-label="${esc(peer.peer_id)}" value="${esc(peer.label)}" placeholder="Label" />
+            <input type="text" data-edit-ep="${esc(peer.peer_id)}" value="${esc(peer.endpoint || '')}" placeholder="host:port" />
+            <button class="primary small" data-save-peer="${esc(peer.peer_id)}">Save</button>
+            <button class="small" data-cancel-edit="1">Cancel</button>
+          </div>`
+        : '';
+
+      return `<div class="peer-card">
+        <div class="peer-header">
+          <div class="peer-name">
+            <span class="${statusDot}"></span>
+            <span>${esc(peer.label)}</span>
+            ${osBadge}
+          </div>
+          <span class="pill ${probe && probe.reachable ? 'ok' : (probe ? 'danger' : '')}">${esc(statusText)}</span>
+        </div>
+        <div class="mono">${esc(peer.peer_id)}</div>
+        <div class="mono">Endpoint: ${esc(peer.endpoint || 'not saved')}</div>
+        ${deviceLines}
+        ${featChips}
+        <div class="peer-actions">
+          <button class="primary small" data-view-peer="${esc(peer.label || peer.peer_id)}">View &amp; Control</button>
+          <button class="small" data-edit-peer="${esc(peer.peer_id)}">Edit</button>
+          <button class="danger small" data-revoke-peer="${esc(peer.peer_id)}" data-revoke-label="${esc(peer.label)}">Revoke</button>
+        </div>
+        ${editHtml}
+      </div>`;
+    }).join('');
+  }
+
+  // Viewer functions
+  const canvas = $('videoCanvas');
+  const ctx = canvas.getContext('2d');
+
+  function showViewerBanner(text) {
+    const el = $('viewerBanner');
+    if (!text) {
+      el.classList.add('hidden');
+      el.textContent = '';
+    } else {
+      el.classList.remove('hidden');
+      el.textContent = text;
+    }
+  }
+
+  function setInputMode(mode) {
+    inputMode = mode === 'touch' ? 'touch' : 'pc';
+    $('modePcBtn').classList.toggle('active', inputMode === 'pc');
+    $('modeTouchBtn').classList.toggle('active', inputMode === 'touch');
+    if (inputMode === 'touch' && document.pointerLockElement === canvas) {
+      document.exitPointerLock();
+    }
+  }
+
+  function setHudVisible(visible) {
+    $('viewerToolbar').classList.toggle('hidden', !visible);
+    $('showHudBtn').classList.toggle('visible', !visible);
+  }
+
+  function updatePeersDropdown(peers) {
+    const sel = $('peerSelect');
+    const current = sel.value;
+    sel.innerHTML = '<option value="">Select device...</option>';
+    for (const peer of peers || []) {
+      const opt = document.createElement('option');
+      opt.value = peer.label || peer.peer_id;
+      opt.textContent = `${peer.label}${peer.endpoint ? ' (' + peer.endpoint + ')' : ''}`;
+      sel.appendChild(opt);
+    }
+    if (current) sel.value = current;
+  }
+
+  function parseAnnexBSpsCodec(bytes) {
+    let i = 0;
+    const len = bytes.length;
+    while (i <= len - 4) {
+      let sc = 0;
+      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) sc = 3;
+      else if (i <= len - 5 && bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) sc = 4;
+      if (sc > 0) {
+        const nalPos = i + sc;
+        if (nalPos < len && (bytes[nalPos] & 0x1f) === 7 && nalPos + 3 < len) {
+          const p = bytes[nalPos + 1].toString(16).padStart(2, '0');
+          const c = bytes[nalPos + 2].toString(16).padStart(2, '0');
+          const l = bytes[nalPos + 3].toString(16).padStart(2, '0');
+          return `avc1.${p}${c}${l}`;
+        }
+        i += sc;
+      } else {
+        i += 1;
+      }
+    }
+    return '';
+  }
+
+  function ensureDecoder(codecString) {
+    if (typeof VideoDecoder === 'undefined') {
+      showViewerBanner('WebCodecs VideoDecoder is unavailable in this browser. Open in Microsoft Edge or Google Chrome.');
+      return false;
+    }
+    const targetCodec = codecString || currentCodecString || 'avc1.42e01f';
+    if (decoder && decoder.state === 'configured' && targetCodec === currentCodecString) return true;
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+    }
+    try {
+      decoder = new VideoDecoder({
+        output: (frame) => {
+          const dw = frame.displayWidth || frame.codedWidth;
+          const dh = frame.displayHeight || frame.codedHeight;
+          if (dw > 0 && dh > 0 && (canvas.width !== dw || canvas.height !== dh)) {
+            canvas.width = dw;
+            canvas.height = dh;
+          }
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          frame.close();
+          lastDecodedCount += 1;
+          if (lastDecodedCount === 1) showViewerBanner('');
+        },
+        error: () => {
+          waitingForKeyframe = true;
+          sendJson({ type: 'request_idr' });
+        },
+      });
+      decoder.configure({ codec: targetCodec, optimizeForLatency: true });
+      currentCodecString = targetCodec;
+      waitingForKeyframe = true;
+      return true;
+    } catch (err) {
+      showViewerBanner(`VideoDecoder init failed: ${err && err.message ? err.message : err}`);
+      return false;
+    }
+  }
+
+  function handleVideoMessage(buffer) {
+    if (buffer.byteLength <= 18) return;
+    const view = new DataView(buffer);
+    if (view.getUint8(0) !== 0x01) return;
+    const isKeyframe = view.getUint8(1) === 1;
+    const ptsUs = Number(view.getBigUint64(10, false));
+    const payload = new Uint8Array(buffer, 18);
+    if (isKeyframe) {
+      const spsCodec = parseAnnexBSpsCodec(payload);
+      if (spsCodec && spsCodec !== currentCodecString) ensureDecoder(spsCodec);
+      else if (!decoder || decoder.state !== 'configured') ensureDecoder(spsCodec || 'avc1.42e01f');
+      waitingForKeyframe = false;
+    }
+    if (!decoder || decoder.state !== 'configured' || waitingForKeyframe) return;
+    if (decoder.decodeQueueSize > 3 && !isKeyframe) return;
+    try {
+      decoder.decode(new EncodedVideoChunk({ type: isKeyframe ? 'key' : 'delta', timestamp: ptsUs, data: payload }));
+    } catch (_) {
+      waitingForKeyframe = true;
+      sendJson({ type: 'request_idr' });
+    }
+  }
+
+  function mapCanvasToAbs(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const cw = rect.width;
+    const ch = rect.height;
+    const vw = canvas.width || 1280;
+    const vh = canvas.height || 720;
+    const va = vw / vh;
+    const ca = cw / ch;
+    let drawW = cw, drawH = ch, ox = 0, oy = 0;
+    if (scaleMode === 'fit') {
+      if (ca > va) { drawW = ch * va; ox = (cw - drawW) / 2; }
+      else { drawH = cw / va; oy = (ch - drawH) / 2; }
+    } else {
+      if (ca > va) { drawH = cw / va; oy = (ch - drawH) / 2; }
+      else { drawW = ch * va; ox = (cw - drawW) / 2; }
+    }
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left - ox) / Math.max(1, drawW)));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top - oy) / Math.max(1, drawH)));
+    return { x: Math.round(nx * 65535), y: Math.round(ny * 65535) };
+  }
+
+  function mapJsMouseButton(btn) {
+    if (btn === 2) return 1;
+    if (btn === 1) return 2;
+    return 0;
+  }
+
+  function handleViewerStatus(st) {
+    const wasConnected = viewerConnected;
+    viewerConnected = Boolean(st.connected);
+    if (!viewerConnected) {
+      autoModeSetForSession = false;
+      lastDecodedCount = 0;
+      waitingForKeyframe = true;
+      $('viewerStats').textContent = st.error ? `Error: ${st.error}` : 'Disconnected';
+      showViewerBanner(st.error ? `Connection error: ${st.error}` : 'Select a paired device and click Connect.');
+    } else {
+      if (!wasConnected && !autoModeSetForSession) {
+        autoModeSetForSession = true;
+        if (!$('targetInput').value && st.target_label) $('targetInput').value = st.target_label;
+        setInputMode(st.os_env === 'android' ? 'touch' : 'pc');
+        if (lastDecodedCount === 0) sendJson({ type: 'request_idr' });
+      }
+      const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
+      $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • drop=${esc(st.dropped)}`;
+      if (lastDecodedCount === 0) {
+        showViewerBanner(inputMode === 'pc'
+          ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
+          : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.');
+      }
+    }
+    if (Array.isArray(st.peers)) updatePeersDropdown(st.peers);
+  }
+
+  function handleServerMessage(msg) {
+    switch (msg.type) {
+      case 'desktop_status':
+        renderDesktopState(msg);
+        break;
+      case 'viewer_status':
+        handleViewerStatus(msg);
+        break;
+      case 'log_entry':
+        if (msg.entry) {
+          const el = $('logList');
+          const row = document.createElement('div');
+          row.className = `log-${msg.entry.level || 'info'}`;
+          row.textContent = `[${msg.entry.ts || ''}] ${msg.entry.message || ''}`;
+          el.appendChild(row);
+          el.scrollTop = el.scrollHeight;
+        }
+        break;
+      case 'toast':
+        showToast(msg.message || '');
+        break;
+      case 'probe_result':
+        $('probeMeshBtn').disabled = false;
+        $('probeMeshBtn').textContent = 'Probe Mesh';
+        if (Array.isArray(msg.peers)) {
+          probeMap = new Map();
+          msg.peers.forEach((p) => probeMap.set(p.peer_id, p));
+          $('probeSummary').textContent = `${msg.reachable_count || 0} of ${msg.peers.length} reachable`;
+          if (desktopState) renderPeers(desktopState.peers || []);
+        }
+        break;
+      case 'mesh_update_result':
+        $('updateAllBtn').disabled = false;
+        $('systemUpdateAllBtn').disabled = false;
+        showToast(`Update trigger reached ${msg.reachable_count || 0} paired device(s).`);
+        if (msg.ok === false && msg.error) $('updateActionStatus').textContent = `Error: ${msg.error}`;
+        else $('updateActionStatus').textContent = `Mesh update triggered (${msg.reachable_count || 0} reachable).`;
+        break;
+      case 'discover_result': {
+        $('scanLanBtn').disabled = false;
+        $('scanLanBtn').textContent = 'Scan LAN';
+        const list = $('discoveredList');
+        const peers = Array.isArray(msg.peers) ? msg.peers : [];
+        if (!peers.length) {
+          list.innerHTML = `<div class="mono" style="margin-top:8px;">${esc(msg.error || 'No Rigmesh hosts discovered on LAN.')}</div>`;
+        } else {
+          list.innerHTML = peers.map((p) => `
+            <div class="disc-item">
+              <div class="disc-info">
+                <strong>${esc(p.label)}</strong>
+                <span class="chip">${esc(p.os_env || 'unknown')}</span>
+                ${p.pairing_open ? '<span class="chip" style="border-color:#34d399;color:#6ee7b7">PAIRING OPEN</span>' : '<span class="chip muted">closed</span>'}
+                <div class="mono">${esc(p.host)} • ${(esc(p.peer_id)).slice(0, 14)}</div>
+              </div>
+              <input type="text" maxlength="7" placeholder="6-digit PIN" style="width:105px" data-disc-pin="${esc(p.peer_id)}" />
+              <button class="primary small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}">Pair</button>
+            </div>`).join('');
+        }
+        break;
+      }
+      case 'pair_join_result':
+        $('pairJoinStatus').textContent = msg.ok
+          ? `Paired with ${msg.label || msg.peer_id}!`
+          : `Pairing failed: ${msg.error || 'unknown error'}`;
+        if (msg.ok) showToast(`Paired with ${msg.label || 'device'}!`);
+        break;
+      case 'invite_result':
+        if (msg.ok && msg.bundle) {
+          $('inviteOutput').value = JSON.stringify(msg.bundle, null, 2);
+          $('copyInviteBtn').classList.remove('hidden');
+          showToast('Android / WAN invite bundle generated.');
+        } else {
+          showToast(`Invite error: ${msg.error || 'unknown error'}`);
+        }
+        break;
+      case 'pair_accept_result':
+        $('importJsonStatus').textContent = msg.ok
+          ? `Trusted ${msg.label || msg.peer_id}`
+          : `Import failed: ${msg.error || 'unknown error'}`;
+        if (msg.ok) {
+          $('importJsonInput').value = '';
+          showToast(`Imported ${msg.label || 'peer'}.`);
+        }
+        break;
+      case 'verify_encoders_result': {
+        $('verifyEncodersBtn').disabled = false;
+        $('verifyEncodersBtn').textContent = 'Verify Hardware Encoders';
+        const wrap = $('encoderTableWrap');
+        if (!msg.ok) {
+          wrap.innerHTML = `<div class="result-box" style="color:#fca5a5">${esc(msg.error || 'Benchmark failed')}</div>`;
+          break;
+        }
+        const rows = Object.values(msg.benchmarks || {});
+        if (!rows.length) {
+          wrap.innerHTML = '<div class="result-box">No ffmpeg encoders found on this PC.</div>';
+          break;
+        }
+        wrap.innerHTML = `<table><thead><tr><th>Encoder</th><th>Status</th><th>FPS</th><th>Elapsed</th><th>Provenance</th></tr></thead><tbody>${rows.map((r) => `
+          <tr>
+            <td class="mono">${esc(r.encoder)}</td>
+            <td style="color:${r.passed ? '#34d399' : '#94a3b8'}">${r.passed ? 'PASS' : 'N/A'}</td>
+            <td>${esc(r.effective_fps ?? 0)}</td>
+            <td>${esc(r.elapsed_ms ?? 0)} ms</td>
+            <td class="mono">${esc(r.provenance || '')}</td>
+          </tr>`).join('')}</tbody></table>`;
+        break;
+      }
+      case 'delegate_result': {
+        $('runDelegateBtn').disabled = false;
+        const box = $('delegateResultBox');
+        box.classList.remove('hidden');
+        if (msg.ok === false && msg.error) {
+          box.innerHTML = `<strong style="color:#fca5a5">Delegation error:</strong> ${esc(msg.error)}`;
+          break;
+        }
+        const plan = msg.plan || {};
+        box.innerHTML = `
+          <div><strong>Executed on:</strong> <span class="chip">${esc(msg.executed_on || 'unknown')}</span> <span class="mono">${esc(msg.executed_peer_id || '')}</span></div>
+          <div style="margin-top:4px;"><strong>Reason:</strong> ${esc(plan.reason || '—')}</div>
+          <div style="margin-top:4px;"><strong>Result:</strong> <span class="mono">${esc(msg.result || '')}</span></div>`;
+        break;
+      }
+      case 'update_check_result':
+        $('checkUpdatesBtn').disabled = false;
+        if (msg.update_available) {
+          $('updateActionStatus').textContent = `Update available: v${msg.latest_version} (${msg.repository}).`;
+        } else {
+          $('updateActionStatus').textContent = `Status: ${msg.status || 'up_to_date'}`;
+        }
+        break;
+      case 'restarting_for_update':
+        $('reconnectBanner').textContent = 'Applying Rigmesh update and restarting backend — reconnecting automatically...';
+        $('reconnectBanner').classList.add('visible');
+        break;
+      case 'shutting_down':
+        quitting = true;
+        $('reconnectBanner').textContent = 'Rigmesh Desktop stopped. You may close this window.';
+        $('reconnectBanner').classList.add('visible');
+        setTimeout(() => { try { window.close(); } catch (_) {} }, 500);
+        break;
+    }
+  }
+
+  function connectWs() {
+    if (!token || quitting) return;
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      $('reconnectBanner').classList.remove('visible');
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          handleServerMessage(JSON.parse(ev.data));
+        } catch (_) {}
+      } else if (ev.data instanceof ArrayBuffer) {
+        handleVideoMessage(ev.data);
+      }
+    };
+    ws.onclose = () => {
+      viewerConnected = false;
+      if (quitting) return;
+      $('reconnectBanner').classList.add('visible');
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectWs();
+        }, 1800);
+      }
+    };
+  }
+
+  // Event bindings
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  $('localPeerPill').addEventListener('click', () => copyText($('localPeerPill').dataset.fullPeer || '', 'Peer ID'));
+  $('gotoPairBtn').addEventListener('click', () => switchTab('pair'));
+  $('toggleHidBtn').addEventListener('click', () => {
+    const currentlyLive = Boolean(desktopState && desktopState.local && desktopState.local.host && desktopState.local.host.hid_live);
+    sendJson({ type: 'toggle_live_hid', live: !currentlyLive });
+  });
+  $('emergencyStopBtn').addEventListener('click', () => {
+    const stopped = Boolean(desktopState && desktopState.local && desktopState.local.host && desktopState.local.host.emergency_stopped);
+    sendJson({ type: 'set_emergency_stop', stopped: !stopped });
+  });
+  $('updateBannerBtn').addEventListener('click', () => sendJson({ type: 'apply_local_update' }));
+  $('applyUpdateBtn').addEventListener('click', () => sendJson({ type: 'apply_local_update' }));
+  $('quitBtn').addEventListener('click', () => {
+    $('quitBtn').classList.add('hidden');
+    $('quitConfirmBtn').classList.remove('hidden');
+    $('quitCancelBtn').classList.remove('hidden');
+  });
+  $('quitCancelBtn').addEventListener('click', () => {
+    $('quitBtn').classList.remove('hidden');
+    $('quitConfirmBtn').classList.add('hidden');
+    $('quitCancelBtn').classList.add('hidden');
+  });
+  $('quitConfirmBtn').addEventListener('click', () => sendJson({ type: 'shutdown_app' }));
+
+  $('probeMeshBtn').addEventListener('click', () => {
+    $('probeMeshBtn').disabled = true;
+    $('probeMeshBtn').textContent = 'Probing...';
+    sendJson({ type: 'probe_mesh' });
+  });
+  const triggerMeshUpdate = () => {
+    $('updateAllBtn').disabled = true;
+    $('systemUpdateAllBtn').disabled = true;
+    sendJson({ type: 'mesh_update' });
+  };
+  $('updateAllBtn').addEventListener('click', triggerMeshUpdate);
+  $('systemUpdateAllBtn').addEventListener('click', triggerMeshUpdate);
+
+  $('peersGrid').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.viewPeer) {
+      connectToPeer(btn.dataset.viewPeer);
+    } else if (btn.dataset.editPeer) {
+      editingPeerId = btn.dataset.editPeer;
+      if (desktopState) renderPeers(desktopState.peers || []);
+    } else if (btn.dataset.cancelEdit) {
+      editingPeerId = null;
+      if (desktopState) renderPeers(desktopState.peers || []);
+    } else if (btn.dataset.savePeer) {
+      const pid = btn.dataset.savePeer;
+      const lblInput = $('peersGrid').querySelector(`input[data-edit-label="${CSS.escape(pid)}"]`);
+      const epInput = $('peersGrid').querySelector(`input[data-edit-ep="${CSS.escape(pid)}"]`);
+      editingPeerId = null;
+      sendJson({ type: 'update_peer', peer_id: pid, label: lblInput ? lblInput.value : '', endpoint: epInput ? epInput.value : '' });
+    } else if (btn.dataset.revokePeer) {
+      if (confirm(`Revoke trust for "${btn.dataset.revokeLabel || btn.dataset.revokePeer}"?`)) {
+        sendJson({ type: 'revoke_peer', peer_id: btn.dataset.revokePeer });
+      }
+    }
+  });
+
+  // Pairing actions
+  $('openPinBtn').addEventListener('click', () => sendJson({ type: 'open_pairing', ttl: 300 }));
+  $('closePinBtn').addEventListener('click', () => sendJson({ type: 'close_pairing' }));
+  $('scanLanBtn').addEventListener('click', () => {
+    $('scanLanBtn').disabled = true;
+    $('scanLanBtn').textContent = 'Scanning...';
+    sendJson({ type: 'lan_discover' });
+  });
+  $('discoveredList').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-disc-pair]');
+    if (!btn) return;
+    const pid = btn.dataset.discPair;
+    const pinInput = $('discoveredList').querySelector(`input[data-disc-pin="${CSS.escape(pid)}"]`);
+    const pin = pinInput ? pinInput.value.trim() : '';
+    if (!pin) {
+      showToast('Enter the 6-digit PIN shown on that host first.');
+      return;
+    }
+    $('pairJoinStatus').textContent = 'Pairing...';
+    sendJson({
+      type: 'lan_pair_join',
+      host: btn.dataset.discHost,
+      pin,
+      discovery_port: parseInt(btn.dataset.discPort || '45121', 10),
+      expected_peer_id: pid,
+    });
+  });
+  $('manualPairBtn').addEventListener('click', () => {
+    const host = $('manualHostInput').value.trim();
+    const pin = $('manualPinInput').value.trim();
+    if (!host || !pin) {
+      showToast('Enter both host IP and 6-digit PIN.');
+      return;
+    }
+    $('pairJoinStatus').textContent = 'Pairing...';
+    sendJson({ type: 'lan_pair_join', host, pin });
+  });
+  $('createInviteBtn').addEventListener('click', () => {
+    const endpoint = $('inviteEndpointInput').value.trim();
+    const label = $('inviteLabelInput').value.trim();
+    if (!endpoint) {
+      showToast('Enter your reachable host:port endpoint.');
+      return;
+    }
+    sendJson({ type: 'create_android_invite', endpoint, label });
+  });
+  $('copyInviteBtn').addEventListener('click', () => copyText($('inviteOutput').value, 'invite JSON'));
+  $('importJsonBtn').addEventListener('click', () => {
+    const raw = $('importJsonInput').value.trim();
+    if (!raw) {
+      showToast('Paste a pairing offer or invite JSON first.');
+      return;
+    }
+    sendJson({
+      type: 'accept_pairing_json',
+      json: raw,
+      label: $('importLabelInput').value.trim(),
+      endpoint: $('importEndpointInput').value.trim(),
+    });
+  });
+
+  // System & Lab
+  $('checkUpdatesBtn').addEventListener('click', () => {
+    $('checkUpdatesBtn').disabled = true;
+    $('updateActionStatus').textContent = 'Checking GitHub Releases...';
+    sendJson({ type: 'check_updates', force: true });
+  });
+  $('verifyEncodersBtn').addEventListener('click', () => {
+    $('verifyEncodersBtn').disabled = true;
+    $('verifyEncodersBtn').textContent = 'Benchmarking...';
+    sendJson({ type: 'verify_encoders' });
+  });
+  document.querySelectorAll('[data-req-feature]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      $('delFeatureInput').value = chip.dataset.reqFeature;
+    });
+  });
+  $('runDelegateBtn').addEventListener('click', () => {
+    $('runDelegateBtn').disabled = true;
+    sendJson({
+      type: 'delegate_test',
+      require_feature: $('delFeatureInput').value.trim(),
+      require_os: $('delOsInput').value.trim(),
+      require_kind: $('delKindInput').value.trim(),
+    });
+  });
+
+  // Viewer controls
+  ['resSelect', 'fpsSelect', 'bitrateSelect'].forEach((id) => {
+    $(id).addEventListener('change', () => sendJson({ type: 'update_viewer_prefs', ...selectedViewerProfile() }));
+  });
+  $('peerSelect').addEventListener('change', () => {
+    if ($('peerSelect').value) $('targetInput').value = $('peerSelect').value;
+  });
+  $('connectBtn').addEventListener('click', () => connectToPeer($('targetInput').value || $('peerSelect').value));
+  $('disconnectBtn').addEventListener('click', () => {
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    sendJson({ type: 'disconnect' });
+  });
+  $('modePcBtn').addEventListener('click', () => setInputMode('pc'));
+  $('modeTouchBtn').addEventListener('click', () => setInputMode('touch'));
+  $('navBackBtn').addEventListener('click', () => sendJson({ type: 'android_nav', action: 'back' }));
+  $('navHomeBtn').addEventListener('click', () => sendJson({ type: 'android_nav', action: 'home' }));
+  $('navRecentsBtn').addEventListener('click', () => sendJson({ type: 'android_nav', action: 'recents' }));
+  $('scaleBtn').addEventListener('click', () => {
+    scaleMode = scaleMode === 'fit' ? 'fill' : 'fit';
+    canvas.classList.toggle('fill', scaleMode === 'fill');
+    $('scaleBtn').textContent = scaleMode === 'fit' ? 'Fit' : 'Fill';
+  });
+  $('fullscreenBtn').addEventListener('click', () => {
+    const stage = $('viewerStage');
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else stage.requestFullscreen().catch(() => {});
+  });
+  $('releaseBtn').addEventListener('click', () => sendJson({ type: 'release_all' }));
+  $('hideHudBtn').addEventListener('click', () => setHudVisible(false));
+  $('showHudBtn').addEventListener('click', () => setHudVisible(true));
+
+  canvas.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    if (viewerConnected && inputMode === 'touch') sendJson({ type: 'android_nav', action: 'back' });
+  });
+  canvas.addEventListener('click', () => {
+    if (viewerConnected && inputMode === 'pc' && document.pointerLockElement !== canvas) canvas.requestPointerLock?.();
+  });
+  canvas.addEventListener('mousemove', (ev) => {
+    if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    if (ev.movementX !== 0 || ev.movementY !== 0) sendJson({ type: 'mouse_rel', dx: ev.movementX, dy: ev.movementY });
+  });
+  canvas.addEventListener('mousedown', (ev) => {
+    if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
+  });
+  canvas.addEventListener('mouseup', (ev) => {
+    if (!viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
+  });
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (!viewerConnected || inputMode !== 'touch' || ev.button !== 0) return;
+    ev.preventDefault();
+    canvas.setPointerCapture?.(ev.pointerId);
+    touchPointerDown = true;
+    const pt = mapCanvasToAbs(ev);
+    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    sendJson({ type: 'mouse_btn', code: 0, pressed: true });
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!viewerConnected || inputMode !== 'touch' || !touchPointerDown) return;
+    ev.preventDefault();
+    const pt = mapCanvasToAbs(ev);
+    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+  });
+  function endTouchPointer(ev) {
+    if (!touchPointerDown) return;
+    touchPointerDown = false;
+    const pt = mapCanvasToAbs(ev);
+    sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+    sendJson({ type: 'mouse_btn', code: 0, pressed: false });
+  }
+  canvas.addEventListener('pointerup', endTouchPointer);
+  canvas.addEventListener('pointercancel', endTouchPointer);
+  canvas.addEventListener('wheel', (ev) => {
+    if (!viewerConnected) return;
+    if (inputMode === 'pc' && document.pointerLockElement !== canvas) return;
+    ev.preventDefault();
+    sendJson({
+      type: 'mouse_wheel',
+      wx: ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1),
+      wy: ev.deltaY === 0 ? 0 : (ev.deltaY > 0 ? -1 : 1),
+    });
+  }, { passive: false });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.code === 'F9' && currentTab === 'viewer') {
+      ev.preventDefault();
+      setHudVisible($('viewerToolbar').classList.contains('hidden'));
+      return;
+    }
+    if (currentTab !== 'viewer' || !viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    const hid = HID_KEY_MAP[ev.code];
+    if (hid) {
+      ev.preventDefault();
+      sendJson({ type: 'key', code: hid, pressed: true });
+    }
+  });
+  window.addEventListener('keyup', (ev) => {
+    if (currentTab !== 'viewer' || !viewerConnected || inputMode !== 'pc' || document.pointerLockElement !== canvas) return;
+    const hid = HID_KEY_MAP[ev.code];
+    if (hid) {
+      ev.preventDefault();
+      sendJson({ type: 'key', code: hid, pressed: false });
+    }
+  });
+  document.addEventListener('pointerlockchange', () => {
+    if (viewerConnected && inputMode === 'pc' && document.pointerLockElement !== canvas) sendJson({ type: 'release_all' });
+  });
+  window.addEventListener('blur', () => {
+    if (viewerConnected) {
+      touchPointerDown = false;
+      sendJson({ type: 'release_all' });
+    }
+  });
+
+  if (!token) {
+    showToast('Missing desktop session token. Launch using the Rigmesh Desktop shortcut.');
+    return;
+  }
+  connectWs();
+})();
+</script>
+</body>
+</html>

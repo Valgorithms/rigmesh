@@ -72,6 +72,29 @@ $psi.RedirectStandardError = $false
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
 
+function Open-RigmeshViewerWindow {
+    param([Parameter(Mandatory)][string]$Url)
+    $profileDir = Join-Path $env:LOCALAPPDATA 'Rigmesh\webview-profile'
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
+    )
+    foreach ($browser in $candidates) {
+        if ($browser -and (Test-Path $browser)) {
+            if (-not (Test-Path $profileDir)) {
+                New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+            }
+            $argString = "--app=`"$Url`" --user-data-dir=`"$profileDir`" --window-size=1280,760 --no-first-run --no-default-browser-check"
+            Start-Process -FilePath $browser -ArgumentList $argString | Out-Null
+            return
+        }
+    }
+    Start-Process $Url | Out-Null
+}
+
 try {
     if (-not $proc.Start()) {
         throw 'Failed to start Rigmesh viewer process.'
@@ -88,7 +111,7 @@ try {
                     $opened = $true
                     if (-not $NoOpen) {
                         Write-Host "Opening Rigmesh viewer: $($msg.url)"
-                        Start-Process $msg.url | Out-Null
+                        Open-RigmeshViewerWindow -Url ([string]$msg.url)
                     }
                 }
             } catch {

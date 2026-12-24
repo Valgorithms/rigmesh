@@ -1261,6 +1261,7 @@ if ($cmd === 'view') {
     $fps = isset($parsed['values']['fps']) ? max(15, min(120, (int) $parsed['values']['fps'])) : 30;
     $bitrate = isset($parsed['values']['bitrate']) ? max(500, (int) $parsed['values']['bitrate']) : 4000;
     $initialPeer = trim((string) ($parsed['values']['peer'] ?? ''));
+    $loop = Loop::get();
 
     $bridge = new \Valgorithms\Rigmesh\ViewerWebBridge(
         identity: $identity,
@@ -1296,6 +1297,931 @@ if ($cmd === 'view') {
 
     $loop->run();
     exit(0);
+}
+
+if ($cmd === 'desktop') {
+    $opts = parseCliArgs($cmdArgs, [
+        'listen',
+        'label',
+        'discovery-port',
+        'ui-port',
+        'ui-token',
+        'capture-source',
+        'stream-encoder',
+        'stream-fps',
+        'stream-bitrate',
+        'stream-width',
+        'stream-height',
+        'auto-update-interval',
+        'pair-ttl',
+    ]);
+    $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
+    $label = trim((string) ($opts['values']['label'] ?? ($osEnv->value . '-node')));
+    if ($label === '') {
+        $label = $osEnv->value . '-node';
+    }
+    $uiPort = isset($opts['values']['ui-port']) ? max(0, min(65535, (int) $opts['values']['ui-port'])) : 0;
+    $uiToken = trim((string) ($opts['values']['ui-token'] ?? ''));
+    $noHost = isset($opts['flags']['no-host']);
+    $noUdp = isset($opts['flags']['no-udp']);
+    $noDiscovery = isset($opts['flags']['no-discovery']);
+    $verifyEncodersOnBoot = isset($opts['flags']['verify-encoders']);
+    $pairTtlDefault = max(30, (int) ($opts['values']['pair-ttl'] ?? LanPairingService::DEFAULT_WINDOW_SECONDS));
+    $discoveryPortOpt = isset($opts['values']['discovery-port']) ? (int) $opts['values']['discovery-port'] : null;
+    $captureSourceArg = strtolower(trim((string) ($opts['values']['capture-source'] ?? 'auto')));
+    $requestedEncoder = strtolower(trim((string) ($opts['values']['stream-encoder'] ?? 'auto')));
+    $noAutoUpdate = isset($opts['flags']['no-auto-update']);
+    $autoUpdateInterval = $noAutoUpdate ? 0 : max(0, (int) ($opts['values']['auto-update-interval'] ?? 300));
+
+    $desktopPrefs = $state->loadDesktopPrefs();
+    $liveHid = $desktopPrefs['live_hid'];
+    if (isset($opts['flags']['live-hid'])) {
+        $liveHid = true;
+    } elseif (isset($opts['flags']['dry-run-hid'])) {
+        $liveHid = false;
+    }
+    $streamWidth = isset($opts['values']['stream-width']) ? max(160, (int) $opts['values']['stream-width']) : $desktopPrefs['default_width'];
+    $streamHeight = isset($opts['values']['stream-height']) ? max(120, (int) $opts['values']['stream-height']) : $desktopPrefs['default_height'];
+    $streamFps = isset($opts['values']['stream-fps']) ? max(15, min(120, (int) $opts['values']['stream-fps'])) : $desktopPrefs['default_fps'];
+    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(25_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
+
+    if ($verifyEncodersOnBoot) {
+        $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
+        $benchmarks = is_array($bench['benchmarks'] ?? null) ? $bench['benchmarks'] : [];
+        $verified = [];
+        foreach ($benchmarks as $enc => $entry) {
+            if (is_string($enc) && $enc !== '' && is_array($entry) && ($entry['passed'] ?? false) === true) {
+                $verified[] = $enc;
+            }
+        }
+        $verifiedFeatures = $verified;
+        $state->saveVerifiedFeatures($verifiedFeatures);
+    }
+
+    $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+    if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+    } else {
+        $captureSource = $captureSourceArg;
+    }
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
+
+    $hidBin = findHidBridgeBinary($root);
+    $injector = new \Valgorithms\Rigmesh\SwitchableInputInjector($hidBin, liveMode: $liveHid);
+
+    $servePolicy = new SharePolicy(
+        networkEnabled: true,
+        enabledScopes: [
+            CapabilityScope::Observe,
+            CapabilityScope::Compute,
+            CapabilityScope::StreamView,
+            CapabilityScope::InputPointer,
+            CapabilityScope::InputGamepad,
+            CapabilityScope::InputKeyboard,
+        ],
+        wanEnabled: true,
+        allowGuestSharing: true,
+    );
+
+    $streamEncoder = new SyntheticCaptureEncoder();
+    $streamServer = new \Valgorithms\Rigmesh\Stream\StreamServer($streamEncoder, $servePolicy, $trustStore, $osEnv);
+    $peripheralServer = new \Valgorithms\Rigmesh\Peripherals\PeripheralServer(
+        injector: $injector,
+        policy: $servePolicy,
+        trustStore: $trustStore,
+        localPeerId: $identity->peerId,
+    );
+
+    $serveNode = new Node(
+        doctor: $doctor,
+        hardware: new HardwareRegistry([new PhpCpuBackend($osEnv)]),
+        osEnv: $osEnv,
+        identity: $identity,
+        trustStore: $trustStore,
+        policy: $servePolicy,
+        vgpuPool: $pool,
+        updater: $updater,
+        componentVersions: $componentVersions,
+        storageStore: $storageStore,
+        peripheralServer: $peripheralServer,
+        streamEncoder: $streamEncoder,
+        streamServer: $streamServer,
+        localFeatures: $verifiedFeatures,
+    );
+
+    $loop = Loop::get();
+    /** @var LanPairingService|null $lanPairing */
+    $lanPairing = null;
+    /** @var UdpTransportServer|null $udpServer */
+    $udpServer = null;
+    /** @var DatagramSocket|null $discoverySocket */
+    $discoverySocket = null;
+    $tcpAddr = null;
+    $udpAddr = null;
+    $discoveryAddr = null;
+    $boundTcpPort = 45120;
+    $boundDiscoveryPort = $discoveryPortOpt ?? LanPairingService::DEFAULT_DISCOVERY_PORT;
+    $hostListening = false;
+    $hostError = null;
+    /** @var array<string, array{peer_id: string, last_seen_unix: int}> $activeStreamSessions */
+    $activeStreamSessions = [];
+    /** @var LiveVideoStreamer|null $liveVideoStreamer */
+    $liveVideoStreamer = null;
+
+    if ($captureSource !== 'synthetic') {
+        $liveVideoStreamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: $osEnv,
+            encoder: $streamEncoderName,
+            captureSource: $captureSource,
+            onFrame: static function (EncodedFrame $frame) use (&$udpServer, $servePolicy, &$activeStreamSessions, &$liveVideoStreamer): void {
+                if ($udpServer === null || $servePolicy->isEmergencyStopped() || $activeStreamSessions === []) {
+                    $liveVideoStreamer?->stop();
+
+                    return;
+                }
+                $tokens = $udpServer->activeSessionTokens();
+                if ($tokens === []) {
+                    return;
+                }
+                $fragments = MediaPacketCodec::fragment($frame, 1170);
+                foreach ($tokens as $token) {
+                    foreach ($fragments as $frag) {
+                        $udpServer->sendDatagram($token, $frag);
+                    }
+                }
+            },
+        );
+    }
+
+    $viewerBridge = new \Valgorithms\Rigmesh\ViewerWebBridge(
+        identity: $identity,
+        trustStore: $trustStore,
+        state: $state,
+        loop: $loop,
+        osEnv: $osEnv,
+        defaultWidth: $streamWidth,
+        defaultHeight: $streamHeight,
+        defaultFps: $streamFps,
+        defaultBitrateKbps: $streamBitrate,
+    );
+
+    $exitCode = 0;
+    $shutdownRequested = false;
+    /** @var \Valgorithms\Rigmesh\DesktopAppBridge|null $desktopBridge */
+    $desktopBridge = null;
+
+    $watchedRepos = [
+        'Valgorithms/rigmesh' => $componentVersions['Valgorithms/rigmesh'],
+    ];
+    if ($hidBin !== null && is_file($hidBin . '.version')) {
+        $hidVer = trim((string) file_get_contents($hidBin . '.version'));
+        if ($hidVer !== '') {
+            $watchedRepos['Valgorithms/rigmesh-peripherals'] = $hidVer;
+        }
+    }
+    $updateWatcher = new \Valgorithms\Rigmesh\ReleaseUpdateWatcher(
+        watchedRepositories: $watchedRepos,
+        minIntervalSeconds: max(30, $autoUpdateInterval > 0 ? $autoUpdateInterval : 300),
+    );
+
+    $shutdownRuntime = static function (int $code, string $reason = '') use (
+        &$exitCode,
+        &$shutdownRequested,
+        &$liveVideoStreamer,
+        &$udpServer,
+        &$discoverySocket,
+        &$desktopBridge,
+        $injector,
+        $state,
+        $loop,
+    ): void {
+        if ($shutdownRequested) {
+            return;
+        }
+        $shutdownRequested = true;
+        $exitCode = $code;
+        if ($reason !== '') {
+            $desktopBridge?->pushLog('info', $reason);
+        }
+        $liveVideoStreamer?->stop();
+        $discoverySocket?->close();
+        $discoverySocket = null;
+        $udpServer?->close();
+        $udpServer = null;
+        $injector->close();
+        $desktopBridge?->close();
+        $state->clearDesktopSession();
+        $loop->stop();
+    };
+
+    $triggerUpdateRestart = static function (array $updateInfo, string $reason) use ($shutdownRuntime): void {
+        echo json_encode([
+            'schema' => 'rigmesh.desktop.update_restart.v1',
+            'repository' => $updateInfo['repository'] ?? null,
+            'current_version' => $updateInfo['current_version'] ?? null,
+            'latest_version' => $updateInfo['latest_version'] ?? null,
+            'tag_name' => $updateInfo['tag_name'] ?? null,
+            'reason' => $reason,
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        fflush(STDOUT);
+        $shutdownRuntime(\Valgorithms\Rigmesh\ReleaseUpdateWatcher::EXIT_CODE_UPDATE_RESTART, 'Restarting to apply update (' . $reason . ')...');
+    };
+
+    $rpcHandler = static function (Frame $frame, string $remotePeerId) use (
+        $osEnv,
+        $identity,
+        $label,
+        $pool,
+        $componentVersions,
+        $updateWatcher,
+        &$activeStreamSessions,
+        $viewerBridge,
+        $triggerUpdateRestart,
+        $loop,
+    ): Frame {
+        $op = (string) ($frame->header['op'] ?? '');
+        if ($op === 'ping') {
+            return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
+        }
+        if ($op === 'trigger_update') {
+            $busy = $activeStreamSessions !== [] || $viewerBridge->isConnected();
+            $res = $updateWatcher->check(force: true, isBusy: $busy);
+            if ($res['should_restart']) {
+                $loop->addTimer(0.25, static function () use ($triggerUpdateRestart, $res): void {
+                    $triggerUpdateRestart($res, 'mesh_trigger_update');
+                });
+
+                return new Frame([
+                    'ok' => true,
+                    'action' => 'update_restart_scheduled',
+                    'repository' => $res['repository'],
+                    'current_version' => $res['current_version'],
+                    'latest_version' => $res['latest_version'],
+                ]);
+            }
+            if ($res['deferred_busy']) {
+                return new Frame([
+                    'ok' => true,
+                    'action' => 'deferred_until_idle',
+                    'latest_version' => $res['latest_version'],
+                ]);
+            }
+
+            return new Frame([
+                'ok' => true,
+                'action' => 'up_to_date',
+                'status' => $res['status'],
+                'current_version' => $componentVersions['Valgorithms/rigmesh'],
+            ]);
+        }
+        if ($op === 'pool_status') {
+            return new Frame(['ok' => true, 'pool' => $pool->descriptor()->toArray()]);
+        }
+        if ($op === 'run') {
+            $wid = (string) ($frame->header['workload_id'] ?? 'default');
+
+            return new Frame(
+                [
+                    'ok' => true,
+                    'executed_on' => $osEnv->value,
+                    'peer_id' => $identity->peerId,
+                    'workload_id' => $wid,
+                ],
+                "executed({$label}|{$identity->peerId}):" . $frame->payload,
+            );
+        }
+
+        return new Frame(['error' => "unsupported op: {$op}"]);
+    };
+
+    if (!$noHost) {
+        try {
+            $tcpAddr = $serveNode->startNetworkListener($rpcHandler, $listen);
+            $hostListening = true;
+            try {
+                [, $boundTcpPort] = StunCodec::splitHostPort((string) preg_replace('#^tcp://#i', '', $tcpAddr));
+            } catch (Throwable) {
+                $boundTcpPort = 45120;
+            }
+        } catch (Throwable $e) {
+            $hostError = PrivacySanitizer::sanitizeString($e->getMessage());
+        }
+
+        if ($hostListening && !$noDiscovery) {
+            $lanPairing = new LanPairingService($identity, $state, $trustStore, $label, $osEnv, $boundTcpPort);
+            $lanPairing->syncPairingWindowFromDisk();
+            $discPort = $discoveryPortOpt ?? (str_ends_with($listen, ':0') ? 0 : LanPairingService::DEFAULT_DISCOVERY_PORT);
+            $boundDiscoveryPort = $discPort > 0 ? $discPort : LanPairingService::DEFAULT_DISCOVERY_PORT;
+            $discBindHost = str_starts_with($listen, '127.0.0.1') ? '127.0.0.1' : '0.0.0.0';
+            try {
+                $discoverySocket = bindDiscoverySocket($loop, $lanPairing, $discBindHost, $discPort, announcePaired: true);
+                $discoveryAddr = $discoverySocket->getLocalAddress();
+            } catch (Throwable $e) {
+                $hostError = $hostError ?? PrivacySanitizer::sanitizeString($e->getMessage());
+            }
+        }
+
+        if ($hostListening && !$noUdp) {
+            $matcher = new CapabilityMatcher();
+            $udpHandler = static function (Frame $frame, string $remotePeerId) use (
+                $trustStore,
+                $servePolicy,
+                $streamServer,
+                $peripheralServer,
+                $serveNode,
+                $rpcHandler,
+                $matcher,
+                $captureSource,
+                $streamWidth,
+                $streamHeight,
+                $streamFps,
+                $streamBitrate,
+                &$activeStreamSessions,
+                &$liveVideoStreamer,
+                $viewerBridge,
+                $updateWatcher,
+                $triggerUpdateRestart,
+                $loop,
+            ): Frame|\React\Promise\PromiseInterface {
+                $peer = $trustStore->get($remotePeerId);
+                if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                    return new Frame(['error' => 'untrusted, expired, or revoked peer']);
+                }
+                $op = (string) ($frame->header['op'] ?? '');
+                if (str_starts_with($op, 'stream_')) {
+                    if ($op === 'stream_open' && $captureSource !== 'synthetic') {
+                        $reqProf = is_array($frame->header['profile'] ?? null) ? $frame->header['profile'] : [];
+                        $effWidth = max(160, (int) ($reqProf['width'] ?? $streamWidth));
+                        $effHeight = max(120, (int) ($reqProf['height'] ?? $streamHeight));
+                        $effFps = isset($reqProf['fps']) ? max(5, min($streamFps, (int) $reqProf['fps'])) : $streamFps;
+                        $effBitrate = min($servePolicy->maxWanBitrateKbps, max(500, (int) ($reqProf['bitrate_kbps'] ?? $streamBitrate)));
+                        $effectiveProfile = new StreamProfile(
+                            width: $effWidth,
+                            height: $effHeight,
+                            fps: $effFps,
+                            bitrateKbps: $effBitrate,
+                            videoCodec: VideoCodec::H264,
+                        );
+                        $adjustedHeader = $frame->header;
+                        $adjustedHeader['profile'] = $effectiveProfile->toArray();
+                        $reply = $streamServer->handleFrame(new Frame($adjustedHeader, $frame->payload), $remotePeerId, NetworkScope::WanDirect);
+                        if (($reply->header['ok'] ?? false) === true) {
+                            $sid = (string) ($reply->header['session']['session_id'] ?? '');
+                            if ($sid !== '') {
+                                $activeStreamSessions[$sid] = ['peer_id' => $remotePeerId, 'last_seen_unix' => time()];
+                            }
+                            if ($liveVideoStreamer !== null && !$liveVideoStreamer->isRunning()) {
+                                $liveVideoStreamer->start($effectiveProfile);
+                            }
+                        }
+
+                        return $reply;
+                    }
+
+                    $reply = $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                    if ($op === 'stream_feedback' && is_array($frame->header['feedback'] ?? null)) {
+                        $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
+                        if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                            $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                        }
+                    } elseif ($op === 'stream_request_idr') {
+                        $sid = (string) ($frame->header['session_id'] ?? '');
+                        if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                            $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                        }
+                    } elseif ($op === 'stream_close') {
+                        $sid = (string) ($frame->header['session_id'] ?? '');
+                        if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                            unset($activeStreamSessions[$sid]);
+                        }
+                        if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
+                            $liveVideoStreamer->stop();
+                        }
+                        if ($activeStreamSessions === [] && !$viewerBridge->isConnected() && $updateWatcher->hasPendingUpdate()) {
+                            $pending = $updateWatcher->pendingUpdate() ?? [];
+                            $loop->addTimer(1.0, static function () use ($triggerUpdateRestart, $pending): void {
+                                $triggerUpdateRestart($pending, 'pending_after_stream_close');
+                            });
+                        }
+                    }
+
+                    return $reply;
+                }
+                if (str_starts_with($op, 'peripheral_')) {
+                    return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                }
+                if ($op === 'capabilities') {
+                    return $serveNode->localCapabilityProfile()->then(
+                        static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
+                    );
+                }
+                if ($op === 'run' && isset($frame->header['capability_requirement']) && is_array($frame->header['capability_requirement'])) {
+                    $req = CapabilityRequirement::fromArray($frame->header['capability_requirement']);
+                    if (!$req->isEmpty()) {
+                        return $serveNode->localCapabilityProfile()->then(
+                            static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame {
+                                $match = $matcher->evaluate($profile, $req, CapabilityScope::Compute);
+                                if (!$match->capable) {
+                                    return new Frame([
+                                        'error' => 'capability_unsupported',
+                                        'missing_requirements' => $match->missingRequirements,
+                                    ]);
+                                }
+
+                                return $rpcHandler($frame, $remotePeerId);
+                            }
+                        );
+                    }
+                }
+
+                return $rpcHandler($frame, $remotePeerId);
+            };
+
+            try {
+                $udpServer = new UdpTransportServer(
+                    identity: $identity,
+                    trustStore: $trustStore,
+                    handler: $udpHandler,
+                    loop: $loop,
+                    codec: null,
+                    datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer): void {
+                        $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
+                    },
+                    enableStunResponder: true,
+                );
+                $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
+                $udpAddr = $udpServer->listen($udpListen);
+            } catch (Throwable $e) {
+                $hostError = $hostError ?? PrivacySanitizer::sanitizeString($e->getMessage());
+            }
+        }
+    }
+
+    $callbacks = [
+        'get_host_status' => static function () use (
+            &$hostListening,
+            &$hostError,
+            &$tcpAddr,
+            &$udpAddr,
+            &$discoveryAddr,
+            $injector,
+            $servePolicy,
+            &$activeStreamSessions,
+            $captureSource,
+            $streamEncoderName,
+            $ffmpegAvailable,
+            $autoUpdateInterval,
+            $updateWatcher,
+            &$lanPairing,
+        ): array {
+            return [
+                'listening' => $hostListening,
+                'host_error' => $hostError,
+                'tcp_address' => $tcpAddr,
+                'udp_address' => $udpAddr,
+                'lan_discovery_address' => $discoveryAddr,
+                'hid_mode' => $injector->modeLabel(),
+                'hid_live' => $injector->isLiveMode(),
+                'has_native_hid' => $injector->hasNativeBinary(),
+                'emergency_stopped' => $servePolicy->isEmergencyStopped(),
+                'active_stream_sessions' => count($activeStreamSessions),
+                'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
+                'ffmpeg_available' => $ffmpegAvailable,
+                'auto_update_interval_seconds' => $autoUpdateInterval,
+                'pending_update' => $updateWatcher->pendingUpdate(),
+                'pairing' => $lanPairing !== null ? $lanPairing->activePairingStatus() : [
+                    'open' => false,
+                    'formatted_pin' => null,
+                    'remaining_seconds' => 0,
+                    'attempts_left' => 0,
+                    'expires_at_unix' => 0,
+                ],
+            ];
+        },
+        'toggle_live_hid' => static function (bool $live) use ($injector): array {
+            if ($live && !$injector->hasNativeBinary()) {
+                return ['ok' => false, 'live' => false, 'error' => 'Native HID bridge binary is not installed.'];
+            }
+            $effective = $injector->setLiveMode($live);
+
+            return ['ok' => true, 'live' => $effective, 'hid_mode' => $injector->modeLabel()];
+        },
+        'set_emergency_stop' => static function (bool $stopped) use ($servePolicy, $injector, &$liveVideoStreamer, &$activeStreamSessions): array {
+            if ($stopped) {
+                $servePolicy->triggerEmergencyStop();
+                $injector->releaseAll();
+                $activeStreamSessions = [];
+                $liveVideoStreamer?->stop();
+            } else {
+                $servePolicy->clearEmergencyStop();
+            }
+
+            return ['ok' => true, 'emergency_stopped' => $servePolicy->isEmergencyStopped()];
+        },
+        'open_pairing_window' => static function (int $ttl) use (&$lanPairing, $pairTtlDefault): array {
+            if ($lanPairing === null) {
+                return ['ok' => false, 'error' => 'LAN discovery listener is not active.'];
+            }
+            $window = $lanPairing->openPairingWindow(null, $ttl > 0 ? $ttl : $pairTtlDefault, LanPairingService::MAX_PIN_ATTEMPTS, persistWindowFile: false);
+
+            return ['ok' => true, ...$window];
+        },
+        'close_pairing_window' => static function () use (&$lanPairing): array {
+            $lanPairing?->closePairingWindow(clearDisk: true);
+
+            return ['ok' => true];
+        },
+        'lan_discover' => static function () use ($identity, $label, $osEnv, $boundDiscoveryPort, $boundTcpPort): array {
+            try {
+                $peers = LanPairingService::discoverPeers($identity, $label, $osEnv, $boundDiscoveryPort, 1.8, [], $boundTcpPort);
+
+                return ['ok' => true, 'peers' => $peers];
+            } catch (Throwable $e) {
+                return ['ok' => false, 'peers' => [], 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
+            }
+        },
+        'lan_pair_join' => static function (string $host, string $pin, int $discPort, ?string $expectedPeerId) use ($identity, $state, $label, $osEnv, $boundTcpPort): array {
+            try {
+                $res = LanPairingService::pairWithHost(
+                    identity: $identity,
+                    state: $state,
+                    localLabel: $label,
+                    localOsEnv: $osEnv,
+                    targetHost: $host,
+                    discoveryPort: $discPort,
+                    pin: $pin,
+                    expectedHostPeerId: $expectedPeerId,
+                    localServicePort: $boundTcpPort,
+                    timeoutSeconds: 3.0,
+                );
+
+                return [
+                    'ok' => true,
+                    'peer_id' => $res['peer']->peerId,
+                    'label' => $res['peer']->label,
+                    'endpoint' => $res['endpoint'],
+                ];
+            } catch (Throwable $e) {
+                return ['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
+            }
+        },
+        'create_android_invite' => static function (string $endpoint, string $customLabel) use ($state, $identity, $label): array {
+            try {
+                $bundle = $state->createAndroidInviteBundle($identity, $customLabel !== '' ? $customLabel : $label, $endpoint);
+
+                return ['ok' => true, 'bundle' => $bundle];
+            } catch (Throwable $e) {
+                return ['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
+            }
+        },
+        'accept_pairing_json' => static function (string $json, ?string $lbl, ?string $ep) use ($state): array {
+            try {
+                $accepted = $state->acceptPairingOffer($json, $ep, $lbl);
+
+                return [
+                    'ok' => true,
+                    'peer_id' => $accepted['peer']->peerId,
+                    'label' => $accepted['peer']->label,
+                    'endpoint' => $accepted['endpoint'],
+                ];
+            } catch (Throwable $e) {
+                return ['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
+            }
+        },
+        'update_peer_notice' => static function () use ($state, $trustStore): array {
+            $state->syncTrustStoreInto($trustStore);
+
+            return ['ok' => true];
+        },
+        'probe_mesh' => static function () use ($state, $identity, $trustStore, $loop): \React\Promise\PromiseInterface {
+            $state->syncTrustStoreInto($trustStore);
+            $endpoints = $state->loadPeerEndpoints();
+            $results = [];
+            $promises = [];
+            foreach ($trustStore->all() as $peer) {
+                if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+                    continue;
+                }
+                $ep = $endpoints[$peer->peerId];
+                $client = new TcpTransportClient('tcp://' . $ep, $identity, $trustStore, 3.5, $loop);
+                $startNs = hrtime(true);
+                $promises[] = $client->sendFrame(new Frame(['op' => 'capabilities']))->then(
+                    static function (Frame $reply) use (&$results, $peer, $startNs): void {
+                        $rttMs = round((hrtime(true) - $startNs) / 1_000_000.0, 2);
+                        $rawProfile = is_array($reply->header['profile'] ?? null) ? $reply->header['profile'] : [];
+                        $results[$peer->peerId] = [
+                            'peer_id' => $peer->peerId,
+                            'label' => $peer->label,
+                            'reachable' => true,
+                            'rtt_ms' => $rttMs,
+                            'profile' => $rawProfile,
+                            'provenance' => Provenance::Measured->value,
+                        ];
+                    },
+                    static function (Throwable $e) use (&$results, $peer): void {
+                        $results[$peer->peerId] = [
+                            'peer_id' => $peer->peerId,
+                            'label' => $peer->label,
+                            'reachable' => false,
+                            'rtt_ms' => null,
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                            'provenance' => Provenance::Measured->value,
+                        ];
+                    },
+                );
+            }
+
+            return \React\Promise\all($promises)->then(static function () use (&$results): array {
+                $reachable = count(array_filter($results, static fn (array $r): bool => $r['reachable']));
+
+                return [
+                    'ok' => true,
+                    'reachable_count' => $reachable,
+                    'peers' => array_values($results),
+                    'provenance' => Provenance::Measured->value,
+                ];
+            });
+        },
+        'mesh_update' => static function () use ($state, $identity, $trustStore, $loop): \React\Promise\PromiseInterface {
+            $state->syncTrustStoreInto($trustStore);
+            $endpoints = $state->loadPeerEndpoints();
+            $results = [];
+            $promises = [];
+            foreach ($trustStore->all() as $peer) {
+                if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+                    continue;
+                }
+                $ep = $endpoints[$peer->peerId];
+                $client = new TcpTransportClient('tcp://' . $ep, $identity, $trustStore, 4.0, $loop);
+                $promises[] = $client->sendFrame(new Frame(['op' => 'trigger_update']))->then(
+                    static function (Frame $reply) use (&$results, $peer): void {
+                        $results[$peer->peerId] = [
+                            'peer_id' => $peer->peerId,
+                            'label' => $peer->label,
+                            'reachable' => true,
+                            'action' => (string) ($reply->header['action'] ?? 'ok'),
+                            'latest_version' => $reply->header['latest_version'] ?? null,
+                            'status' => $reply->header['status'] ?? null,
+                            'error' => null,
+                        ];
+                    },
+                    static function (Throwable $e) use (&$results, $peer): void {
+                        $results[$peer->peerId] = [
+                            'peer_id' => $peer->peerId,
+                            'label' => $peer->label,
+                            'reachable' => false,
+                            'action' => 'error',
+                            'latest_version' => null,
+                            'status' => 'unreachable',
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                        ];
+                    },
+                );
+            }
+
+            return \React\Promise\all($promises)->then(static function () use (&$results): array {
+                $reachable = count(array_filter($results, static fn (array $r): bool => $r['reachable']));
+
+                return [
+                    'ok' => true,
+                    'reachable_count' => $reachable,
+                    'peers' => array_values($results),
+                    'provenance' => Provenance::Measured->value,
+                ];
+            });
+        },
+        'delegate_test' => static function (array $params) use ($state, $identity, $trustStore, $serveNode, $loop): \React\Promise\PromiseInterface {
+            $state->syncTrustStoreInto($trustStore);
+            $reqOs = [];
+            foreach (splitCsv((string) ($params['require_os'] ?? '')) as $rawOs) {
+                $parsed = OsEnvironment::tryFrom(strtolower($rawOs));
+                if ($parsed !== null) {
+                    $reqOs[] = $parsed;
+                }
+            }
+            $reqKinds = [];
+            foreach (splitCsv((string) ($params['require_kind'] ?? '')) as $rawKind) {
+                $parsed = DeviceKind::tryFrom(strtolower($rawKind));
+                if ($parsed !== null) {
+                    $reqKinds[] = $parsed;
+                }
+            }
+            $req = new CapabilityRequirement(
+                requiredVendors: splitCsv((string) ($params['require_vendor'] ?? '')),
+                requiredDeviceKinds: $reqKinds,
+                requiredFeatures: splitCsv((string) ($params['require_feature'] ?? '')),
+                requiredAnyFeatures: splitCsv((string) ($params['require_any_feature'] ?? '')),
+                requiredOsEnvs: $reqOs,
+                allowDegradedLocalFallback: (bool) ($params['allow_degraded'] ?? false),
+            );
+            $spec = new WorkloadSpec(id: 'desktop.delegate_test', capabilityRequirement: $req);
+            $payload = (string) ($params['payload'] ?? 'hello-rigmesh');
+            $endpoints = $state->loadPeerEndpoints();
+            $probes = [];
+            foreach ($trustStore->all() as $peer) {
+                if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+                    continue;
+                }
+                $client = new TcpTransportClient('tcp://' . $endpoints[$peer->peerId], $identity, $trustStore, 3.5, $loop);
+                $startNs = hrtime(true);
+                $probes[] = $client->sendFrame(new Frame(['op' => 'capabilities']))->then(
+                    static function (Frame $reply) use ($serveNode, $client, $peer, $startNs): void {
+                        $rawProfile = $reply->header['profile'] ?? null;
+                        if (!is_array($rawProfile)) {
+                            return;
+                        }
+                        $rttMs = round((hrtime(true) - $startNs) / 1_000_000.0, 2);
+                        $p = NodeCapabilityProfile::fromArray($rawProfile);
+                        $serveNode->peerDirectory->registerPeer(new NodeCapabilityProfile(
+                            peerId: $peer->peerId,
+                            label: $p->label !== '' ? $p->label : $peer->label,
+                            osEnv: $p->osEnv,
+                            devices: $p->devices,
+                            features: $p->features,
+                            offeredScopes: $p->offeredScopes,
+                            healthy: $p->healthy,
+                            isLocal: false,
+                            estimatedRttMs: $rttMs,
+                            availableRamBytes: $p->availableRamBytes,
+                            provenance: Provenance::Measured,
+                        ), $client);
+                    },
+                    static function (Throwable $_): void {
+                    },
+                );
+            }
+
+            return \React\Promise\all($probes)->then(
+                static fn (): \React\Promise\PromiseInterface => $serveNode->delegateWorkload(
+                    $spec,
+                    $payload,
+                    static fn (string $p): string => "local({$identity->peerId}):" . $p,
+                ),
+            );
+        },
+        'verify_encoders' => static function () use ($osEnv, $state, $serveNode, &$verifiedFeatures): array {
+            $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
+            $benchmarks = is_array($bench['benchmarks'] ?? null) ? $bench['benchmarks'] : [];
+            $verified = [];
+            foreach ($benchmarks as $enc => $entry) {
+                if (is_string($enc) && $enc !== '' && is_array($entry) && ($entry['passed'] ?? false) === true) {
+                    $verified[] = $enc;
+                    $serveNode->addLocalFeature($enc);
+                }
+            }
+            $verifiedFeatures = $verified;
+            $state->saveVerifiedFeatures($verifiedFeatures);
+
+            return [
+                'ok' => true,
+                'verified_encoders' => $verified,
+                'benchmarks' => $benchmarks,
+            ];
+        },
+        'check_updates' => static function (bool $force) use ($updateWatcher, &$activeStreamSessions, $viewerBridge): array {
+            $busy = $activeStreamSessions !== [] || $viewerBridge->isConnected();
+
+            return ['ok' => true, ...$updateWatcher->check(force: $force, isBusy: $busy)];
+        },
+        'apply_local_update' => static function () use ($triggerUpdateRestart, $updateWatcher, $componentVersions, $loop): array {
+            $pending = $updateWatcher->pendingUpdate() ?? [
+                'repository' => 'Valgorithms/rigmesh',
+                'current_version' => $componentVersions['Valgorithms/rigmesh'],
+                'latest_version' => null,
+                'tag_name' => null,
+            ];
+            $loop->addTimer(0.25, static function () use ($triggerUpdateRestart, $pending): void {
+                $triggerUpdateRestart($pending, 'manual_desktop_update');
+            });
+
+            return ['ok' => true];
+        },
+        'shutdown_app' => static function () use ($shutdownRuntime, $loop): void {
+            $loop->addTimer(0.2, static function () use ($shutdownRuntime): void {
+                $shutdownRuntime(0, 'User requested shutdown.');
+            });
+        },
+    ];
+
+    $desktopBridge = new \Valgorithms\Rigmesh\DesktopAppBridge(
+        identity: $identity,
+        trustStore: $trustStore,
+        state: $state,
+        viewer: $viewerBridge,
+        loop: $loop,
+        appVersion: $componentVersions['Valgorithms/rigmesh'],
+        localLabel: $label,
+        osEnv: $osEnv,
+        callbacks: $callbacks,
+        sessionToken: $uiToken !== '' ? $uiToken : null,
+    );
+
+    try {
+        $uiInfo = $desktopBridge->start($uiPort);
+    } catch (Throwable) {
+        $uiInfo = $desktopBridge->start(0);
+    }
+
+    $state->saveDesktopSession([
+        'pid' => getmypid(),
+        'host' => $uiInfo['host'],
+        'port' => $uiInfo['port'],
+        'token' => $uiInfo['token'],
+        'url' => $uiInfo['url'],
+        'version' => $componentVersions['Valgorithms/rigmesh'],
+        'started_at_unix' => time(),
+    ]);
+    $desktopBridge->pushLog('info', "Rigmesh Desktop v{$componentVersions['Valgorithms/rigmesh']} ready ({$injector->modeLabel()}).");
+    if ($hostError !== null) {
+        $desktopBridge->pushLog('warn', 'Host listener note: ' . $hostError);
+    }
+
+    $lastPeerCount = count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked));
+    $loop->addPeriodicTimer(1.0, static function () use (
+        $state,
+        $trustStore,
+        $servePolicy,
+        &$lanPairing,
+        &$activeStreamSessions,
+        &$liveVideoStreamer,
+        $viewerBridge,
+        $updateWatcher,
+        $triggerUpdateRestart,
+        &$desktopBridge,
+        &$lastPeerCount,
+        $loop,
+    ): void {
+        $state->syncTrustStoreInto($trustStore);
+        $lanPairing?->syncPairingWindowFromDisk();
+        $peerCount = count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked));
+        if ($peerCount !== $lastPeerCount) {
+            $lastPeerCount = $peerCount;
+            $desktopBridge?->broadcastDesktopStatus();
+        }
+
+        if ($activeStreamSessions !== []) {
+            $now = time();
+            foreach ($activeStreamSessions as $sid => $meta) {
+                $peer = $trustStore->get($meta['peer_id']);
+                $invalid = $servePolicy->isEmergencyStopped()
+                    || $peer === null
+                    || $peer->revoked
+                    || $peer->isExpired($now)
+                    || ($now - $meta['last_seen_unix']) > 30;
+                if ($invalid) {
+                    unset($activeStreamSessions[$sid]);
+                }
+            }
+            if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
+                $liveVideoStreamer->stop();
+            }
+        }
+        if ($activeStreamSessions === [] && !$viewerBridge->isConnected() && $updateWatcher->hasPendingUpdate()) {
+            $pending = $updateWatcher->pendingUpdate() ?? [];
+            $loop->addTimer(1.0, static function () use ($triggerUpdateRestart, $pending): void {
+                $triggerUpdateRestart($pending, 'pending_after_idle');
+            });
+        }
+    });
+
+    if ($autoUpdateInterval > 0) {
+        $pollSeconds = max(30, min(60, $autoUpdateInterval));
+        $loop->addPeriodicTimer($pollSeconds, static function () use ($updateWatcher, &$activeStreamSessions, $viewerBridge, $triggerUpdateRestart): void {
+            $busy = $activeStreamSessions !== [] || $viewerBridge->isConnected();
+            $res = $updateWatcher->check(force: false, isBusy: $busy);
+            if ($res['should_restart']) {
+                $triggerUpdateRestart($res, 'periodic_github_release');
+            }
+        });
+    }
+
+    $serveNode->signals->onShutdown(static function () use ($shutdownRuntime): void {
+        $shutdownRuntime(0, 'Signal received; shutting down.');
+    });
+    $serveNode->signals->attach($loop);
+
+    echo json_encode([
+        'schema' => 'rigmesh.desktop.ready.v1',
+        'url' => $uiInfo['url'],
+        'host' => $uiInfo['host'],
+        'port' => $uiInfo['port'],
+        'token' => $uiInfo['token'],
+        'peer_id' => $identity->peerId,
+        'label' => $label,
+        'version' => $componentVersions['Valgorithms/rigmesh'],
+        'host_listening' => $hostListening,
+        'host_error' => $hostError,
+        'hid_mode' => $injector->modeLabel(),
+    ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    fflush(STDOUT);
+
+    try {
+        $loop->run();
+    } finally {
+        $state->clearDesktopSession();
+    }
+    exit($exitCode);
 }
 
 if ($cmd === 'serve-relay') {
