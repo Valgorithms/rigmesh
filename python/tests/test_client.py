@@ -137,6 +137,60 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_ram_pool_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(6)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            mem: dict[str, bytearray] = {}
+            for _ in range(5):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    payload = conn.recv(p_len) if p_len else b""
+                    op = hdr.get("op")
+                    out_p = b""
+                    if op == "ram-region-create":
+                        mem[hdr["region_id"]] = bytearray(hdr["size_bytes"])
+                        out_h = {"ok": True, "region": {"region_id": hdr["region_id"], "size_bytes": hdr["size_bytes"]}}
+                    elif op == "ram-write":
+                        off = hdr["offset"]
+                        mem[hdr["region_id"]][off:off + len(payload)] = payload
+                        out_h = {"ok": True, "bytes_written": len(payload)}
+                    elif op == "ram-read":
+                        off = hdr["offset"]
+                        ln = hdr["length"]
+                        out_p = bytes(mem[hdr["region_id"]][off:off + ln])
+                        out_h = {"ok": True, "length": len(out_p)}
+                    elif op == "ram-pool":
+                        out_h = {"ok": True, "pool": {"available": True, "region_count": len(mem)}}
+                    elif op == "ram-region-destroy":
+                        out_h = {"ok": True, "destroyed": mem.pop(hdr["region_id"], None) is not None}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), len(out_p)) + hdr_raw + out_p)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            self.assertEqual(c.ram_region_create("r0", 4096)["region"]["size_bytes"], 4096)
+            self.assertEqual(c.ram_write("r0", 128, b"ram-data")["bytes_written"], 8)
+            self.assertEqual(c.ram_read("r0", 128, 8).payload, b"ram-data")
+            self.assertEqual(c.ram_pool()["pool"]["region_count"], 1)
+            self.assertTrue(c.ram_region_destroy("r0")["destroyed"])
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

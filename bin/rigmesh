@@ -61,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.2.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.3.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -75,6 +75,7 @@ foreach ([
     'rigmesh-vgpu',
     'rigmesh-android',
     'rigmesh-storage',
+    'rigmesh-ram',
 ] as $component) {
     $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
 }
@@ -150,6 +151,7 @@ $promise = match ($cmd) {
         'shares' => array_map(static fn ($d): array => $d->toArray(), $node->storageShares()),
     ]),
     'storage-pool' => React\Promise\resolve($node->storagePoolDescriptor()?->toArray() ?? ['available' => false]),
+    'ram-pool' => React\Promise\resolve($node->ramPoolDescriptor()?->toArray() ?? ['available' => false]),
     'vgpu-switch' => (static function () use ($pool, $node, $argv): React\Promise\PromiseInterface {
         $target = $argv[2] ?? 'local:cpu.0';
         $reason = $argv[3] ?? 'cli_switch';
