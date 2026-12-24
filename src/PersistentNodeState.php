@@ -499,7 +499,7 @@ final class PersistentNodeState
             'default_width' => max(160, min(3840, (int) ($data['default_width'] ?? $defaults['default_width']))),
             'default_height' => max(120, min(2160, (int) ($data['default_height'] ?? $defaults['default_height']))),
             'default_fps' => max(15, min(120, (int) ($data['default_fps'] ?? $defaults['default_fps']))),
-            'default_bitrate_kbps' => max(500, min(25_000, (int) ($data['default_bitrate_kbps'] ?? $defaults['default_bitrate_kbps']))),
+            'default_bitrate_kbps' => max(500, min(50_000, (int) ($data['default_bitrate_kbps'] ?? $defaults['default_bitrate_kbps']))),
         ];
     }
 
@@ -522,7 +522,7 @@ final class PersistentNodeState
                 ? max(15, min(120, (int) $prefs['default_fps']))
                 : $current['default_fps'],
             'default_bitrate_kbps' => array_key_exists('default_bitrate_kbps', $prefs)
-                ? max(500, min(25_000, (int) $prefs['default_bitrate_kbps']))
+                ? max(500, min(50_000, (int) $prefs['default_bitrate_kbps']))
                 : $current['default_bitrate_kbps'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);

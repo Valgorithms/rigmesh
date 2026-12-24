@@ -190,6 +190,21 @@ function findHidBridgeBinary(string $root): ?string
     return null;
 }
 
+function findStreamHostBinary(string $root): ?string
+{
+    foreach ([
+        $root . '/components/rigmesh-stream/native/stream_host/build/Release/rigmesh_stream_host.exe',
+        $root . '/components/rigmesh-stream/native/stream_host/build/rigmesh_stream_host.exe',
+        $root . '/components/rigmesh-stream/native/stream_host/build/rigmesh_stream_host',
+    ] as $candidate) {
+        if (is_file($candidate)) {
+            return $candidate;
+        }
+    }
+
+    return null;
+}
+
 // Extract global --state-dir before subcommand parsing.
 $stateDirOverride = null;
 $filteredArgv = [];
@@ -633,7 +648,7 @@ if ($cmd === 'serve') {
     $captureSourceArg = strtolower(trim($opts['values']['capture-source'] ?? 'auto'));
     $requestedEncoder = strtolower(trim($opts['values']['stream-encoder'] ?? 'auto'));
     $streamFps = max(5, min(120, (int) ($opts['values']['stream-fps'] ?? 30)));
-    $streamBitrate = max(500, min(25_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
+    $streamBitrate = max(500, min(50_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
     $streamWidth = max(160, (int) ($opts['values']['stream-width'] ?? 1280));
     $streamHeight = max(120, (int) ($opts['values']['stream-height'] ?? 720));
     $noAutoUpdate = isset($opts['flags']['no-auto-update']);
@@ -656,13 +671,15 @@ if ($cmd === 'serve') {
         $state->saveVerifiedFeatures($verifiedFeatures);
     }
 
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
+    $streamHostBin = findStreamHostBinary($root);
+    $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+    $ffmpegFilters = $ffmpegAvailable ? NativeCaptureProbe::probeFfmpegFilters() : [];
     if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
-        $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
-        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters, $streamHostBin);
     } else {
         $captureSource = $captureSourceArg;
     }
-    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
 
     $hidBin = findHidBridgeBinary($root);
     if ($hidBin !== null) {
@@ -683,6 +700,7 @@ if ($cmd === 'serve') {
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
         ],
+        maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
     );
@@ -739,7 +757,7 @@ if ($cmd === 'serve') {
                 foreach ($activeStreamSessions as $meta) {
                     $tok = $meta['udp_token'] ?? null;
                     if (is_string($tok) && strlen($tok) === 16) {
-                        $tokens[bin2hex($tok)] = $tok;
+                        $tokens[$tok] = $tok;
                     }
                 }
                 $targetTokens = $tokens !== [] ? array_values($tokens) : $udpServer->activeSessionTokens();
@@ -762,11 +780,11 @@ if ($cmd === 'serve') {
                 }
                 $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
-                    foreach ($fragments as $frag) {
-                        $udpServer->sendDatagram($token, $frag);
-                    }
+                    $udpServer->sendDatagrams($token, $fragments);
                 }
             },
+            nativeHostBin: $streamHostBin,
+            ffmpegFilters: $ffmpegFilters,
         );
     }
 
@@ -779,6 +797,12 @@ if ($cmd === 'serve') {
         $hidVer = trim((string) file_get_contents($hidBin . '.version'));
         if ($hidVer !== '') {
             $watchedRepos['Valgorithms/rigmesh-peripherals'] = $hidVer;
+        }
+    }
+    if ($streamHostBin !== null && is_file($streamHostBin . '.version')) {
+        $streamHostVer = trim((string) file_get_contents($streamHostBin . '.version'));
+        if ($streamHostVer !== '') {
+            $watchedRepos['Valgorithms/rigmesh-stream'] = $streamHostVer;
         }
     }
     $updateWatcher = new \Valgorithms\Rigmesh\ReleaseUpdateWatcher(
@@ -1063,9 +1087,17 @@ if ($cmd === 'serve') {
                             ];
                         }
                         $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
-                        if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1)) {
-                            $liveVideoStreamer->setDrawMouse($effDrawMouse);
-                            $liveVideoStreamer->restart($effectiveProfile);
+                        if ($liveVideoStreamer !== null) {
+                            $onlyMouseChanged = $liveVideoStreamer->isHealthy()
+                                && $liveVideoStreamer->isNativeHost()
+                                && $liveVideoStreamer->profileMatches($effectiveProfile)
+                                && $liveVideoStreamer->drawMouse() !== $effDrawMouse;
+                            if ($onlyMouseChanged) {
+                                $liveVideoStreamer->setDrawMouseLive($effDrawMouse);
+                            } elseif (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1) {
+                                $liveVideoStreamer->setDrawMouse($effDrawMouse);
+                                $liveVideoStreamer->restart($effectiveProfile);
+                            }
                         }
                     }
 
@@ -1077,14 +1109,26 @@ if ($cmd === 'serve') {
                     $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
                     if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                         $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                        $newBr = (int) ($reply->header['session']['profile']['bitrate_kbps'] ?? 0);
+                        $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
+                        if ($newBr >= 500 && $storedProf instanceof StreamProfile && $newBr !== $storedProf->bitrateKbps) {
+                            $activeStreamSessions[$sid]['profile'] = $storedProf->withBitrateKbps($newBr);
+                            if ($liveVideoStreamer !== null && $liveVideoStreamer->isHealthy() && $liveVideoStreamer->isNativeHost()) {
+                                $liveVideoStreamer->updateBitrate($newBr);
+                            }
+                        }
                     }
                 } elseif ($op === 'stream_request_idr') {
                     $sid = (string) ($frame->header['session_id'] ?? '');
                     if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                         $activeStreamSessions[$sid]['last_seen_unix'] = time();
                         $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
-                        if ($liveVideoStreamer !== null && !$liveVideoStreamer->isHealthy() && $storedProf instanceof StreamProfile) {
-                            $liveVideoStreamer->restart($storedProf);
+                        if ($liveVideoStreamer !== null) {
+                            if ($liveVideoStreamer->isHealthy()) {
+                                $liveVideoStreamer->requestIdr();
+                            } elseif ($storedProf instanceof StreamProfile) {
+                                $liveVideoStreamer->restart($storedProf);
+                            }
                         }
                     }
                 } elseif ($op === 'stream_close') {
@@ -1539,7 +1583,7 @@ if ($cmd === 'desktop') {
     $streamWidth = isset($opts['values']['stream-width']) ? max(160, (int) $opts['values']['stream-width']) : $desktopPrefs['default_width'];
     $streamHeight = isset($opts['values']['stream-height']) ? max(120, (int) $opts['values']['stream-height']) : $desktopPrefs['default_height'];
     $streamFps = isset($opts['values']['stream-fps']) ? max(15, min(120, (int) $opts['values']['stream-fps'])) : $desktopPrefs['default_fps'];
-    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(25_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
+    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(50_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
 
     if ($verifyEncodersOnBoot) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -1554,13 +1598,15 @@ if ($cmd === 'desktop') {
         $state->saveVerifiedFeatures($verifiedFeatures);
     }
 
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
+    $streamHostBin = findStreamHostBinary($root);
     $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+    $ffmpegFilters = $ffmpegAvailable ? NativeCaptureProbe::probeFfmpegFilters() : [];
     if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
-        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters, $streamHostBin);
     } else {
         $captureSource = $captureSourceArg;
     }
-    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
 
     $hidBin = findHidBridgeBinary($root);
     $injector = new \Valgorithms\Rigmesh\SwitchableInputInjector($hidBin, liveMode: $liveHid);
@@ -1575,6 +1621,7 @@ if ($cmd === 'desktop') {
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
         ],
+        maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
     );
@@ -1635,6 +1682,8 @@ if ($cmd === 'desktop') {
         &$activeStreamSessions,
         &$liveVideoStreamer,
         &$desktopBridge,
+        $streamHostBin,
+        &$ffmpegFilters,
     ): void {
         if ($liveVideoStreamer !== null) {
             $liveVideoStreamer->stop();
@@ -1658,7 +1707,7 @@ if ($cmd === 'desktop') {
                 foreach ($activeStreamSessions as $meta) {
                     $tok = $meta['udp_token'] ?? null;
                     if (is_string($tok) && strlen($tok) === 16) {
-                        $tokens[bin2hex($tok)] = $tok;
+                        $tokens[$tok] = $tok;
                     }
                 }
                 $targetTokens = $tokens !== [] ? array_values($tokens) : $udpServer->activeSessionTokens();
@@ -1681,14 +1730,14 @@ if ($cmd === 'desktop') {
                 }
                 $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
-                    foreach ($fragments as $frag) {
-                        $udpServer->sendDatagram($token, $frag);
-                    }
+                    $udpServer->sendDatagrams($token, $fragments);
                 }
             },
             onLog: static function (string $msg) use (&$desktopBridge): void {
                 $desktopBridge?->pushLog('warn', $msg);
             },
+            nativeHostBin: $streamHostBin,
+            ffmpegFilters: $ffmpegFilters,
         );
     };
     $rebuildLiveVideoStreamer();
@@ -1715,6 +1764,12 @@ if ($cmd === 'desktop') {
         $hidVer = trim((string) file_get_contents($hidBin . '.version'));
         if ($hidVer !== '') {
             $watchedRepos['Valgorithms/rigmesh-peripherals'] = $hidVer;
+        }
+    }
+    if ($streamHostBin !== null && is_file($streamHostBin . '.version')) {
+        $streamHostVer = trim((string) file_get_contents($streamHostBin . '.version'));
+        if ($streamHostVer !== '') {
+            $watchedRepos['Valgorithms/rigmesh-stream'] = $streamHostVer;
         }
     }
     $updateWatcher = new \Valgorithms\Rigmesh\ReleaseUpdateWatcher(
@@ -1943,9 +1998,17 @@ if ($cmd === 'desktop') {
                                 ];
                             }
                             $effDrawMouse = ($frame->header['draw_mouse'] ?? true) !== false;
-                            if ($liveVideoStreamer !== null && (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1)) {
-                                $liveVideoStreamer->setDrawMouse($effDrawMouse);
-                                $liveVideoStreamer->restart($effectiveProfile);
+                            if ($liveVideoStreamer !== null) {
+                                $onlyMouseChanged = $liveVideoStreamer->isHealthy()
+                                    && $liveVideoStreamer->isNativeHost()
+                                    && $liveVideoStreamer->profileMatches($effectiveProfile)
+                                    && $liveVideoStreamer->drawMouse() !== $effDrawMouse;
+                                if ($onlyMouseChanged) {
+                                    $liveVideoStreamer->setDrawMouseLive($effDrawMouse);
+                                } elseif (!$liveVideoStreamer->isHealthy() || !$liveVideoStreamer->profileMatches($effectiveProfile, $effDrawMouse) || count($activeStreamSessions) === 1) {
+                                    $liveVideoStreamer->setDrawMouse($effDrawMouse);
+                                    $liveVideoStreamer->restart($effectiveProfile);
+                                }
                             }
                             $desktopBridge?->pushLog('info', "Streaming {$effWidth}x{$effHeight} @ {$effFps} fps ({$effBitrate} kbps) to peer");
                             $desktopBridge?->broadcastDesktopStatus();
@@ -1959,14 +2022,26 @@ if ($cmd === 'desktop') {
                         $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
                         if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                             $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                            $newBr = (int) ($reply->header['session']['profile']['bitrate_kbps'] ?? 0);
+                            $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
+                            if ($newBr >= 500 && $storedProf instanceof StreamProfile && $newBr !== $storedProf->bitrateKbps) {
+                                $activeStreamSessions[$sid]['profile'] = $storedProf->withBitrateKbps($newBr);
+                                if ($liveVideoStreamer !== null && $liveVideoStreamer->isHealthy() && $liveVideoStreamer->isNativeHost()) {
+                                    $liveVideoStreamer->updateBitrate($newBr);
+                                }
+                            }
                         }
                     } elseif ($op === 'stream_request_idr') {
                         $sid = (string) ($frame->header['session_id'] ?? '');
                         if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
                             $activeStreamSessions[$sid]['last_seen_unix'] = time();
                             $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
-                            if ($liveVideoStreamer !== null && !$liveVideoStreamer->isHealthy() && $storedProf instanceof StreamProfile) {
-                                $liveVideoStreamer->restart($storedProf);
+                            if ($liveVideoStreamer !== null) {
+                                if ($liveVideoStreamer->isHealthy()) {
+                                    $liveVideoStreamer->requestIdr();
+                                } elseif ($storedProf instanceof StreamProfile) {
+                                    $liveVideoStreamer->restart($storedProf);
+                                }
                             }
                         }
                     } elseif ($op === 'stream_close') {

@@ -611,6 +611,40 @@ final class ViewerWebBridgeTest extends TestCase
         self::assertFalse(ViewerWebBridge::isPrivateLanHost('example.com'));
     }
 
+    public function testDecodeBinaryControlMessageAndCoalescing(): void
+    {
+        $abs1 = ViewerWebBridge::decodeBinaryControlMessage(pack('Cnn', 0x10, 1000, 2000));
+        $abs2 = ViewerWebBridge::decodeBinaryControlMessage(pack('Cnn', 0x10, 4000, 5000));
+        $rel1 = ViewerWebBridge::decodeBinaryControlMessage(pack('Cnn', 0x11, 65531, 10)); // -5, +10
+        $rel2 = ViewerWebBridge::decodeBinaryControlMessage(pack('Cnn', 0x11, 12, 65526)); // +12, -10
+        $btn = ViewerWebBridge::decodeBinaryControlMessage(pack('CCC', 0x12, 1, 1));
+        $wheel = ViewerWebBridge::decodeBinaryControlMessage(pack('CCC', 0x13, 255, 1)); // -1, +1
+        $key = ViewerWebBridge::decodeBinaryControlMessage(pack('CCC', 0x14, 0x04, 1));
+
+        self::assertSame(['type' => 'mouse_abs', 'x' => 1000, 'y' => 2000], $abs1);
+        self::assertSame(['type' => 'mouse_rel', 'dx' => -5, 'dy' => 10], $rel1);
+        self::assertSame(['type' => 'mouse_rel', 'dx' => 12, 'dy' => -10], $rel2);
+        self::assertSame(['type' => 'mouse_btn', 'code' => 1, 'pressed' => true], $btn);
+        self::assertSame(['type' => 'mouse_wheel', 'wx' => -1, 'wy' => 1], $wheel);
+        self::assertSame(['type' => 'key', 'code' => 0x04, 'pressed' => true], $key);
+        self::assertNull(ViewerWebBridge::decodeBinaryControlMessage("\x10\x01"));
+        self::assertNull(ViewerWebBridge::decodeBinaryControlMessage("\x99\x00\x00"));
+
+        $mixed = ViewerWebBridge::coalesceControlMessages([
+            $abs1,
+            $abs2,
+            $btn,
+            $rel1,
+            $rel2,
+            $key,
+        ]);
+        self::assertCount(4, $mixed);
+        self::assertSame($abs2, $mixed[0]);
+        self::assertSame($btn, $mixed[1]);
+        self::assertSame(['type' => 'mouse_rel', 'dx' => 7, 'dy' => 0], $mixed[2]);
+        self::assertSame($key, $mixed[3]);
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";
@@ -649,5 +683,28 @@ final class ViewerWebBridgeTest extends TestCase
             }
         }
         @rmdir($dir);
+    }
+
+    public function testPackAudioMessageHeaderAndPayload(): void
+    {
+        $payload = str_repeat("\x5A", 488);
+        $frame = new EncodedFrame(
+            track: MediaTrack::Audio,
+            frameId: 77,
+            ptsUs: 123_456,
+            isKeyframe: true,
+            codec: 'ima-adpcm',
+            payload: $payload,
+            width: 0,
+            height: 0,
+        );
+        $packed = ViewerWebBridge::packAudioMessage($frame);
+        self::assertSame(14 + 488, strlen($packed));
+        self::assertSame(0x02, ord($packed[0]));
+        self::assertSame(0x00, ord($packed[1]));
+        $hdr = unpack('Nid/Jpts', $packed, 2);
+        self::assertSame(77, $hdr['id']);
+        self::assertSame(123_456, $hdr['pts']);
+        self::assertSame($payload, substr($packed, 14));
     }
 }

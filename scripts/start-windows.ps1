@@ -148,11 +148,21 @@ if ($LiveHid) {
     $cliArgs += '--live-hid'
 }
 
+$jitArgs = @()
+try {
+    $probeOut = (& $phpExe -d 'opcache.enable_cli=1' -d 'opcache.jit=tracing' -d 'opcache.jit_buffer_size=64M' -r 'echo 1;' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and ([string]$probeOut).Trim() -eq '1') {
+        $jitArgs = @('-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M')
+    }
+} catch {
+}
+$allArgs = $jitArgs + $cliArgs
+
 Push-Location $RepoRoot
 try {
     while ($true) {
-        Write-Host "Starting Rigmesh node '$effectiveLabel' on $Listen (LAN discovery UDP $DiscoveryPort, auto-update ${effectiveUpdateInterval}s)..."
-        & $phpExe @cliArgs
+        Write-Host "Starting Rigmesh node '$effectiveLabel' on $Listen (LAN discovery UDP $DiscoveryPort, auto-update ${effectiveUpdateInterval}s, jit=$($jitArgs.Count -gt 0))..."
+        & $phpExe @allArgs
         $serveExit = $LASTEXITCODE
 
         if ($serveExit -eq 75 -and -not $NoAutoUpdate) {

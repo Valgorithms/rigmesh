@@ -82,7 +82,7 @@ final class LiveVideoStreamerTest extends TestCase
         $x264ParamsIdx = array_search('-x264-params', $x264Cmd, true);
         self::assertIsInt($x264ParamsIdx);
         self::assertSame(
-            'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1',
+            'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1:ref=1',
             $x264Cmd[$x264ParamsIdx + 1] ?? null,
         );
         $bufIdx = array_search('-bufsize', $x264Cmd, true);
@@ -134,6 +134,35 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertStringContainsString('ddagrab=framerate=60:draw_mouse=0,', (string) ($ddaNoMouseCmd[array_search('-filter_complex', $ddaNoMouseCmd, true) + 1] ?? ''));
         $gdiNoMouseCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab', drawMouse: false);
         self::assertSame('0', $gdiNoMouseCmd[array_search('-draw_mouse', $gdiNoMouseCmd, true) + 1] ?? null);
+
+        // Wave-2 low-latency encoder flags
+        self::assertSame('0', $nvencCmd[array_search('-delay', $nvencCmd, true) + 1] ?? null);
+        self::assertSame('1', $nvencCmd[array_search('-dpb_size', $nvencCmd, true) + 1] ?? null);
+        self::assertSame('disabled', $nvencCmd[array_search('-multipass', $nvencCmd, true) + 1] ?? null);
+        self::assertStringContainsString(':ref=1', (string) ($x264Cmd[array_search('-x264-params', $x264Cmd, true) + 1] ?? ''));
+        $qsvCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_qsv', 'gdigrab');
+        self::assertSame('0', $qsvCmd[array_search('-look_ahead', $qsvCmd, true) + 1] ?? null);
+        self::assertSame('1', $qsvCmd[array_search('-forced_idr', $qsvCmd, true) + 1] ?? null);
+        $amfCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_amf', 'gdigrab');
+        self::assertSame('idr', $amfCmd[array_search('-header_insertion_mode', $amfCmd, true) + 1] ?? null);
+        $vaapiCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::LinuxNative, 'h264_vaapi', 'x11grab');
+        self::assertSame('1', $vaapiCmd[array_search('-async_depth', $vaapiCmd, true) + 1] ?? null);
+
+        // Zero-copy ddagrab-cuda resolution and command generation
+        LiveVideoStreamer::resetZeroCopyCache();
+        self::assertSame(
+            LiveVideoStreamer::CAPTURE_DDAGRAB_CUDA,
+            LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true, 'h264_nvenc', ['ddagrab', 'hwmap', 'scale_cuda']),
+        );
+        self::assertSame(
+            'ddagrab',
+            LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true, 'h264_amf', ['ddagrab', 'hwmap', 'scale_cuda']),
+        );
+        $cudaCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $ddaProfile, OsEnvironment::Windows, 'h264_nvenc', LiveVideoStreamer::CAPTURE_DDAGRAB_CUDA, drawMouse: false);
+        $cudaFc = (string) ($cudaCmd[array_search('-filter_complex', $cudaCmd, true) + 1] ?? '');
+        self::assertStringContainsString('ddagrab=framerate=60:draw_mouse=0,hwmap=derive_device=cuda,scale_cuda=', $cudaFc);
+        self::assertStringContainsString('interp_algo=bilinear:format=nv12', $cudaFc);
+        self::assertStringNotContainsString('hwdownload', $cudaFc);
     }
 
     public function testDdagrabFailureFallsBackToGdigrabKeepingEncoderThenLibx264(): void
@@ -171,6 +200,46 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertStringContainsString('falling back to libx264', $joined);
         self::assertSame('gdigrab', $streamer->captureSource());
         self::assertSame('libx264', $streamer->activeEncoder());
+    }
+
+    public function testDdagrabCudaFailureFallsBackToDdagrabThenGdigrabThenLibx264(): void
+    {
+        $probe = NativeCaptureProbe::probeHost(HostOsDetector::detect());
+        if (!$probe['ffmpeg_available']) {
+            self::markTestSkipped('ffmpeg is not installed in this environment.');
+        }
+
+        LiveVideoStreamer::resetZeroCopyCache();
+        $loop = LoopFactory::create();
+        /** @var list<string> $logs */
+        $logs = [];
+        $streamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: OsEnvironment::Windows,
+            encoder: 'rigmesh_nonexistent_encoder',
+            captureSource: LiveVideoStreamer::CAPTURE_DDAGRAB_CUDA,
+            onFrame: static function (): void {},
+            allowLibx264Fallback: true,
+            onLog: static function (string $msg) use (&$logs, $loop): void {
+                $logs[] = $msg;
+                if (str_contains($msg, 'falling back to libx264') || str_contains($msg, 'Video capture stopped')) {
+                    $loop->futureTick(static fn () => $loop->stop());
+                }
+            },
+            cacheZeroCopyFailure: true,
+        );
+
+        $streamer->start(new StreamProfile(640, 360, 30, 2000, VideoCodec::H264));
+        $loop->addTimer(6.0, static fn () => $loop->stop());
+        $loop->run();
+
+        $streamer->stop();
+        $joined = implode("\n", $logs);
+        self::assertStringContainsString('falling back to ddagrab with rigmesh_nonexistent_encoder', $joined);
+        self::assertStringContainsString('falling back to gdigrab with rigmesh_nonexistent_encoder', $joined);
+        self::assertStringContainsString('falling back to libx264', $joined);
+        self::assertSame('ddagrab', LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true, 'h264_nvenc', ['ddagrab', 'hwmap', 'scale_cuda']));
+        LiveVideoStreamer::resetZeroCopyCache();
     }
 
     public function testFlushTrailingAccessUnitEmitsBufferedSingleVclImmediately(): void
@@ -359,5 +428,129 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertSame(1280, $afterFrames[count($afterFrames) - 1]->width);
         self::assertSame(720, $afterFrames[count($afterFrames) - 1]->height);
         self::assertFalse($streamer->isHealthy());
+    }
+
+    public function testNativeStreamHostResolutionFallbackAndRmh1Parser(): void
+    {
+        $tmpBin = tempnam(sys_get_temp_dir(), 'rigmesh-fake-sh-');
+        self::assertIsString($tmpBin);
+        file_put_contents($tmpBin, '#!/bin/sh');
+        try {
+            LiveVideoStreamer::resetNativeHostCache();
+            self::assertSame(
+                LiveVideoStreamer::CAPTURE_NATIVE_HOST,
+                LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true, 'h264_nvenc', ['ddagrab', 'hwmap', 'scale_cuda'], $tmpBin),
+            );
+            $prof = new StreamProfile(1280, 720, 60, 8000, VideoCodec::H264);
+            $cmd = LiveVideoStreamer::buildNativeHostCommand($tmpBin, '127.0.0.1:45678', $prof, drawMouse: false, audioEnabled: true);
+            self::assertSame($tmpBin, $cmd[0]);
+            self::assertContains('--draw-mouse', $cmd);
+            self::assertSame('0', $cmd[array_search('--draw-mouse', $cmd, true) + 1] ?? null);
+            self::assertSame('1', $cmd[array_search('--audio', $cmd, true) + 1] ?? null);
+
+            // RMH1 video + audio framing with partial chunk & junk prefix
+            $vPayload = "\x00\x00\x00\x01\x65\x88";
+            $aPayload = str_repeat("\x11", 488);
+            $pktV = 'RMH1' . pack('CCnNN', 1, 1, 1, strlen($vPayload), 123) . $vPayload;
+            $pktA = 'RMH1' . pack('CCnNN', 2, 0, 1, strlen($aPayload), 133) . $aPayload;
+            $buf = 'JUNK' . $pktV . substr($pktA, 0, 20);
+            $first = LiveVideoStreamer::parseFramedMessages($buf);
+            self::assertCount(1, $first);
+            self::assertSame(1, $first[0]['kind']);
+            self::assertSame(1, $first[0]['flags']);
+            self::assertSame(123, $first[0]['pts_ms']);
+            self::assertSame($vPayload, $first[0]['payload']);
+            $buf .= substr($pktA, 20);
+            $second = LiveVideoStreamer::parseFramedMessages($buf);
+            self::assertCount(1, $second);
+            self::assertSame(2, $second[0]['kind']);
+            self::assertSame(488, strlen($second[0]['payload']));
+            self::assertSame('', $buf);
+
+            // Fallback from missing native-host -> ddagrab-cuda
+            $logs = [];
+            $loop = new \React\EventLoop\StreamSelectLoop();
+            LiveVideoStreamer::resetNativeHostCache();
+            LiveVideoStreamer::resetZeroCopyCache();
+            $streamer = new LiveVideoStreamer(
+                loop: $loop,
+                osEnv: OsEnvironment::Windows,
+                encoder: 'h264_nvenc',
+                captureSource: LiveVideoStreamer::CAPTURE_NATIVE_HOST,
+                onFrame: static function (): void {},
+                allowLibx264Fallback: false,
+                onLog: static function (string $m) use (&$logs): void {
+                    $logs[] = $m;
+                },
+                cacheZeroCopyFailure: false,
+                nativeHostBin: '/nonexistent/rigmesh_stream_host.exe',
+                ffmpegFilters: ['ddagrab', 'hwmap', 'scale_cuda'],
+            );
+            $streamer->start($prof);
+            $loop->addTimer(0.6, static fn () => $loop->stop());
+            $loop->run();
+            $streamer->stop();
+            self::assertStringContainsString('falling back to ddagrab-cuda', implode("\n", $logs));
+        } finally {
+            @unlink($tmpBin);
+            LiveVideoStreamer::resetNativeHostCache();
+            LiveVideoStreamer::resetZeroCopyCache();
+        }
+    }
+
+    public function testNativeStreamHostBinarySyntheticIntegration(): void
+    {
+        $bin = getenv('RIGMESH_STREAM_HOST_BIN');
+        if (!is_string($bin) || $bin === '' || !is_file($bin)) {
+            self::markTestSkipped('Set RIGMESH_STREAM_HOST_BIN to run native stream_host integration test.');
+        }
+
+        $loop = new \React\EventLoop\StreamSelectLoop();
+        $videoFrames = 0;
+        $audioFrames = 0;
+        $keyframes = 0;
+        $idrSent = false;
+        $bitrateSent = false;
+        $streamer = null;
+
+        $streamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: HostOsDetector::detect(),
+            encoder: 'h264',
+            captureSource: LiveVideoStreamer::CAPTURE_NATIVE_HOST,
+            onFrame: static function (EncodedFrame $frame) use (&$streamer, $loop, &$videoFrames, &$audioFrames, &$keyframes, &$idrSent, &$bitrateSent): void {
+                if ($frame->track === \Valgorithms\Rigmesh\Stream\Model\MediaTrack::Video) {
+                    $videoFrames++;
+                    if ($frame->isKeyframe) {
+                        $keyframes++;
+                    }
+                    if ($videoFrames === 2 && !$idrSent && $streamer !== null) {
+                        $idrSent = $streamer->requestIdr();
+                        $bitrateSent = $streamer->updateBitrate(12_000);
+                    }
+                    if ($keyframes >= 2 && $audioFrames >= 1) {
+                        $loop->stop();
+                    }
+                } elseif ($frame->track === \Valgorithms\Rigmesh\Stream\Model\MediaTrack::Audio) {
+                    $audioFrames++;
+                    self::assertSame(488, strlen($frame->payload));
+                }
+            },
+            allowLibx264Fallback: false,
+            cacheZeroCopyFailure: false,
+            nativeHostBin: $bin,
+            audioEnabled: true,
+            nativeHostSyntheticTest: true,
+        );
+
+        $streamer->start(new StreamProfile(1280, 720, 30, 4000, VideoCodec::H264));
+        $loop->addTimer(4.0, static fn () => $loop->stop());
+        $loop->run();
+        $streamer->stop();
+
+        self::assertTrue($idrSent);
+        self::assertTrue($bitrateSent);
+        self::assertGreaterThanOrEqual(2, $keyframes);
+        self::assertGreaterThanOrEqual(1, $audioFrames);
     }
 }
