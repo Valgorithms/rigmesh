@@ -671,9 +671,7 @@ final class ViewerWebBridge
 
             $payload = substr($buffer, $offset, $len);
             if ($masked && $len > 0) {
-                for ($i = 0; $i < $len; $i++) {
-                    $payload[$i] = $payload[$i] ^ $maskKey[$i & 3];
-                }
+                $payload ^= substr(str_repeat($maskKey, (int) (($len + 3) / 4)), 0, $len);
             }
 
             $buffer = substr($buffer, $offset + $len);
@@ -681,6 +679,42 @@ final class ViewerWebBridge
         }
 
         return $frames;
+    }
+
+    /**
+     * Coalesce consecutive pointer movement control messages within a single WebSocket read batch
+     * (latest-wins for mouse_abs, summed clamped dx/dy for mouse_rel) without reordering across
+     * discrete events (clicks, wheel, keys, connect/disconnect, release_all, android_nav).
+     *
+     * @param list<array<string, mixed>> $messages
+     * @return list<array<string, mixed>>
+     */
+    public static function coalesceControlMessages(array $messages): array
+    {
+        /** @var list<array<string, mixed>> $out */
+        $out = [];
+        foreach ($messages as $msg) {
+            $type = (string) ($msg['type'] ?? '');
+            $lastIdx = count($out) - 1;
+            if ($lastIdx >= 0) {
+                $prevType = (string) ($out[$lastIdx]['type'] ?? '');
+                if ($type === 'mouse_abs' && $prevType === 'mouse_abs') {
+                    $out[$lastIdx] = $msg;
+                    continue;
+                }
+                if ($type === 'mouse_rel' && $prevType === 'mouse_rel') {
+                    $out[$lastIdx] = [
+                        'type' => 'mouse_rel',
+                        'dx' => max(-2000, min(2000, (int) ($out[$lastIdx]['dx'] ?? 0) + (int) ($msg['dx'] ?? 0))),
+                        'dy' => max(-2000, min(2000, (int) ($out[$lastIdx]['dy'] ?? 0) + (int) ($msg['dy'] ?? 0))),
+                    ];
+                    continue;
+                }
+            }
+            $out[] = $msg;
+        }
+
+        return $out;
     }
 
     public static function packVideoMessage(EncodedFrame $frame, int $fallbackWidth, int $fallbackHeight): string
@@ -716,9 +750,7 @@ final class ViewerWebBridge
 
                     return;
                 }
-                foreach ($frames as $frame) {
-                    $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
-                }
+                $this->processWsFrameBatch($connId, $frames);
 
                 return;
             }
@@ -871,37 +903,62 @@ final class ViewerWebBridge
         $conn->end($resp);
     }
 
+    /**
+     * @param list<array{opcode: int, payload: string}> $frames
+     */
+    private function processWsFrameBatch(int $connId, array $frames): void
+    {
+        /** @var list<array<string, mixed>> $textBatch */
+        $textBatch = [];
+        $flushText = function () use (&$textBatch): void {
+            if ($textBatch === []) {
+                return;
+            }
+            foreach (self::coalesceControlMessages($textBatch) as $msg) {
+                $this->handleControlMessage($msg);
+            }
+            $textBatch = [];
+        };
+
+        foreach ($frames as $frame) {
+            $entry = $this->wsClients[$connId] ?? null;
+            if ($entry === null) {
+                $textBatch = [];
+
+                return;
+            }
+            $opcode = $frame['opcode'];
+            $payload = $frame['payload'];
+            if ($opcode === 0x8) {
+                $flushText();
+                $this->dropWsClient($connId);
+
+                return;
+            }
+            if ($opcode === 0x9) {
+                $entry['conn']->write(self::encodeWsFrame($payload, 0xA));
+                continue;
+            }
+            if ($opcode !== 0x1 || $payload === '') {
+                continue;
+            }
+            try {
+                /** @var mixed $msg */
+                $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            } catch (Throwable) {
+                continue;
+            }
+            if (is_array($msg)) {
+                $textBatch[] = $msg;
+            }
+        }
+
+        $flushText();
+    }
+
     private function handleWsFrame(int $connId, int $opcode, string $payload): void
     {
-        $entry = $this->wsClients[$connId] ?? null;
-        if ($entry === null) {
-            return;
-        }
-        if ($opcode === 0x8) {
-            $this->dropWsClient($connId);
-
-            return;
-        }
-        if ($opcode === 0x9) {
-            $entry['conn']->write(self::encodeWsFrame($payload, 0xA));
-
-            return;
-        }
-        if ($opcode !== 0x1 || $payload === '') {
-            return;
-        }
-
-        try {
-            /** @var mixed $msg */
-            $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
-        } catch (Throwable) {
-            return;
-        }
-        if (!is_array($msg)) {
-            return;
-        }
-
-        $this->handleControlMessage($msg);
+        $this->processWsFrameBatch($connId, [['opcode' => $opcode, 'payload' => $payload]]);
     }
 
     /**

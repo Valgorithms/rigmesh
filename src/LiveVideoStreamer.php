@@ -392,9 +392,9 @@ final class LiveVideoStreamer
         ];
 
         if ($encoder === 'h264_nvenc') {
-            $cmd = [...$cmd, '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc-lookahead', '0', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
+            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc-lookahead', '0', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
         } elseif ($encoder === 'libx264') {
-            $cmd = [...$cmd, '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1'];
+            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1'];
         } elseif ($encoder === 'h264_amf') {
             $cmd = [...$cmd, '-usage', 'ultralowlatency'];
         } elseif ($encoder === 'h264_qsv') {

@@ -92,11 +92,13 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertSame('low_delay', $x264Cmd[array_search('-flags', $x264Cmd, true) + 1] ?? null);
         self::assertSame('1', $x264Cmd[array_search('-flush_packets', $x264Cmd, true) + 1] ?? null);
         self::assertSame('0', $x264Cmd[array_search('-max_delay', $x264Cmd, true) + 1] ?? null);
+        self::assertSame('baseline', $x264Cmd[array_search('-profile:v', $x264Cmd, true) + 1] ?? null);
         self::assertStringContainsString('flags=bilinear', (string) ($x264Cmd[array_search('-vf', $x264Cmd, true) + 1] ?? ''));
         self::assertSame('ddagrab', LiveVideoStreamer::resolveDefaultCaptureSource(OsEnvironment::Windows, true));
 
         $highProfile = new StreamProfile(1280, 720, 30, 12000, VideoCodec::H264);
         $nvencCmd = LiveVideoStreamer::buildFfmpegCommand('tcp://127.0.0.1:12345', $highProfile, OsEnvironment::Windows, 'h264_nvenc', 'gdigrab');
+        self::assertSame('baseline', $nvencCmd[array_search('-profile:v', $nvencCmd, true) + 1] ?? null);
         $audIdx = array_search('-aud', $nvencCmd, true);
         self::assertIsInt($audIdx);
         self::assertSame('1', $nvencCmd[$audIdx + 1] ?? null);
