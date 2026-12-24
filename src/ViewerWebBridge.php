@@ -1,0 +1,1006 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh;
+
+use React\EventLoop\Loop;
+use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
+use React\Promise\PromiseInterface;
+use React\Socket\ConnectionInterface;
+use React\Socket\SocketServer;
+use RuntimeException;
+use Throwable;
+use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
+use Valgorithms\Rigmesh\Peripherals\Model\InputEventKind;
+use Valgorithms\Rigmesh\Peripherals\PeripheralClient;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
+use Valgorithms\Rigmesh\Stream\StreamClient;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
+
+use function React\Promise\resolve;
+
+/**
+ * Loopback-only (127.0.0.1) authenticated HTTP + RFC 6455 WebSocket bridge enabling
+ * any PC browser with WebCodecs H.264 decoding to view and control remote PC or Android Rigmesh hosts.
+ */
+final class ViewerWebBridge
+{
+    public const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+    public const MAX_CLIENT_WS_FRAME_BYTES = 65_536;
+
+    private readonly LoopInterface $loop;
+    private readonly string $sessionToken;
+    private readonly string $htmlTemplate;
+
+    private ?SocketServer $server = null;
+    private int $boundPort = 0;
+
+    /** @var array<int, array{conn: ConnectionInterface, buf: string}> */
+    private array $wsClients = [];
+
+    private ?UdpTransportClient $udpClient = null;
+    private ?StreamClient $streamClient = null;
+    private ?PeripheralClient $peripheralClient = null;
+    private ?string $sessionId = null;
+    private ?TimerInterface $feedbackTimer = null;
+
+    private bool $connected = false;
+    private string $targetLabel = '';
+    private string $targetEndpoint = '';
+    private string $remoteOsEnv = 'unknown';
+    private string $hidDriver = 'none';
+    private bool $hidLive = false;
+    private float $rttMs = 0.0;
+    private int $videoWidth = 1280;
+    private int $videoHeight = 720;
+    private int $totalFrames = 0;
+    private int $lastFrameId = 0;
+    private int $fpsWindowFrames = 0;
+    private float $fpsWindowStart = 0.0;
+    private float $currentFps = 0.0;
+    private int $bytesWindow = 0;
+    private int $inputSeq = 1;
+    private string $lastError = '';
+    private ?string $lastKeyframeMessage = null;
+
+    public function __construct(
+        private readonly DeviceIdentity $identity,
+        private readonly TrustStore $trustStore,
+        private readonly PersistentNodeState $state,
+        ?LoopInterface $loop = null,
+        private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
+        private readonly int $defaultWidth = 1280,
+        private readonly int $defaultHeight = 720,
+        private readonly int $defaultFps = 30,
+        private readonly int $defaultBitrateKbps = 4000,
+        ?string $sessionToken = null,
+    ) {
+        $this->loop = $loop ?? Loop::get();
+        $this->sessionToken = ($sessionToken !== null && trim($sessionToken) !== '')
+            ? trim($sessionToken)
+            : bin2hex(random_bytes(16));
+        $this->videoWidth = max(160, $defaultWidth);
+        $this->videoHeight = max(120, $defaultHeight);
+
+        $uiPath = __DIR__ . DIRECTORY_SEPARATOR . 'ViewerUi.html';
+        $html = is_file($uiPath) ? file_get_contents($uiPath) : false;
+        if (!is_string($html) || $html === '') {
+            throw new RuntimeException('Viewer UI asset missing: ' . $uiPath);
+        }
+        $this->htmlTemplate = $html;
+    }
+
+    /**
+     * Bind the loopback-only HTTP/WebSocket bridge on 127.0.0.1.
+     *
+     * @return array{host: string, port: int, token: string, url: string}
+     */
+    public function start(int $port = 0): array
+    {
+        if ($this->server !== null) {
+            return $this->endpointInfo();
+        }
+        $bindPort = max(0, min(65535, $port));
+        $server = new SocketServer("127.0.0.1:{$bindPort}", [], $this->loop);
+        $rawAddr = (string) $server->getAddress();
+        [, $actualPort] = StunCodec::splitHostPort((string) preg_replace('#^tcp://#i', '', $rawAddr));
+        $this->server = $server;
+        $this->boundPort = $actualPort;
+
+        $server->on('connection', function (ConnectionInterface $conn): void {
+            $this->handleNewConnection($conn);
+        });
+
+        return $this->endpointInfo();
+    }
+
+    /**
+     * @return array{host: string, port: int, token: string, url: string}
+     */
+    public function endpointInfo(): array
+    {
+        return [
+            'host' => '127.0.0.1',
+            'port' => $this->boundPort,
+            'token' => $this->sessionToken,
+            'url' => "http://127.0.0.1:{$this->boundPort}/?token={$this->sessionToken}",
+        ];
+    }
+
+    /**
+     * @return list<array{peer_id: string, label: string, endpoint: string}>
+     */
+    public function listPeers(): array
+    {
+        $trust = $this->state->loadTrustStore();
+        $endpoints = $this->state->loadPeerEndpoints();
+        $out = [];
+        foreach ($trust->all() as $peer) {
+            if ($peer->revoked || $peer->isExpired()) {
+                continue;
+            }
+            $ep = $endpoints[$peer->peerId] ?? '';
+            if ($ep === '') {
+                continue;
+            }
+            $out[] = [
+                'peer_id' => $peer->peerId,
+                'label' => $peer->label,
+                'endpoint' => $ep,
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @return array{endpoint: string, label: string, peer_id: ?string}
+     */
+    public function resolveTarget(string $target): array
+    {
+        $trimmed = trim($target);
+        if ($trimmed === '') {
+            throw new RuntimeException('Target peer or host:port is required.');
+        }
+
+        $peers = $this->listPeers();
+        foreach ($peers as $peer) {
+            if ($peer['peer_id'] === $trimmed) {
+                return [
+                    'endpoint' => $peer['endpoint'],
+                    'label' => $peer['label'],
+                    'peer_id' => $peer['peer_id'],
+                ];
+            }
+        }
+        $lower = strtolower($trimmed);
+        foreach ($peers as $peer) {
+            if (strtolower($peer['label']) === $lower) {
+                return [
+                    'endpoint' => $peer['endpoint'],
+                    'label' => $peer['label'],
+                    'peer_id' => $peer['peer_id'],
+                ];
+            }
+        }
+
+        $normalized = StunCodec::normalizeEndpoint($trimmed);
+        [, $port] = StunCodec::splitHostPort($normalized);
+        if ($port < 1 || $port > 65535) {
+            throw new RuntimeException("Invalid endpoint port: {$port}");
+        }
+
+        return [
+            'endpoint' => $normalized,
+            'label' => $normalized,
+            'peer_id' => null,
+        ];
+    }
+
+    /**
+     * @return PromiseInterface<array<string, mixed>>
+     */
+    public function connect(string $target): PromiseInterface
+    {
+        try {
+            $resolved = $this->resolveTarget($target);
+        } catch (Throwable $e) {
+            $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+            $this->broadcastStatus();
+
+            return resolve($this->statusPayload());
+        }
+
+        return $this->disconnect()->then(function () use ($resolved): PromiseInterface {
+            $this->state->syncTrustStoreInto($this->trustStore);
+            [$host] = StunCodec::splitHostPort($resolved['endpoint']);
+            $bindUri = self::isLoopbackHost($host) ? '127.0.0.1:0' : '0.0.0.0:0';
+
+            $udp = new UdpTransportClient(
+                peerEndpoint: $resolved['endpoint'],
+                identity: $this->identity,
+                trustStore: $this->trustStore,
+                timeoutSeconds: 3.5,
+                loop: $this->loop,
+                bindUri: $bindUri,
+                osEnv: $this->osEnv,
+            );
+            $stream = new StreamClient($udp);
+            $peripherals = new PeripheralClient($udp);
+
+            $this->udpClient = $udp;
+            $this->streamClient = $stream;
+            $this->peripheralClient = $peripherals;
+            $this->targetEndpoint = $resolved['endpoint'];
+            $this->targetLabel = $resolved['label'];
+            $this->lastError = '';
+            $this->remoteOsEnv = 'unknown';
+            $this->hidDriver = 'none';
+            $this->hidLive = false;
+            $this->totalFrames = 0;
+            $this->lastFrameId = 0;
+            $this->fpsWindowFrames = 0;
+            $this->fpsWindowStart = microtime(true);
+            $this->currentFps = 0.0;
+            $this->bytesWindow = 0;
+            $this->lastKeyframeMessage = null;
+
+            $profile = new StreamProfile(
+                width: max(160, $this->defaultWidth),
+                height: max(120, $this->defaultHeight),
+                fps: max(15, min(120, $this->defaultFps)),
+                bitrateKbps: max(500, $this->defaultBitrateKbps),
+                videoCodec: VideoCodec::H264,
+            );
+
+            $stream->onFrame(function (EncodedFrame $frame): void {
+                if ($frame->track !== MediaTrack::Video) {
+                    return;
+                }
+                $this->handleIncomingVideoFrame($frame);
+            });
+
+            return $udp->probeRttMs(1.0)
+                ->then(
+                    function (float $rtt): float {
+                        $this->rttMs = round($rtt, 2);
+
+                        return $this->rttMs;
+                    },
+                    function (): float {
+                        $this->rttMs = 0.0;
+
+                        return 0.0;
+                    }
+                )
+                ->then(fn (): PromiseInterface => $stream->openSession('desktop', $profile))
+                ->then(function ($desc) use ($peripherals): PromiseInterface {
+                    if ($this->streamClient === null) {
+                        return resolve(null);
+                    }
+                    $this->sessionId = $desc->sessionId;
+                    $this->videoWidth = max(160, $desc->profile->width);
+                    $this->videoHeight = max(120, $desc->profile->height);
+                    $this->remoteOsEnv = $desc->osEnv->value;
+                    $this->connected = true;
+
+                    return $this->acquireBestPeripheralLease($peripherals);
+                })
+                ->then(function (): array {
+                    $this->startFeedbackTimer();
+                    $this->broadcastStatus();
+
+                    return $this->statusPayload();
+                })
+                ->then(null, function (Throwable $e): array {
+                    $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+                    $this->cleanupTransportOnly();
+                    $this->broadcastStatus();
+
+                    return $this->statusPayload();
+                });
+        });
+    }
+
+    /**
+     * @return PromiseInterface<void>
+     */
+    public function disconnect(): PromiseInterface
+    {
+        if ($this->feedbackTimer !== null) {
+            $this->loop->cancelTimer($this->feedbackTimer);
+            $this->feedbackTimer = null;
+        }
+
+        $peripherals = $this->peripheralClient;
+        $stream = $this->streamClient;
+        $sessionId = $this->sessionId;
+        $udp = $this->udpClient;
+
+        $this->connected = false;
+        $this->peripheralClient = null;
+        $this->streamClient = null;
+        $this->sessionId = null;
+        $this->udpClient = null;
+        $this->hidDriver = 'none';
+        $this->hidLive = false;
+        $this->lastKeyframeMessage = null;
+        $this->currentFps = 0.0;
+
+        if ($udp === null) {
+            $this->broadcastStatus();
+
+            return resolve(null);
+        }
+
+        $p = resolve(null);
+        if ($peripherals !== null) {
+            $p = $p->then(static fn (): PromiseInterface => $peripherals->releaseAll()->then(static fn () => null, static fn () => null));
+        }
+        if ($stream !== null && $sessionId !== null && $sessionId !== '') {
+            $p = $p->then(static fn (): PromiseInterface => $stream->closeSession($sessionId)->then(static fn () => null, static fn () => null));
+        }
+
+        return $p->then(function () use ($udp): void {
+            $udp->close();
+            $this->broadcastStatus();
+        }, function () use ($udp): void {
+            $udp->close();
+            $this->broadcastStatus();
+        });
+    }
+
+    public function close(): void
+    {
+        if ($this->feedbackTimer !== null) {
+            $this->loop->cancelTimer($this->feedbackTimer);
+            $this->feedbackTimer = null;
+        }
+        $this->cleanupTransportOnly();
+
+        foreach ($this->wsClients as $id => $entry) {
+            unset($this->wsClients[$id]);
+            try {
+                $entry['conn']->close();
+            } catch (Throwable) {
+            }
+        }
+        if ($this->server !== null) {
+            $this->server->close();
+            $this->server = null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function statusPayload(): array
+    {
+        $dropped = $this->streamClient?->reassembler()->droppedVideoFrames() ?? 0;
+
+        return [
+            'type' => 'status',
+            'connected' => $this->connected,
+            'target_label' => $this->targetLabel,
+            'target_endpoint' => $this->targetEndpoint,
+            'os_env' => $this->remoteOsEnv,
+            'hid_driver' => $this->hidDriver,
+            'hid_live' => $this->hidLive,
+            'rtt_ms' => $this->rttMs,
+            'width' => $this->videoWidth,
+            'height' => $this->videoHeight,
+            'fps' => round($this->currentFps, 1),
+            'frames' => $this->totalFrames,
+            'dropped' => $dropped,
+            'error' => $this->lastError,
+            'peers' => $this->listPeers(),
+        ];
+    }
+
+    public static function isLoopbackHost(string $host): bool
+    {
+        $h = strtolower(trim($host, " \t\n\r\0\x0B[]"));
+
+        return $h === '127.0.0.1' || $h === 'localhost' || $h === '::1';
+    }
+
+    public static function encodeWsFrame(string $payload, int $opcode = 0x1): string
+    {
+        $len = strlen($payload);
+        $header = chr(0x80 | ($opcode & 0x0F));
+        if ($len <= 125) {
+            $header .= chr($len);
+        } elseif ($len <= 65535) {
+            $header .= chr(126) . pack('n', $len);
+        } else {
+            $header .= chr(127) . pack('J', $len);
+        }
+
+        return $header . $payload;
+    }
+
+    /**
+     * Decode zero or more complete RFC 6455 frames from the front of $buffer, leaving partial bytes intact.
+     *
+     * @return list<array{opcode: int, payload: string}>
+     */
+    public static function decodeWsFrames(string &$buffer): array
+    {
+        $frames = [];
+        while (true) {
+            $bufLen = strlen($buffer);
+            if ($bufLen < 2) {
+                break;
+            }
+            $b0 = ord($buffer[0]);
+            $b1 = ord($buffer[1]);
+            $opcode = $b0 & 0x0F;
+            $masked = ($b1 & 0x80) !== 0;
+            $len = $b1 & 0x7F;
+            $offset = 2;
+
+            if ($len === 126) {
+                if ($bufLen < 4) {
+                    break;
+                }
+                /** @var array{len: int} $u */
+                $u = unpack('nlen', substr($buffer, 2, 2));
+                $len = (int) $u['len'];
+                $offset = 4;
+            } elseif ($len === 127) {
+                if ($bufLen < 10) {
+                    break;
+                }
+                /** @var array{len: int} $u */
+                $u = unpack('Jlen', substr($buffer, 2, 8));
+                $len = (int) $u['len'];
+                $offset = 10;
+            }
+
+            if ($len < 0 || $len > self::MAX_CLIENT_WS_FRAME_BYTES) {
+                throw new RuntimeException('WebSocket client frame exceeds maximum allowed size.');
+            }
+
+            $maskKey = '';
+            if ($masked) {
+                if ($bufLen < $offset + 4) {
+                    break;
+                }
+                $maskKey = substr($buffer, $offset, 4);
+                $offset += 4;
+            }
+            if ($bufLen < $offset + $len) {
+                break;
+            }
+
+            $payload = substr($buffer, $offset, $len);
+            if ($masked && $len > 0) {
+                for ($i = 0; $i < $len; $i++) {
+                    $payload[$i] = $payload[$i] ^ $maskKey[$i & 3];
+                }
+            }
+
+            $buffer = substr($buffer, $offset + $len);
+            $frames[] = ['opcode' => $opcode, 'payload' => $payload];
+        }
+
+        return $frames;
+    }
+
+    public static function packVideoMessage(EncodedFrame $frame, int $fallbackWidth, int $fallbackHeight): string
+    {
+        $w = $frame->width > 0 ? $frame->width : max(160, $fallbackWidth);
+        $h = $frame->height > 0 ? $frame->height : max(120, $fallbackHeight);
+
+        return chr(0x01)
+            . chr($frame->isKeyframe ? 1 : 0)
+            . pack('N', $w)
+            . pack('N', $h)
+            . pack('J', max(0, $frame->ptsUs))
+            . $frame->payload;
+    }
+
+    private function handleNewConnection(ConnectionInterface $conn): void
+    {
+        $reqBuf = '';
+        $upgraded = false;
+        $connId = spl_object_id($conn);
+
+        $conn->on('data', function (string $chunk) use ($conn, $connId, &$reqBuf, &$upgraded): void {
+            if ($upgraded) {
+                if (!isset($this->wsClients[$connId])) {
+                    return;
+                }
+                $this->wsClients[$connId]['buf'] .= $chunk;
+                try {
+                    $frames = self::decodeWsFrames($this->wsClients[$connId]['buf']);
+                } catch (Throwable) {
+                    $this->dropWsClient($connId);
+
+                    return;
+                }
+                foreach ($frames as $frame) {
+                    $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
+                }
+
+                return;
+            }
+
+            $reqBuf .= $chunk;
+            if (strlen($reqBuf) > 16_384) {
+                $this->sendHttpResponse($conn, 431, 'Request Header Fields Too Large', 'text/plain', 'Header too large.');
+
+                return;
+            }
+            $headerEnd = strpos($reqBuf, "\r\n\r\n");
+            if ($headerEnd === false) {
+                return;
+            }
+
+            $rawHeader = substr($reqBuf, 0, $headerEnd);
+            $trailing = substr($reqBuf, $headerEnd + 4);
+            $lines = explode("\r\n", $rawHeader);
+            $requestLine = array_shift($lines) ?? '';
+            $parts = explode(' ', $requestLine);
+            $method = strtoupper($parts[0] ?? '');
+            $rawTarget = $parts[1] ?? '/';
+
+            $headers = [];
+            foreach ($lines as $line) {
+                $colon = strpos($line, ':');
+                if ($colon === false) {
+                    continue;
+                }
+                $k = strtolower(trim(substr($line, 0, $colon)));
+                $v = trim(substr($line, $colon + 1));
+                $headers[$k] = $v;
+            }
+
+            $parsedUrl = parse_url($rawTarget);
+            $path = is_array($parsedUrl) ? (string) ($parsedUrl['path'] ?? '/') : '/';
+            $query = [];
+            if (is_array($parsedUrl) && isset($parsedUrl['query'])) {
+                parse_str((string) $parsedUrl['query'], $query);
+            }
+            $providedToken = is_string($query['token'] ?? null) ? $query['token'] : '';
+            if (!hash_equals($this->sessionToken, $providedToken)) {
+                $this->sendHttpResponse($conn, 403, 'Forbidden', 'text/plain', 'Invalid or missing viewer token.');
+
+                return;
+            }
+
+            if ($method !== 'GET') {
+                $this->sendHttpResponse($conn, 405, 'Method Not Allowed', 'text/plain', 'Only GET is supported.');
+
+                return;
+            }
+
+            if ($path === '/') {
+                $csp = "default-src 'self' 'unsafe-inline'; connect-src ws://127.0.0.1:{$this->boundPort} ws://localhost:{$this->boundPort}";
+                $extraHeaders = [
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Cache-Control' => 'no-store',
+                    'Content-Security-Policy' => $csp,
+                ];
+                $this->sendHttpResponse($conn, 200, 'OK', 'text/html; charset=utf-8', $this->htmlTemplate, $extraHeaders);
+
+                return;
+            }
+
+            if ($path === '/api/peers') {
+                $body = json_encode(['peers' => $this->listPeers()], JSON_UNESCAPED_SLASHES) ?: '{"peers":[]}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
+            if ($path === '/ws') {
+                $origin = $headers['origin'] ?? '';
+                if ($origin !== '') {
+                    $normOrigin = strtolower(rtrim($origin, '/'));
+                    $allowedA = "http://127.0.0.1:{$this->boundPort}";
+                    $allowedB = "http://localhost:{$this->boundPort}";
+                    if ($normOrigin !== $allowedA && $normOrigin !== $allowedB) {
+                        $this->sendHttpResponse($conn, 403, 'Forbidden', 'text/plain', 'Cross-origin WebSocket rejected.');
+
+                        return;
+                    }
+                }
+                $wsKey = $headers['sec-websocket-key'] ?? '';
+                if ($wsKey === '') {
+                    $this->sendHttpResponse($conn, 400, 'Bad Request', 'text/plain', 'Missing Sec-WebSocket-Key.');
+
+                    return;
+                }
+                $accept = base64_encode(sha1($wsKey . self::WS_GUID, true));
+                $upgradeReply = "HTTP/1.1 101 Switching Protocols\r\n"
+                    . "Upgrade: websocket\r\n"
+                    . "Connection: Upgrade\r\n"
+                    . "Sec-WebSocket-Accept: {$accept}\r\n"
+                    . "\r\n";
+                $conn->write($upgradeReply);
+                $upgraded = true;
+                $this->wsClients[$connId] = ['conn' => $conn, 'buf' => $trailing];
+
+                $this->sendWsJson($conn, $this->statusPayload());
+                if ($this->connected && $this->lastKeyframeMessage !== null) {
+                    $conn->write(self::encodeWsFrame($this->lastKeyframeMessage, 0x2));
+                }
+
+                if ($trailing !== '') {
+                    try {
+                        $frames = self::decodeWsFrames($this->wsClients[$connId]['buf']);
+                        foreach ($frames as $frame) {
+                            $this->handleWsFrame($connId, $frame['opcode'], $frame['payload']);
+                        }
+                    } catch (Throwable) {
+                        $this->dropWsClient($connId);
+                    }
+                }
+
+                return;
+            }
+
+            $this->sendHttpResponse($conn, 404, 'Not Found', 'text/plain', 'Not found.');
+        });
+
+        $conn->on('close', function () use ($connId): void {
+            unset($this->wsClients[$connId]);
+        });
+        $conn->on('error', function () use ($connId): void {
+            unset($this->wsClients[$connId]);
+        });
+    }
+
+    /**
+     * @param array<string, string> $extraHeaders
+     */
+    private function sendHttpResponse(
+        ConnectionInterface $conn,
+        int $code,
+        string $reason,
+        string $contentType,
+        string $body,
+        array $extraHeaders = [],
+    ): void {
+        $resp = "HTTP/1.1 {$code} {$reason}\r\n"
+            . "Content-Type: {$contentType}\r\n"
+            . 'Content-Length: ' . strlen($body) . "\r\n"
+            . "Connection: close\r\n";
+        foreach ($extraHeaders as $k => $v) {
+            $resp .= "{$k}: {$v}\r\n";
+        }
+        $resp .= "\r\n" . $body;
+        $conn->end($resp);
+    }
+
+    private function handleWsFrame(int $connId, int $opcode, string $payload): void
+    {
+        $entry = $this->wsClients[$connId] ?? null;
+        if ($entry === null) {
+            return;
+        }
+        if ($opcode === 0x8) {
+            $this->dropWsClient($connId);
+
+            return;
+        }
+        if ($opcode === 0x9) {
+            $entry['conn']->write(self::encodeWsFrame($payload, 0xA));
+
+            return;
+        }
+        if ($opcode !== 0x1 || $payload === '') {
+            return;
+        }
+
+        try {
+            /** @var mixed $msg */
+            $msg = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            return;
+        }
+        if (!is_array($msg)) {
+            return;
+        }
+
+        $type = (string) ($msg['type'] ?? '');
+        if ($type === 'connect') {
+            $target = (string) ($msg['target'] ?? '');
+            $this->connect($target);
+
+            return;
+        }
+        if ($type === 'disconnect') {
+            $this->disconnect();
+
+            return;
+        }
+        if ($type === 'request_idr') {
+            if ($this->streamClient !== null && $this->sessionId !== null) {
+                $this->streamClient->requestIdr($this->sessionId)->then(static fn () => null, static fn () => null);
+            }
+
+            return;
+        }
+        if ($type === 'release_all') {
+            $this->sendHidEvent(new HidEvent(
+                seq: $this->inputSeq++,
+                timestampUs: $this->nowUs(),
+                kind: InputEventKind::ReleaseAll,
+            ));
+
+            return;
+        }
+        if ($type === 'mouse_rel') {
+            $dx = max(-2000, min(2000, (int) ($msg['dx'] ?? 0)));
+            $dy = max(-2000, min(2000, (int) ($msg['dy'] ?? 0)));
+            if ($dx !== 0 || $dy !== 0) {
+                $this->sendHidEvent(new HidEvent(
+                    seq: $this->inputSeq++,
+                    timestampUs: $this->nowUs(),
+                    kind: InputEventKind::PointerMoveRel,
+                    dx: $dx,
+                    dy: $dy,
+                ));
+            }
+
+            return;
+        }
+        if ($type === 'mouse_abs') {
+            $x = max(0, min(65535, (int) ($msg['x'] ?? 0)));
+            $y = max(0, min(65535, (int) ($msg['y'] ?? 0)));
+            $this->sendHidEvent(new HidEvent(
+                seq: $this->inputSeq++,
+                timestampUs: $this->nowUs(),
+                kind: InputEventKind::PointerMoveAbs,
+                dx: $x,
+                dy: $y,
+            ));
+
+            return;
+        }
+        if ($type === 'mouse_btn') {
+            $code = max(0, min(2, (int) ($msg['code'] ?? 0)));
+            $pressed = (bool) ($msg['pressed'] ?? false);
+            $this->sendHidEvent(new HidEvent(
+                seq: $this->inputSeq++,
+                timestampUs: $this->nowUs(),
+                kind: InputEventKind::PointerButton,
+                code: $code,
+                pressed: $pressed,
+            ));
+
+            return;
+        }
+        if ($type === 'mouse_wheel') {
+            $wx = max(-10, min(10, (int) ($msg['wx'] ?? 0)));
+            $wy = max(-10, min(10, (int) ($msg['wy'] ?? 0)));
+            if ($wx !== 0 || $wy !== 0) {
+                $this->sendHidEvent(new HidEvent(
+                    seq: $this->inputSeq++,
+                    timestampUs: $this->nowUs(),
+                    kind: InputEventKind::PointerWheel,
+                    wheelX: $wx,
+                    wheelY: $wy,
+                ));
+            }
+
+            return;
+        }
+        if ($type === 'key') {
+            $code = (int) ($msg['code'] ?? 0);
+            if ($code > 0 && $code <= 255) {
+                $pressed = (bool) ($msg['pressed'] ?? false);
+                $this->sendHidEvent(new HidEvent(
+                    seq: $this->inputSeq++,
+                    timestampUs: $this->nowUs(),
+                    kind: $pressed ? InputEventKind::KeyDown : InputEventKind::KeyUp,
+                    code: $code,
+                    pressed: $pressed,
+                ));
+            }
+
+            return;
+        }
+        if ($type === 'android_nav') {
+            $action = strtolower((string) ($msg['action'] ?? ''));
+            $hidCode = match ($action) {
+                'back' => 0x29,
+                'home' => 0x4A,
+                'recents' => 0x65,
+                default => 0,
+            };
+            if ($hidCode > 0) {
+                $this->sendHidEvent(new HidEvent(
+                    seq: $this->inputSeq++,
+                    timestampUs: $this->nowUs(),
+                    kind: InputEventKind::KeyDown,
+                    code: $hidCode,
+                    pressed: true,
+                ));
+                $this->sendHidEvent(new HidEvent(
+                    seq: $this->inputSeq++,
+                    timestampUs: $this->nowUs(),
+                    kind: InputEventKind::KeyUp,
+                    code: $hidCode,
+                    pressed: false,
+                ));
+            }
+        }
+    }
+
+    private function sendHidEvent(HidEvent $event): void
+    {
+        if (!$this->connected || $this->peripheralClient === null) {
+            return;
+        }
+        $this->peripheralClient->sendEvent($event, preferDatagram: true)
+            ->then(static fn () => null, static fn () => null);
+    }
+
+    /**
+     * @return PromiseInterface<null>
+     */
+    private function acquireBestPeripheralLease(PeripheralClient $peripherals): PromiseInterface
+    {
+        $candidates = [
+            [CapabilityScope::InputPointer, CapabilityScope::InputKeyboard, CapabilityScope::InputGamepad],
+            [CapabilityScope::InputPointer, CapabilityScope::InputKeyboard],
+            [CapabilityScope::InputPointer],
+        ];
+
+        $attempt = function (int $idx) use (&$attempt, $candidates, $peripherals): PromiseInterface {
+            if ($idx >= count($candidates)) {
+                $this->hidDriver = 'observe-only';
+                $this->hidLive = false;
+
+                return resolve(null);
+            }
+
+            return $peripherals->acquireLease($candidates[$idx])
+                ->then(
+                    fn (): PromiseInterface => $peripherals->status()->then(
+                        function (array $st): null {
+                            $driver = (string) ($st['driver'] ?? 'unknown');
+                            $this->hidDriver = $driver;
+                            if (isset($st['os_env']) && is_string($st['os_env']) && $st['os_env'] !== '') {
+                                $this->remoteOsEnv = $st['os_env'];
+                            }
+                            $this->hidLive = ($driver === 'native-hid-bridge' || $driver === 'android-accessibility' || ($st['live_input'] ?? false) === true);
+
+                            return null;
+                        },
+                        function (): null {
+                            $this->hidDriver = 'leased';
+                            $this->hidLive = false;
+
+                            return null;
+                        }
+                    ),
+                    fn (): PromiseInterface => $attempt($idx + 1)
+                );
+        };
+
+        return $attempt(0);
+    }
+
+    private function handleIncomingVideoFrame(EncodedFrame $frame): void
+    {
+        if ($frame->width > 0) {
+            $this->videoWidth = $frame->width;
+        }
+        if ($frame->height > 0) {
+            $this->videoHeight = $frame->height;
+        }
+        $this->totalFrames++;
+        $this->lastFrameId = $frame->frameId;
+        $this->fpsWindowFrames++;
+        $this->bytesWindow += strlen($frame->payload);
+
+        $now = microtime(true);
+        $elapsed = $now - $this->fpsWindowStart;
+        if ($elapsed >= 1.0) {
+            $this->currentFps = $this->fpsWindowFrames / max(0.001, $elapsed);
+            $this->fpsWindowFrames = 0;
+            $this->fpsWindowStart = $now;
+        }
+
+        $packed = self::packVideoMessage($frame, $this->videoWidth, $this->videoHeight);
+        if ($frame->isKeyframe) {
+            $this->lastKeyframeMessage = $packed;
+        }
+        $wire = self::encodeWsFrame($packed, 0x2);
+        foreach ($this->wsClients as $entry) {
+            $entry['conn']->write($wire);
+        }
+    }
+
+    private function startFeedbackTimer(): void
+    {
+        if ($this->feedbackTimer !== null) {
+            $this->loop->cancelTimer($this->feedbackTimer);
+        }
+        $this->feedbackTimer = $this->loop->addPeriodicTimer(2.0, function (): void {
+            if (!$this->connected || $this->streamClient === null || $this->sessionId === null) {
+                return;
+            }
+            $needsIdr = $this->streamClient->reassembler()->consumeIdrRecoveryFlag();
+            $mbps = ($this->bytesWindow * 8.0) / 2_000_000.0;
+            $this->bytesWindow = 0;
+            $feedback = new ReceiverFeedback(
+                sessionId: $this->sessionId,
+                lastReceivedFrameId: $this->lastFrameId,
+                rttMs: $this->rttMs,
+                jitterMs: 0.0,
+                packetLossPercent: $needsIdr ? 5.0 : 0.0,
+                estimatedReceiveMbps: round($mbps, 2),
+                requestIdr: $needsIdr,
+            );
+            $this->streamClient->sendFeedback($feedback)->then(static fn () => null, static fn () => null);
+            $this->broadcastStatus();
+        });
+    }
+
+    private function cleanupTransportOnly(): void
+    {
+        $this->connected = false;
+        $this->streamClient = null;
+        $this->peripheralClient = null;
+        $this->sessionId = null;
+        $this->lastKeyframeMessage = null;
+        $this->hidDriver = 'none';
+        $this->hidLive = false;
+        if ($this->udpClient !== null) {
+            $this->udpClient->close();
+            $this->udpClient = null;
+        }
+    }
+
+    private function broadcastStatus(): void
+    {
+        if ($this->wsClients === []) {
+            return;
+        }
+        $json = json_encode($this->statusPayload(), JSON_UNESCAPED_SLASHES) ?: '{}';
+        $wire = self::encodeWsFrame($json, 0x1);
+        foreach ($this->wsClients as $entry) {
+            $entry['conn']->write($wire);
+        }
+    }
+
+    private function sendWsJson(ConnectionInterface $conn, array $payload): void
+    {
+        $json = json_encode($payload, JSON_UNESCAPED_SLASHES) ?: '{}';
+        $conn->write(self::encodeWsFrame($json, 0x1));
+    }
+
+    private function dropWsClient(int $connId): void
+    {
+        $entry = $this->wsClients[$connId] ?? null;
+        unset($this->wsClients[$connId]);
+        if ($entry !== null) {
+            try {
+                $entry['conn']->close();
+            } catch (Throwable) {
+            }
+        }
+    }
+
+    private function nowUs(): int
+    {
+        return (int) (hrtime(true) / 1000);
+    }
+}

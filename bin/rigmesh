@@ -1075,6 +1075,51 @@ if ($cmd === 'delegate-test') {
     exit(0);
 }
 
+if ($cmd === 'view') {
+    $parsed = parseCliArgs($cmdArgs, ['peer', 'port', 'width', 'height', 'fps', 'bitrate']);
+    $port = isset($parsed['values']['port']) ? max(0, min(65535, (int) $parsed['values']['port'])) : 0;
+    $width = isset($parsed['values']['width']) ? max(160, (int) $parsed['values']['width']) : 1280;
+    $height = isset($parsed['values']['height']) ? max(120, (int) $parsed['values']['height']) : 720;
+    $fps = isset($parsed['values']['fps']) ? max(15, min(120, (int) $parsed['values']['fps'])) : 30;
+    $bitrate = isset($parsed['values']['bitrate']) ? max(500, (int) $parsed['values']['bitrate']) : 4000;
+    $initialPeer = trim((string) ($parsed['values']['peer'] ?? ''));
+
+    $bridge = new \Valgorithms\Rigmesh\ViewerWebBridge(
+        identity: $identity,
+        trustStore: $trustStore,
+        state: $state,
+        loop: $loop,
+        osEnv: $osEnv,
+        defaultWidth: $width,
+        defaultHeight: $height,
+        defaultFps: $fps,
+        defaultBitrateKbps: $bitrate,
+    );
+    $info = $bridge->start($port);
+
+    $node->signals->onShutdown(static function () use ($bridge, $loop): void {
+        $bridge->close();
+        $loop->stop();
+    });
+    $node->signals->attach($loop);
+
+    echo json_encode([
+        'schema' => 'rigmesh.viewer.ready.v1',
+        'url' => $info['url'],
+        'host' => $info['host'],
+        'port' => $info['port'],
+        'peers' => $bridge->listPeers(),
+    ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    fflush(STDOUT);
+
+    if ($initialPeer !== '') {
+        $bridge->connect($initialPeer);
+    }
+
+    $loop->run();
+    exit(0);
+}
+
 if ($cmd === 'serve-relay') {
     $uri = $cmdArgs[0] ?? '127.0.0.1:0';
     $relay = new \Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer($node->identity);
