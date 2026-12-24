@@ -132,14 +132,14 @@ final class LiveVideoStreamerTest extends TestCase
         $streamer = new LiveVideoStreamer(
             loop: $loop,
             osEnv: OsEnvironment::Windows,
-            encoder: 'h264_nvenc',
+            encoder: 'rigmesh_nonexistent_encoder',
             captureSource: 'ddagrab',
             onFrame: static function (): void {},
             allowLibx264Fallback: true,
             onLog: static function (string $msg) use (&$logs, $loop): void {
                 $logs[] = $msg;
-                if (str_contains($msg, 'Video capture stopped')) {
-                    $loop->stop();
+                if (str_contains($msg, 'falling back to libx264') || str_contains($msg, 'Video capture stopped')) {
+                    $loop->futureTick(static fn () => $loop->stop());
                 }
             },
         );
@@ -150,7 +150,7 @@ final class LiveVideoStreamerTest extends TestCase
 
         $streamer->stop();
         $joined = implode("\n", $logs);
-        self::assertStringContainsString('falling back to gdigrab with h264_nvenc', $joined);
+        self::assertStringContainsString('falling back to gdigrab with rigmesh_nonexistent_encoder', $joined);
         self::assertStringContainsString('falling back to libx264', $joined);
         self::assertSame('gdigrab', $streamer->captureSource());
         self::assertSame('libx264', $streamer->activeEncoder());
