@@ -322,10 +322,14 @@ final class ViewerWebBridge
             );
 
             $stream->onFrame(function (EncodedFrame $frame) use ($gen): void {
-                if ($gen !== $this->connectGeneration || $frame->track !== MediaTrack::Video) {
+                if ($gen !== $this->connectGeneration) {
                     return;
                 }
-                $this->handleIncomingVideoFrame($frame);
+                if ($frame->track === MediaTrack::Video) {
+                    $this->handleIncomingVideoFrame($frame);
+                } elseif ($frame->track === MediaTrack::Audio) {
+                    $this->handleIncomingAudioFrame($frame);
+                }
             });
             $stream->onIdrNeeded(function () use ($gen, $stream): void {
                 if ($gen !== $this->connectGeneration || !$this->connected || $this->sessionId === null) {
@@ -844,6 +848,14 @@ final class ViewerWebBridge
             . $frame->payload;
     }
 
+    public static function packAudioMessage(EncodedFrame $frame): string
+    {
+        return chr(0x02)
+            . chr(0x00)
+            . pack('NJ', max(0, $frame->frameId), max(0, $frame->ptsUs))
+            . $frame->payload;
+    }
+
     private function handleNewConnection(ConnectionInterface $conn): void
     {
         LiveVideoStreamer::enableTcpNoDelay($conn);
@@ -1327,6 +1339,23 @@ final class ViewerWebBridge
                 if ($entry['conn']->write($wire) === false) {
                     $this->wsClients[$id]['congested'] = true;
                 }
+            }
+        }
+    }
+
+    private function handleIncomingAudioFrame(EncodedFrame $frame): void
+    {
+        if ($this->wsClients === [] || $frame->payload === '') {
+            return;
+        }
+        $packed = self::packAudioMessage($frame);
+        $wire = self::encodeWsFrame($packed, 0x2);
+        foreach ($this->wsClients as $id => $entry) {
+            if (($entry['congested'] ?? false) === true) {
+                continue;
+            }
+            if ($entry['conn']->write($wire) === false) {
+                $this->wsClients[$id]['congested'] = true;
             }
         }
     }

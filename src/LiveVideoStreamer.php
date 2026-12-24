@@ -25,9 +25,11 @@ use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 final class LiveVideoStreamer
 {
     public const int MAX_BUFFER_BYTES = 4_194_304;
+    public const string CAPTURE_NATIVE_HOST = 'native-host';
     public const string CAPTURE_DDAGRAB_CUDA = 'ddagrab-cuda';
 
     private static bool $zeroCopyCudaUnavailable = false;
+    private static bool $nativeHostUnavailable = false;
 
     /** @var callable(EncodedFrame): void */
     private $onFrame;
@@ -54,14 +56,17 @@ final class LiveVideoStreamer
     private string $lastError = '';
 
     private bool $running = false;
+    private bool $triedNativeHostFallback = false;
     private bool $triedZeroCopyFallback = false;
     private bool $triedCaptureFallback = false;
     private bool $triedEncoderFallback = false;
     private string $activeEncoder;
     private string $captureSource;
     private bool $drawMouse = true;
+    private bool $audioEnabled = true;
     private ?StreamProfile $activeProfile = null;
     private int $frameSeq = 0;
+    private int $audioFrameSeq = 0;
     private int $framesEmitted = 0;
     private string $buffer = '';
     private string $cachedSps = '';
@@ -72,6 +77,7 @@ final class LiveVideoStreamer
     /**
      * @param callable(EncodedFrame): void $onFrame
      * @param (callable(string): void)|null $onLog
+     * @param list<string> $ffmpegFilters
      */
     public function __construct(
         private readonly LoopInterface $loop,
@@ -82,11 +88,16 @@ final class LiveVideoStreamer
         private readonly bool $allowLibx264Fallback = true,
         ?callable $onLog = null,
         private readonly bool $cacheZeroCopyFailure = true,
+        private readonly ?string $nativeHostBin = null,
+        bool $audioEnabled = true,
+        private readonly array $ffmpegFilters = [],
+        private readonly bool $nativeHostSyntheticTest = false,
     ) {
         $this->preferredEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
         $this->preferredCaptureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
         $this->activeEncoder = $this->preferredEncoder;
         $this->captureSource = $this->preferredCaptureSource;
+        $this->audioEnabled = $audioEnabled;
         $this->onFrame = $onFrame;
         $this->onLog = $onLog;
     }
@@ -94,6 +105,11 @@ final class LiveVideoStreamer
     public static function resetZeroCopyCache(): void
     {
         self::$zeroCopyCudaUnavailable = false;
+    }
+
+    public static function resetNativeHostCache(): void
+    {
+        self::$nativeHostUnavailable = false;
     }
 
     public function __destruct()
@@ -341,7 +357,11 @@ final class LiveVideoStreamer
         bool $ffmpegAvailable,
         string $encoder = '',
         array $ffmpegFilters = [],
+        ?string $nativeHostBin = null,
     ): string {
+        if ($osEnv === OsEnvironment::Windows && $nativeHostBin !== null && $nativeHostBin !== '' && is_file($nativeHostBin) && !self::$nativeHostUnavailable) {
+            return self::CAPTURE_NATIVE_HOST;
+        }
         if (!$ffmpegAvailable) {
             return 'synthetic';
         }
@@ -364,6 +384,97 @@ final class LiveVideoStreamer
         }
 
         return 'synthetic';
+    }
+
+    /**
+     * Build safe shell-free argument list for the native C++17 rigmesh_stream_host binary.
+     *
+     * @return list<string>
+     */
+    public static function buildNativeHostCommand(
+        string $binaryPath,
+        string $tcpUri,
+        StreamProfile $profile,
+        bool $drawMouse = true,
+        bool $audioEnabled = true,
+        bool $syntheticTest = false,
+    ): array {
+        $w = max(160, $profile->width - ($profile->width % 2));
+        $h = max(120, $profile->height - ($profile->height % 2));
+        $fps = max(5, min(120, $profile->fps));
+        $kbps = max(500, min(50_000, $profile->bitrateKbps));
+        $cmd = [
+            $binaryPath,
+            '--tcp', $tcpUri,
+            '--width', (string) $w,
+            '--height', (string) $h,
+            '--fps', (string) $fps,
+            '--bitrate', (string) $kbps,
+            '--gop', '600',
+            '--draw-mouse', $drawMouse ? '1' : '0',
+            '--audio', $audioEnabled ? '1' : '0',
+        ];
+        if ($syntheticTest) {
+            $cmd[] = '--synthetic-test';
+        }
+
+        return $cmd;
+    }
+
+    /**
+     * Parse complete RMH1 16-byte big-endian framed packets emitted by rigmesh_stream_host.
+     *
+     * @return list<array{kind: int, flags: int, meta: int, pts_ms: int, payload: string}>
+     */
+    public static function parseFramedMessages(string &$buffer): array
+    {
+        $messages = [];
+        $offset = 0;
+        $bufLen = strlen($buffer);
+
+        while ($bufLen - $offset >= 4) {
+            if (substr($buffer, $offset, 4) !== 'RMH1') {
+                $magicPos = strpos($buffer, 'RMH1', $offset);
+                if ($magicPos === false) {
+                    $tail = substr($buffer, max($offset, $bufLen - 3));
+                    $buffer = strlen($tail) > 0 && str_starts_with('RMH1', $tail) ? $tail : '';
+
+                    return $messages;
+                }
+                $offset = $magicPos;
+            }
+            if ($bufLen - $offset < 16) {
+                break;
+            }
+            /** @var array{kind: int, flags: int, meta: int, len: int, pts: int} $hdr */
+            $hdr = unpack('Ckind/Cflags/nmeta/Nlen/Npts', $buffer, $offset + 4);
+            $payloadLen = $hdr['len'];
+            if ($payloadLen > 16_777_216 || ($hdr['kind'] !== 1 && $hdr['kind'] !== 2 && $hdr['kind'] !== 3)) {
+                $offset += 4;
+                continue;
+            }
+            if ($bufLen - $offset < 16 + $payloadLen) {
+                break;
+            }
+            $payload = $payloadLen > 0 ? substr($buffer, $offset + 16, $payloadLen) : '';
+            $messages[] = [
+                'kind' => $hdr['kind'],
+                'flags' => $hdr['flags'],
+                'meta' => $hdr['meta'],
+                'pts_ms' => $hdr['pts'],
+                'payload' => $payload,
+            ];
+            $offset += 16 + $payloadLen;
+        }
+
+        if ($offset > 0) {
+            $buffer = $offset >= $bufLen ? '' : substr($buffer, $offset);
+        }
+        if (strlen($buffer) > self::MAX_BUFFER_BYTES) {
+            $buffer = '';
+        }
+
+        return $messages;
     }
 
     /**
@@ -469,6 +580,7 @@ final class LiveVideoStreamer
 
     public function stop(): void
     {
+        $wasNative = $this->isNativeHost();
         $this->running = false;
         if ($this->watchdogTimer !== null) {
             $this->loop->cancelTimer($this->watchdogTimer);
@@ -487,6 +599,10 @@ final class LiveVideoStreamer
             $this->tcpServer = null;
         }
         if (is_resource($this->stdinPipe)) {
+            if ($wasNative) {
+                @fwrite($this->stdinPipe, "QUIT\n");
+                @fflush($this->stdinPipe);
+            }
             @fclose($this->stdinPipe);
             $this->stdinPipe = null;
         }
@@ -504,6 +620,64 @@ final class LiveVideoStreamer
         $this->cachedPps = '';
         $this->pendingAu = '';
         $this->pendingIsKeyframe = false;
+    }
+
+    public function isNativeHost(): bool
+    {
+        return $this->captureSource === self::CAPTURE_NATIVE_HOST
+            && $this->nativeHostBin !== null
+            && $this->nativeHostBin !== '';
+    }
+
+    public function requestIdr(): bool
+    {
+        return $this->sendNativeCommand("IDR\n");
+    }
+
+    public function updateBitrate(int $bitrateKbps): bool
+    {
+        $kbps = max(500, min(50_000, $bitrateKbps));
+        if (!$this->sendNativeCommand("BITRATE {$kbps}\n")) {
+            return false;
+        }
+        if ($this->activeProfile !== null) {
+            $this->activeProfile = $this->activeProfile->withBitrateKbps($kbps);
+        }
+
+        return true;
+    }
+
+    public function setDrawMouseLive(bool $drawMouse): bool
+    {
+        $this->drawMouse = $drawMouse;
+
+        return $this->sendNativeCommand($drawMouse ? "DRAW_MOUSE 1\n" : "DRAW_MOUSE 0\n");
+    }
+
+    public function setAudioEnabled(bool $enabled): bool
+    {
+        $this->audioEnabled = $enabled;
+
+        return $this->sendNativeCommand($enabled ? "AUDIO 1\n" : "AUDIO 0\n");
+    }
+
+    public function audioEnabled(): bool
+    {
+        return $this->audioEnabled;
+    }
+
+    private function sendNativeCommand(string $line): bool
+    {
+        if (!$this->isNativeHost() || !$this->running || !is_resource($this->stdinPipe)) {
+            return false;
+        }
+        $written = @fwrite($this->stdinPipe, $line);
+        if ($written === false || $written === 0) {
+            return false;
+        }
+        @fflush($this->stdinPipe);
+
+        return true;
     }
 
     public function isRunning(): bool
@@ -590,7 +764,9 @@ final class LiveVideoStreamer
         $this->running = true;
         $this->startedAt = microtime(true);
 
-        $server->on('connection', function (ConnectionInterface $conn) use ($profile): void {
+        $nativeMode = $this->isNativeHost();
+
+        $server->on('connection', function (ConnectionInterface $conn) use ($profile, $nativeMode): void {
             if ($this->activeConn !== null) {
                 $conn->close();
 
@@ -598,11 +774,26 @@ final class LiveVideoStreamer
             }
             self::enableTcpNoDelay($conn);
             $this->activeConn = $conn;
-            $conn->on('data', function (string $chunk) use ($conn, $profile): void {
+            $conn->on('data', function (string $chunk) use ($conn, $profile, $nativeMode): void {
                 if (!$this->running) {
                     return;
                 }
                 $this->buffer .= $chunk;
+                if ($nativeMode) {
+                    $messages = self::parseFramedMessages($this->buffer);
+                    foreach ($messages as $msg) {
+                        if ($msg['kind'] === 1) {
+                            $this->emitUnit([
+                                'payload' => $msg['payload'],
+                                'is_keyframe' => ($msg['flags'] & 1) !== 0,
+                            ], $profile, $msg['pts_ms'] * 1000);
+                        } elseif ($msg['kind'] === 2) {
+                            $this->emitAudioFrame($msg['payload'], $msg['pts_ms'] * 1000);
+                        }
+                    }
+
+                    return;
+                }
                 $units = self::extractH264AccessUnits(
                     $this->buffer,
                     $this->cachedSps,
@@ -654,13 +845,25 @@ final class LiveVideoStreamer
         });
 
         $rawAddr = (string) $server->getAddress();
-        $tcpUri = 'tcp://' . preg_replace('#^tcp://#i', '', $rawAddr);
-        if (!str_contains($tcpUri, '?')) {
-            $tcpUri .= '?tcp_nodelay=1';
+        $cleanAddr = (string) preg_replace('#^tcp://#i', '', $rawAddr);
+        if ($nativeMode) {
+            $cmd = self::buildNativeHostCommand(
+                (string) $this->nativeHostBin,
+                $cleanAddr,
+                $profile,
+                $this->drawMouse,
+                $this->audioEnabled,
+                $this->nativeHostSyntheticTest,
+            );
+        } else {
+            $tcpUri = 'tcp://' . $cleanAddr;
+            if (!str_contains($tcpUri, '?')) {
+                $tcpUri .= '?tcp_nodelay=1';
+            }
+            $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource, $this->drawMouse);
         }
-        $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource, $this->drawMouse);
         $nullDev = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
-        $tmpErr = @tempnam(sys_get_temp_dir(), 'rigmesh-ff-');
+        $tmpErr = @tempnam(sys_get_temp_dir(), $nativeMode ? 'rigmesh-sh-' : 'rigmesh-ff-');
         $stderrTarget = is_string($tmpErr) && $tmpErr !== '' ? $tmpErr : $nullDev;
         $this->stderrFile = ($stderrTarget !== $nullDev) ? $stderrTarget : null;
         $pipes = [];
@@ -677,7 +880,11 @@ final class LiveVideoStreamer
             ['bypass_shell' => true],
         );
         if (!is_resource($proc)) {
-            $this->handleUnexpectedExitOrClose("Failed to spawn ffmpeg ({$this->activeEncoder}).");
+            $this->handleUnexpectedExitOrClose(
+                $nativeMode
+                    ? 'Failed to spawn native rigmesh_stream_host.'
+                    : "Failed to spawn ffmpeg ({$this->activeEncoder}).",
+            );
 
             return;
         }
@@ -694,7 +901,7 @@ final class LiveVideoStreamer
                 return;
             }
             if (!is_resource($this->proc)) {
-                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}) process handle closed unexpectedly.");
+                $this->handleUnexpectedExitOrClose("Capture ({$this->activeEncoder}/{$this->captureSource}) process handle closed unexpectedly.");
 
                 return;
             }
@@ -705,7 +912,7 @@ final class LiveVideoStreamer
                 return;
             }
             if ($this->framesEmitted === 0 && (microtime(true) - $this->startedAt) >= 2.5) {
-                $this->handleUnexpectedExitOrClose("ffmpeg ({$this->activeEncoder}/{$this->captureSource}) produced no frames within 2.5s");
+                $this->handleUnexpectedExitOrClose("Capture ({$this->activeEncoder}/{$this->captureSource}) produced no frames within 2.5s");
             }
         });
     }
@@ -713,19 +920,35 @@ final class LiveVideoStreamer
     /**
      * @param array{payload: string, is_keyframe: bool} $unit
      */
-    private function emitUnit(array $unit, StreamProfile $profile): void
+    private function emitUnit(array $unit, StreamProfile $profile, ?int $ptsUs = null): void
     {
         $this->frameSeq++;
         $this->framesEmitted++;
         $frame = new EncodedFrame(
             track: MediaTrack::Video,
             frameId: $this->frameSeq,
-            ptsUs: (int) (hrtime(true) / 1_000),
+            ptsUs: $ptsUs ?? (int) (hrtime(true) / 1_000),
             isKeyframe: $unit['is_keyframe'],
             codec: 'h264',
             payload: $unit['payload'],
             width: $profile->width,
             height: $profile->height,
+        );
+        ($this->onFrame)($frame);
+    }
+
+    private function emitAudioFrame(string $payload, int $ptsUs): void
+    {
+        $this->audioFrameSeq++;
+        $frame = new EncodedFrame(
+            track: MediaTrack::Audio,
+            frameId: $this->audioFrameSeq,
+            ptsUs: $ptsUs,
+            isKeyframe: true,
+            codec: 'ima-adpcm',
+            payload: $payload,
+            width: 0,
+            height: 0,
         );
         ($this->onFrame)($frame);
     }
@@ -740,19 +963,26 @@ final class LiveVideoStreamer
         $stderrTail = $this->readStderrTail();
         $errMsg = $stderrTail !== ''
             ? $stderrTail
-            : ($fallbackReason !== '' ? $fallbackReason : "ffmpeg ({$failedEncoder}/{$failedCapture}) stopped unexpectedly.");
+            : ($fallbackReason !== '' ? $fallbackReason : "Capture ({$failedEncoder}/{$failedCapture}) stopped unexpectedly.");
         $this->lastError = $errMsg;
 
-        $canFallbackZeroCopy = $this->framesEmitted === 0
+        $canFallbackNativeHost = $this->framesEmitted === 0
+            && $this->captureSource === self::CAPTURE_NATIVE_HOST
+            && !$this->triedNativeHostFallback
+            && $this->activeProfile !== null;
+        $canFallbackZeroCopy = !$canFallbackNativeHost
+            && $this->framesEmitted === 0
             && $this->captureSource === self::CAPTURE_DDAGRAB_CUDA
             && !$this->triedZeroCopyFallback
             && $this->activeProfile !== null;
-        $canFallbackCapture = !$canFallbackZeroCopy
+        $canFallbackCapture = !$canFallbackNativeHost
+            && !$canFallbackZeroCopy
             && $this->framesEmitted === 0
             && $this->captureSource === 'ddagrab'
             && !$this->triedCaptureFallback
             && $this->activeProfile !== null;
-        $canFallbackEncoder = !$canFallbackZeroCopy
+        $canFallbackEncoder = !$canFallbackNativeHost
+            && !$canFallbackZeroCopy
             && !$canFallbackCapture
             && $this->framesEmitted === 0
             && $this->activeEncoder !== 'libx264'
@@ -763,7 +993,32 @@ final class LiveVideoStreamer
         $profile = $this->activeProfile;
         $this->stop();
 
-        if ($canFallbackZeroCopy && $profile !== null) {
+        if ($canFallbackNativeHost && $profile !== null) {
+            $this->triedNativeHostFallback = true;
+            if ($this->cacheZeroCopyFailure) {
+                self::$nativeHostUnavailable = true;
+            }
+            $nextCapture = ($this->osEnv === OsEnvironment::Windows)
+                ? (
+                    $this->activeEncoder === 'h264_nvenc'
+                    && !self::$zeroCopyCudaUnavailable
+                    && in_array('ddagrab', $this->ffmpegFilters, true)
+                    && in_array('hwmap', $this->ffmpegFilters, true)
+                    && in_array('scale_cuda', $this->ffmpegFilters, true)
+                        ? self::CAPTURE_DDAGRAB_CUDA
+                        : 'ddagrab'
+                )
+                : 'x11grab';
+            $this->logWarning("Native stream host failed ({$errMsg}); falling back to {$nextCapture} with {$this->activeEncoder}.");
+            $this->captureSource = $nextCapture;
+            try {
+                $this->startInternal($profile);
+            } catch (Throwable $e) {
+                $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->logWarning("Fallback capture {$nextCapture} failed: {$this->lastError}");
+                $this->stop();
+            }
+        } elseif ($canFallbackZeroCopy && $profile !== null) {
             $this->logWarning("Zero-copy {$failedCapture} failed ({$errMsg}); falling back to ddagrab with {$this->activeEncoder}.");
             $this->triedZeroCopyFallback = true;
             if ($this->cacheZeroCopyFailure) {

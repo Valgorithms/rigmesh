@@ -680,6 +680,7 @@
           <button id="modePcBtn" class="active" title="Direct mouse + keyboard (use Game Lock for FPS)">PC Mode</button>
           <button id="lockMouseBtn" title="Lock cursor for games / relative mouse (Esc to unlock)">Game Lock</button>
           <button id="remoteCursorBtn" class="active" title="Toggle remote captured cursor (hide in Direct Mouse Mode to avoid double cursor)">Remote Cursor: On</button>
+          <button id="audioBtn" title="Toggle remote 48 kHz stereo audio (IMA-ADPCM)">Audio: Off</button>
           <button id="modeTouchBtn" title="Direct tap and drag for Android">Touch Mode</button>
           <button id="navBackBtn">Back</button>
           <button id="navHomeBtn">Home</button>
@@ -1354,8 +1355,8 @@
     if (m === 'synthetic') return 'synthetic';
     const parts = m.split(':');
     if (parts.length === 3 && parts[0] === 'live-ffmpeg') {
-      const cap = parts[2] === 'ddagrab-cuda' ? 'ddagrab-gpu' : parts[2];
-      const enc = parts[1].replace(/^h264_/, '').replace(/^lib/, '');
+      const cap = parts[2] === 'native-host' ? 'native-dxgi' : (parts[2] === 'ddagrab-cuda' ? 'ddagrab-gpu' : parts[2]);
+      const enc = parts[2] === 'native-host' ? 'mf' : parts[1].replace(/^h264_/, '').replace(/^lib/, '');
       return `${cap}/${enc}`;
     }
     return m;
@@ -1830,17 +1831,113 @@
         reconnectTimer = null;
       }
     };
+    const IMA_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+    const IMA_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+    const audioBtnEl = $('audioBtn');
+    let audioEnabled = false;
+    let audioCtx = null;
+    let audioNextTime = 0;
+
+    function decodeImaAdpcmStereo(u8) {
+      if (u8.byteLength < 8) return null;
+      let predL = u8[0] | (u8[1] << 8); if (predL & 0x8000) predL -= 0x10000;
+      let idxL = Math.max(0, Math.min(88, u8[2]));
+      let predR = u8[4] | (u8[5] << 8); if (predR & 0x8000) predR -= 0x10000;
+      let idxR = Math.max(0, Math.min(88, u8[6]));
+      const n = u8.byteLength - 8;
+      const left = new Float32Array(n);
+      const right = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const b = u8[8 + i];
+        const nL = b & 0x0f;
+        const sL = IMA_STEP[idxL];
+        let dL = sL >> 3;
+        if (nL & 4) dL += sL;
+        if (nL & 2) dL += sL >> 1;
+        if (nL & 1) dL += sL >> 2;
+        predL = (nL & 8) ? predL - dL : predL + dL;
+        if (predL > 32767) predL = 32767; else if (predL < -32768) predL = -32768;
+        idxL = Math.max(0, Math.min(88, idxL + IMA_IDX[nL]));
+        left[i] = predL / 32768;
+
+        const nR = (b >> 4) & 0x0f;
+        const sR = IMA_STEP[idxR];
+        let dR = sR >> 3;
+        if (nR & 4) dR += sR;
+        if (nR & 2) dR += sR >> 1;
+        if (nR & 1) dR += sR >> 2;
+        predR = (nR & 8) ? predR - dR : predR + dR;
+        if (predR > 32767) predR = 32767; else if (predR < -32768) predR = -32768;
+        idxR = Math.max(0, Math.min(88, idxR + IMA_IDX[nR]));
+        right[i] = predR / 32768;
+      }
+      return { left, right };
+    }
+
+    function ensureAudioCtx() {
+      if (!audioCtx && typeof AudioContext !== 'undefined') {
+        audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+        audioNextTime = 0;
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    window.__rigmeshStopAudio = () => {
+      if (audioCtx) {
+        try { audioCtx.close(); } catch (_) {}
+        audioCtx = null;
+        audioNextTime = 0;
+      }
+    };
+
+    function handleAudioMessage(buffer) {
+      if (!audioBtnEl || !audioBtnEl.classList.contains('active') || buffer.byteLength <= 22) return;
+      const ctx = ensureAudioCtx();
+      if (!ctx || ctx.state !== 'running') return;
+      const decoded = decodeImaAdpcmStereo(new Uint8Array(buffer, 14));
+      if (!decoded || decoded.left.length === 0) return;
+      const ab = ctx.createBuffer(2, decoded.left.length, 48000);
+      ab.copyToChannel(decoded.left, 0);
+      ab.copyToChannel(decoded.right, 1);
+      const src = ctx.createBufferSource();
+      src.buffer = ab;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (audioNextTime < now + 0.015 || audioNextTime > now + 0.080) {
+        audioNextTime = now + 0.025;
+      }
+      src.start(audioNextTime);
+      audioNextTime += ab.duration;
+    }
+
+    if (audioBtnEl && !audioBtnEl.dataset.audioBound) {
+      audioBtnEl.dataset.audioBound = '1';
+      audioBtnEl.addEventListener('click', () => {
+        const nextOn = !audioBtnEl.classList.contains('active');
+        audioBtnEl.classList.toggle('active', nextOn);
+        audioBtnEl.textContent = nextOn ? 'Audio: On' : 'Audio: Off';
+        if (nextOn) ensureAudioCtx();
+        else if (window.__rigmeshStopAudio) window.__rigmeshStopAudio();
+      });
+    }
+
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         try {
           handleServerMessage(JSON.parse(ev.data));
         } catch (_) {}
-      } else if (ev.data instanceof ArrayBuffer) {
-        handleVideoMessage(ev.data);
+      } else if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 0) {
+        const tag = new DataView(ev.data).getUint8(0);
+        if (tag === 0x01) handleVideoMessage(ev.data);
+        else if (tag === 0x02) handleAudioMessage(ev.data);
       }
     };
     ws.onclose = () => {
       viewerConnected = false;
+      if (window.__rigmeshStopAudio) window.__rigmeshStopAudio();
       if (quitting) return;
       $('reconnectBanner').classList.add('visible');
       if (!reconnectTimer) {
@@ -2027,6 +2124,7 @@
   $('disconnectBtn').addEventListener('click', () => {
     flushPendingMouse(true);
     flushPendingAbs(true);
+    if (window.__rigmeshStopAudio) window.__rigmeshStopAudio();
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     sendJson({ type: 'disconnect' });
   });

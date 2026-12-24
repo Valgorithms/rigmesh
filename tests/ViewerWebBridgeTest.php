@@ -684,4 +684,27 @@ final class ViewerWebBridgeTest extends TestCase
         }
         @rmdir($dir);
     }
+
+    public function testPackAudioMessageHeaderAndPayload(): void
+    {
+        $payload = str_repeat("\x5A", 488);
+        $frame = new EncodedFrame(
+            track: MediaTrack::Audio,
+            frameId: 77,
+            ptsUs: 123_456,
+            isKeyframe: true,
+            codec: 'ima-adpcm',
+            payload: $payload,
+            width: 0,
+            height: 0,
+        );
+        $packed = ViewerWebBridge::packAudioMessage($frame);
+        self::assertSame(14 + 488, strlen($packed));
+        self::assertSame(0x02, ord($packed[0]));
+        self::assertSame(0x00, ord($packed[1]));
+        $hdr = unpack('Nid/Jpts', $packed, 2);
+        self::assertSame(77, $hdr['id']);
+        self::assertSame(123_456, $hdr['pts']);
+        self::assertSame($payload, substr($packed, 14));
+    }
 }

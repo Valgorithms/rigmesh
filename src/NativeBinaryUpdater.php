@@ -136,7 +136,7 @@ final class NativeBinaryUpdater
             $stagingDir = $targetDir . DIRECTORY_SEPARATOR . '.rigmesh-staging-' . bin2hex(random_bytes(4));
             try {
                 $verifiedPath = $this->updater->downloadAndVerify($release, $stagingDir);
-                if ($this->osEnv !== OsEnvironment::Windows && $type === 'hid_bridge') {
+                if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host')) {
                     @chmod($verifiedPath, 0755);
                 }
 
@@ -144,7 +144,7 @@ final class NativeBinaryUpdater
                 $swap = $this->updater->applyAtomically($verifiedPath, $targetPath, $healthCheck);
 
                 if ($swap['applied']) {
-                    if ($this->osEnv !== OsEnvironment::Windows && $type === 'hid_bridge') {
+                    if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host')) {
                         @chmod($targetPath, 0755);
                     }
                     file_put_contents($versionFile, (string) $check->latestVersion . "\n");
@@ -226,6 +226,13 @@ final class NativeBinaryUpdater
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-peripherals' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'hid_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_hid_bridge.exe',
                 'type' => 'hid_bridge',
             ];
+            $targets[] = [
+                'id' => 'stream_host',
+                'repository' => 'Valgorithms/rigmesh-stream',
+                'pattern' => '/rigmesh-stream-host-.*-windows-x86_64\.exe$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-stream' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'stream_host' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_stream_host.exe',
+                'type' => 'stream_host',
+            ];
             if ($includeVgpuIcd) {
                 $targets[] = [
                     'id' => 'vgpu_icd',
@@ -242,6 +249,13 @@ final class NativeBinaryUpdater
                 'pattern' => '/rigmesh-hid-bridge-.*-linux-x86_64$/',
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-peripherals' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'hid_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_hid_bridge',
                 'type' => 'hid_bridge',
+            ];
+            $targets[] = [
+                'id' => 'stream_host',
+                'repository' => 'Valgorithms/rigmesh-stream',
+                'pattern' => '/rigmesh-stream-host-.*-linux-x86_64$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-stream' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'stream_host' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_stream_host',
+                'type' => 'stream_host',
             ];
             if ($includeVgpuIcd) {
                 $targets[] = [
@@ -262,7 +276,7 @@ final class NativeBinaryUpdater
      */
     private function buildDefaultHealthCheck(string $type): callable
     {
-        if ($type === 'hid_bridge') {
+        if ($type === 'hid_bridge' || $type === 'stream_host') {
             return static function (string $path): bool {
                 $pipes = [];
                 $proc = @proc_open(
