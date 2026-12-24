@@ -1449,6 +1449,24 @@ PY;
         }
     }
 
+    public function testHardwareValidationHarnessCliAndPrivacyRedaction(): void
+    {
+        $harness = new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness(OsEnvironment::LinuxNative);
+        $report = $harness->run([
+            'bench_encoders' => false,
+            'samples' => 2,
+        ]);
+
+        self::assertSame('rigmesh.validation.report.v1', $report['schema']);
+        self::assertFalse($report['wan']['public_wan_tested']);
+        self::assertTrue($report['wan']['stun']['reachable']);
+        self::assertTrue($report['wan']['direct_udp']['reachable']);
+        self::assertTrue($report['wan']['blind_relay']['reachable']);
+        self::assertTrue($report['wan']['media_fragment_burst']['passed']);
+        self::assertCount(8, $report['checklist']);
+        self::assertStringNotContainsString('127.0.0.1', (string) json_encode($report));
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'

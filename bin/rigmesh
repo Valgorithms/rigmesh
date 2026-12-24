@@ -61,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.6.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.7.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -155,6 +155,78 @@ if ($cmd === 'serve-vgpu') {
     }
     echo json_encode($info, JSON_UNESCAPED_SLASHES) . PHP_EOL;
     Loop::run();
+    exit(0);
+}
+
+if ($cmd === 'validate-hardware') {
+    $benchEncoders = false;
+    $liveHid = false;
+    $hidBin = null;
+    $stun = null;
+    $stun2 = null;
+    $udpPeer = null;
+    $relay = null;
+    $samples = 8;
+    $outFile = null;
+
+    for ($i = 2; $i < count($argv); $i++) {
+        $arg = $argv[$i];
+        if ($arg === '--bench-encoders') {
+            $benchEncoders = true;
+        } elseif ($arg === '--live-hid') {
+            $liveHid = true;
+        } elseif ($arg === '--hid-bin' && isset($argv[$i + 1])) {
+            $hidBin = $argv[++$i];
+        } elseif ($arg === '--stun' && isset($argv[$i + 1])) {
+            $stun = $argv[++$i];
+        } elseif ($arg === '--stun2' && isset($argv[$i + 1])) {
+            $stun2 = $argv[++$i];
+        } elseif ($arg === '--udp-peer' && isset($argv[$i + 1])) {
+            $udpPeer = $argv[++$i];
+        } elseif ($arg === '--relay' && isset($argv[$i + 1])) {
+            $relay = $argv[++$i];
+        } elseif ($arg === '--samples' && isset($argv[$i + 1])) {
+            $samples = max(1, (int) $argv[++$i]);
+        } elseif ($arg === '--out' && isset($argv[$i + 1])) {
+            $outFile = $argv[++$i];
+        }
+    }
+
+    if ($hidBin === null) {
+        foreach ([
+            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/Release/rigmesh_hid_bridge.exe',
+            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge.exe',
+            $root . '/components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge',
+        ] as $candidate) {
+            if (is_file($candidate)) {
+                $hidBin = $candidate;
+                break;
+            }
+        }
+    }
+
+    $harness = new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv);
+    $report = $harness->run([
+        'bench_encoders' => $benchEncoders,
+        'hid_bin' => $hidBin,
+        'live_hid' => $liveHid,
+        'stun' => $stun,
+        'stun2' => $stun2,
+        'udp_peer' => $udpPeer,
+        'relay' => $relay,
+        'samples' => $samples,
+    ]);
+    $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    if ($outFile !== null) {
+        $dir = dirname($outFile);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+        file_put_contents($outFile, $json);
+        fwrite(STDERR, "Saved sanitized validation report to {$outFile}\n");
+    } else {
+        echo $json;
+    }
     exit(0);
 }
 
