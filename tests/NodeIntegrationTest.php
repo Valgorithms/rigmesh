@@ -2539,6 +2539,203 @@ PY;
         }
     }
 
+    public function testLiveFfmpegAnnexBStreamingOverEncryptedUdpEndToEnd(): void
+    {
+        // 1. Unit-test Annex-B NAL parser across split TCP chunks (SPS + PPS + IDR + P-frame + partial tail)
+        $spsNal = "\x67\x42\xC0\x14\x95\xA0";
+        $ppsNal = "\x68\xCE\x3C\x80";
+        $idrNal = "\x65\x88\x84\x00\x33";
+        $pNal = "\x41\x9A\x24\x6C";
+        $streamBytes = "\x00\x00\x00\x01{$spsNal}\x00\x00\x01{$ppsNal}\x00\x00\x00\x01{$idrNal}\x00\x00\x00\x01{$pNal}\x00\x00\x00\x01\x41\xAA";
+
+        $buf = '';
+        $cachedSps = '';
+        $cachedPps = '';
+        $units = [];
+        for ($i = 0; $i < strlen($streamBytes); $i += 4) {
+            $buf .= substr($streamBytes, $i, 4);
+            $units = [...$units, ...\Valgorithms\Rigmesh\LiveVideoStreamer::extractH264AccessUnits($buf, $cachedSps, $cachedPps)];
+        }
+        self::assertCount(2, $units);
+        self::assertTrue($units[0]['is_keyframe']);
+        self::assertStringContainsString($spsNal, $units[0]['payload']);
+        self::assertStringContainsString($ppsNal, $units[0]['payload']);
+        self::assertStringContainsString($idrNal, $units[0]['payload']);
+        self::assertFalse($units[1]['is_keyframe']);
+        self::assertSame("\x00\x00\x00\x01{$pNal}", $units[1]['payload']);
+        self::assertSame("\x00\x00\x00\x01\x41\xAA", $buf);
+
+        // 2. Skip only the live subprocess portion when ffmpeg is not installed
+        $probe = \Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe::probeHost(\Valgorithms\Rigmesh\Env\HostOsDetector::detect());
+        if (!$probe['ffmpeg_available']) {
+            self::assertTrue(true);
+
+            return;
+        }
+
+        $root = dirname(__DIR__);
+        $bin = $root . '/bin/rigmesh';
+        $baseDir = sys_get_temp_dir() . '/rigmesh-stream-e2e-' . bin2hex(random_bytes(6));
+        $dirHost = $baseDir . '/host';
+        $dirClient = $baseDir . '/client';
+        mkdir($dirHost, 0700, true);
+        mkdir($dirClient, 0700, true);
+
+        $serverProc = null;
+        $serverPipes = [];
+
+        try {
+            $hostState = new \Valgorithms\Rigmesh\PersistentNodeState($dirHost);
+            $clientState = new \Valgorithms\Rigmesh\PersistentNodeState($dirClient);
+            $hostId = $hostState->loadOrCreateIdentity();
+            $clientId = $clientState->loadOrCreateIdentity();
+            $hostState->acceptPairingOffer((string) json_encode($clientState->createPairingOffer($clientId, 'stream-client')));
+            $clientState->acceptPairingOffer((string) json_encode($hostState->createPairingOffer($hostId, 'stream-host')));
+
+            $serverProc = proc_open(
+                [
+                    PHP_BINARY,
+                    $bin,
+                    '--state-dir', $dirHost,
+                    'serve',
+                    '--listen', '127.0.0.1:0',
+                    '--no-discovery',
+                    '--capture-source', 'lavfi',
+                    '--stream-encoder', 'libx264',
+                    '--stream-width', '320',
+                    '--stream-height', '180',
+                    '--stream-fps', '15',
+                    '--stream-bitrate', '800',
+                    '--label', 'stream-host',
+                ],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $serverPipes,
+                $root,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($serverProc);
+            fclose($serverPipes[0]);
+
+            $readyLine = trim((string) fgets($serverPipes[1]));
+            $ready = json_decode($readyLine, true);
+            if (!is_array($ready) || ($ready['schema'] ?? '') !== 'rigmesh.serve.ready.v1') {
+                $srvErr = (string) stream_get_contents($serverPipes[2]);
+                self::fail("serve did not emit ready JSON (got '{$readyLine}'). Stderr: {$srvErr}");
+            }
+            self::assertSame('live-ffmpeg:libx264:lavfi', $ready['stream_video_mode'] ?? null);
+            $udpAddr = (string) ($ready['udp_address'] ?? '');
+            self::assertNotSame('', $udpAddr);
+
+            $loop = \React\EventLoop\Factory::create();
+            $client = new \Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient(
+                $udpAddr,
+                $clientId,
+                $clientState->loadTrustStore(),
+                3.0,
+                $loop,
+            );
+            $reassembler = new \Valgorithms\Rigmesh\Stream\Packet\FrameReassembler();
+            $assembled = [];
+            $sessionId = '';
+
+            $client->onDatagram(static function (string $datagram) use ($reassembler, &$assembled, $client, &$sessionId, $loop): void {
+                try {
+                    $frame = $reassembler->ingest($datagram);
+                } catch (Throwable) {
+                    return;
+                }
+                if ($frame !== null) {
+                    $assembled[] = $frame;
+                    if (count($assembled) >= 2 && $sessionId !== '') {
+                        $sid = $sessionId;
+                        $sessionId = '';
+                        $client->sendFrame(new \Valgorithms\Rigmesh\Protocol\Framing\Frame([
+                            'op' => 'stream_close',
+                            'session_id' => $sid,
+                        ]))->finally(static function () use ($client, $loop): void {
+                            $client->close();
+                            $loop->stop();
+                        });
+                    }
+                }
+            });
+
+            $loop->addTimer(6.0, static function () use ($client, $loop): void {
+                $client->close();
+                $loop->stop();
+            });
+
+            $client->sendFrame(new \Valgorithms\Rigmesh\Protocol\Framing\Frame([
+                'op' => 'stream_open',
+                'application_id' => 'desktop',
+                'profile' => [
+                    'width' => 320,
+                    'height' => 180,
+                    'fps' => 15,
+                    'bitrate_kbps' => 800,
+                    'video_codec' => 'h264',
+                ],
+            ]))->then(static function (\Valgorithms\Rigmesh\Protocol\Framing\Frame $reply) use (&$sessionId): void {
+                self::assertTrue($reply->header['ok'] ?? false);
+                $sessionId = (string) ($reply->header['session']['session_id'] ?? '');
+            });
+
+            $loop->run();
+
+            self::assertGreaterThanOrEqual(2, count($assembled), 'Expected at least 2 reassembled H.264 video frames over encrypted UDP.');
+            $keyframe = null;
+            foreach ($assembled as $f) {
+                if ($f->isKeyframe) {
+                    $keyframe = $f;
+                    break;
+                }
+            }
+            self::assertNotNull($keyframe, 'Expected at least 1 IDR keyframe.');
+            $kfBuf = $keyframe->payload;
+            $kfSps = '';
+            $kfPps = '';
+            $nalTypes = [];
+            $parts = preg_split('/\x00\x00\x00\x01|\x00\x00\x01/', $kfBuf) ?: [];
+            foreach ($parts as $part) {
+                if ($part !== '') {
+                    $nalTypes[] = ord($part[0]) & 0x1F;
+                }
+            }
+            self::assertContains(7, $nalTypes, 'Keyframe must contain SPS (NAL type 7).');
+            self::assertContains(8, $nalTypes, 'Keyframe must contain PPS (NAL type 8).');
+            self::assertContains(5, $nalTypes, 'Keyframe must contain IDR (NAL type 5).');
+        } finally {
+            if (is_resource($serverProc)) {
+                proc_terminate($serverProc);
+                foreach ($serverPipes as $pipe) {
+                    if (is_resource($pipe)) {
+                        fclose($pipe);
+                    }
+                }
+                proc_close($serverProc);
+            }
+            $cleanup = static function (string $dir) use (&$cleanup): void {
+                if (!is_dir($dir)) {
+                    return;
+                }
+                foreach (scandir($dir) ?: [] as $item) {
+                    if ($item === '.' || $item === '..') {
+                        continue;
+                    }
+                    $p = $dir . DIRECTORY_SEPARATOR . $item;
+                    if (is_dir($p)) {
+                        $cleanup($p);
+                    } else {
+                        @unlink($p);
+                    }
+                }
+                @rmdir($dir);
+            };
+            $cleanup($baseDir);
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'
