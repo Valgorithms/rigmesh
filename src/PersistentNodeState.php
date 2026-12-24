@@ -13,6 +13,7 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\TrustedPeer;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\StreamPresets;
 
 /**
  * Persists local Ed25519 identity, paired TrustStore, peer endpoints, and verified hardware features
@@ -477,16 +478,28 @@ final class PersistentNodeState
     }
 
     /**
-     * @return array{live_hid: bool, default_width: int, default_height: int, default_fps: int, default_bitrate_kbps: int}
+     * @return array{
+     *   live_hid: bool,
+     *   default_width: int,
+     *   default_height: int,
+     *   default_fps: int,
+     *   default_bitrate_kbps: int,
+     *   default_preset: string,
+     *   default_filter: string,
+     *   integer_scale: bool
+     * }
      */
     public function loadDesktopPrefs(): array
     {
         $defaults = [
             'live_hid' => false,
-            'default_width' => 1280,
-            'default_height' => 720,
+            'default_width' => StreamPresets::DEFAULT_WIDTH,
+            'default_height' => StreamPresets::DEFAULT_HEIGHT,
             'default_fps' => 30,
             'default_bitrate_kbps' => 4000,
+            'default_preset' => StreamPresets::ID_SMOOTH_DEFAULT,
+            'default_filter' => StreamPresets::FILTER_LINEAR,
+            'integer_scale' => false,
         ];
         $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
         if (!is_file($path)) {
@@ -496,10 +509,13 @@ final class PersistentNodeState
 
         return [
             'live_hid' => (bool) ($data['live_hid'] ?? $defaults['live_hid']),
-            'default_width' => max(160, min(3840, (int) ($data['default_width'] ?? $defaults['default_width']))),
-            'default_height' => max(120, min(2160, (int) ($data['default_height'] ?? $defaults['default_height']))),
-            'default_fps' => max(15, min(120, (int) ($data['default_fps'] ?? $defaults['default_fps']))),
-            'default_bitrate_kbps' => max(500, min(50_000, (int) ($data['default_bitrate_kbps'] ?? $defaults['default_bitrate_kbps']))),
+            'default_width' => max(StreamPresets::MIN_WIDTH, min(StreamPresets::MAX_WIDTH, (int) ($data['default_width'] ?? $defaults['default_width']))),
+            'default_height' => max(StreamPresets::MIN_HEIGHT, min(StreamPresets::MAX_HEIGHT, (int) ($data['default_height'] ?? $defaults['default_height']))),
+            'default_fps' => max(StreamPresets::MIN_FPS, min(StreamPresets::MAX_FPS, (int) ($data['default_fps'] ?? $defaults['default_fps']))),
+            'default_bitrate_kbps' => max(StreamPresets::MIN_BITRATE_KBPS, min(StreamPresets::MAX_BITRATE_KBPS, (int) ($data['default_bitrate_kbps'] ?? $defaults['default_bitrate_kbps']))),
+            'default_preset' => StreamPresets::normalizePresetId((string) ($data['default_preset'] ?? $defaults['default_preset'])),
+            'default_filter' => StreamPresets::normalizeFilter((string) ($data['default_filter'] ?? $defaults['default_filter'])),
+            'integer_scale' => (bool) ($data['integer_scale'] ?? $defaults['integer_scale']),
         ];
     }
 
@@ -513,17 +529,26 @@ final class PersistentNodeState
             'schema' => 'rigmesh.desktop_prefs.v1',
             'live_hid' => array_key_exists('live_hid', $prefs) ? (bool) $prefs['live_hid'] : $current['live_hid'],
             'default_width' => array_key_exists('default_width', $prefs)
-                ? max(160, min(3840, (int) $prefs['default_width']))
+                ? max(StreamPresets::MIN_WIDTH, min(StreamPresets::MAX_WIDTH, (int) $prefs['default_width']))
                 : $current['default_width'],
             'default_height' => array_key_exists('default_height', $prefs)
-                ? max(120, min(2160, (int) $prefs['default_height']))
+                ? max(StreamPresets::MIN_HEIGHT, min(StreamPresets::MAX_HEIGHT, (int) $prefs['default_height']))
                 : $current['default_height'],
             'default_fps' => array_key_exists('default_fps', $prefs)
-                ? max(15, min(120, (int) $prefs['default_fps']))
+                ? max(StreamPresets::MIN_FPS, min(StreamPresets::MAX_FPS, (int) $prefs['default_fps']))
                 : $current['default_fps'],
             'default_bitrate_kbps' => array_key_exists('default_bitrate_kbps', $prefs)
-                ? max(500, min(50_000, (int) $prefs['default_bitrate_kbps']))
+                ? max(StreamPresets::MIN_BITRATE_KBPS, min(StreamPresets::MAX_BITRATE_KBPS, (int) $prefs['default_bitrate_kbps']))
                 : $current['default_bitrate_kbps'],
+            'default_preset' => array_key_exists('default_preset', $prefs)
+                ? StreamPresets::normalizePresetId((string) $prefs['default_preset'])
+                : $current['default_preset'],
+            'default_filter' => array_key_exists('default_filter', $prefs)
+                ? StreamPresets::normalizeFilter((string) $prefs['default_filter'])
+                : $current['default_filter'],
+            'integer_scale' => array_key_exists('integer_scale', $prefs)
+                ? (bool) $prefs['integer_scale']
+                : $current['integer_scale'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
     }

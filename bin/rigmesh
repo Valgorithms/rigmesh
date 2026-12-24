@@ -1528,12 +1528,21 @@ if ($cmd === 'delegate-test') {
 }
 
 if ($cmd === 'view') {
-    $parsed = parseCliArgs($cmdArgs, ['peer', 'port', 'width', 'height', 'fps', 'bitrate']);
+    $parsed = parseCliArgs($cmdArgs, ['peer', 'port', 'width', 'height', 'fps', 'bitrate', 'preset']);
+    $presetArg = trim((string) ($parsed['values']['preset'] ?? ''));
+    $activePresetMeta = null;
+    if ($presetArg !== '') {
+        $activePresetMeta = \Valgorithms\Rigmesh\Stream\StreamPresets::find($presetArg);
+        if ($activePresetMeta === null) {
+            fwrite(STDERR, 'Unknown preset: ' . $presetArg . ' (expected smooth-default or byond-pixel-crisp)' . PHP_EOL);
+            exit(1);
+        }
+    }
     $port = isset($parsed['values']['port']) ? max(0, min(65535, (int) $parsed['values']['port'])) : 0;
-    $width = isset($parsed['values']['width']) ? max(160, (int) $parsed['values']['width']) : 1280;
-    $height = isset($parsed['values']['height']) ? max(120, (int) $parsed['values']['height']) : 720;
-    $fps = isset($parsed['values']['fps']) ? max(15, min(120, (int) $parsed['values']['fps'])) : 30;
-    $bitrate = isset($parsed['values']['bitrate']) ? max(500, (int) $parsed['values']['bitrate']) : 4000;
+    $width = isset($parsed['values']['width']) ? max(160, (int) $parsed['values']['width']) : (int) ($activePresetMeta['width'] ?? 1280);
+    $height = isset($parsed['values']['height']) ? max(120, (int) $parsed['values']['height']) : (int) ($activePresetMeta['height'] ?? 720);
+    $fps = isset($parsed['values']['fps']) ? max(15, min(120, (int) $parsed['values']['fps'])) : (int) ($activePresetMeta['fps'] ?? 30);
+    $bitrate = isset($parsed['values']['bitrate']) ? max(500, min(50_000, (int) $parsed['values']['bitrate'])) : (int) ($activePresetMeta['bitrate_kbps'] ?? 4000);
     $initialPeer = trim((string) ($parsed['values']['peer'] ?? ''));
     $loop = Loop::get();
 
@@ -1548,6 +1557,13 @@ if ($cmd === 'view') {
         defaultFps: $fps,
         defaultBitrateKbps: $bitrate,
     );
+    if ($activePresetMeta !== null) {
+        $bridge->setRenderOptions(
+            $activePresetMeta['id'],
+            (string) $activePresetMeta['filter'],
+            (bool) $activePresetMeta['integer_scale'],
+        );
+    }
     $info = $bridge->start($port);
 
     $node->signals->onShutdown(static function () use ($bridge, $loop): void {
@@ -1561,6 +1577,7 @@ if ($cmd === 'view') {
         'url' => $info['url'],
         'host' => $info['host'],
         'port' => $info['port'],
+        'preset' => $activePresetMeta['id'] ?? \Valgorithms\Rigmesh\Stream\StreamPresets::ID_SMOOTH_DEFAULT,
         'peers' => $bridge->listPeers(),
     ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
     fflush(STDOUT);
@@ -1586,6 +1603,7 @@ if ($cmd === 'desktop') {
         'stream-bitrate',
         'stream-width',
         'stream-height',
+        'preset',
         'auto-update-interval',
         'pair-ttl',
     ]);
@@ -1608,16 +1626,28 @@ if ($cmd === 'desktop') {
     $autoUpdateInterval = $noAutoUpdate ? 0 : max(0, (int) ($opts['values']['auto-update-interval'] ?? 300));
 
     $desktopPrefs = $state->loadDesktopPrefs();
+    $presetArg = trim((string) ($opts['values']['preset'] ?? ''));
+    $desktopPresetMeta = null;
+    if ($presetArg !== '') {
+        $desktopPresetMeta = \Valgorithms\Rigmesh\Stream\StreamPresets::find($presetArg);
+        if ($desktopPresetMeta === null) {
+            fwrite(STDERR, 'Unknown preset: ' . $presetArg . ' (expected smooth-default or byond-pixel-crisp)' . PHP_EOL);
+            exit(1);
+        }
+    }
+    $streamPresetId = $desktopPresetMeta['id'] ?? $desktopPrefs['default_preset'];
+    $streamFilter = (string) ($desktopPresetMeta['filter'] ?? $desktopPrefs['default_filter']);
+    $streamIntegerScale = (bool) ($desktopPresetMeta['integer_scale'] ?? $desktopPrefs['integer_scale']);
     $liveHid = $desktopPrefs['live_hid'];
     if (isset($opts['flags']['live-hid'])) {
         $liveHid = true;
     } elseif (isset($opts['flags']['dry-run-hid'])) {
         $liveHid = false;
     }
-    $streamWidth = isset($opts['values']['stream-width']) ? max(160, (int) $opts['values']['stream-width']) : $desktopPrefs['default_width'];
-    $streamHeight = isset($opts['values']['stream-height']) ? max(120, (int) $opts['values']['stream-height']) : $desktopPrefs['default_height'];
-    $streamFps = isset($opts['values']['stream-fps']) ? max(15, min(120, (int) $opts['values']['stream-fps'])) : $desktopPrefs['default_fps'];
-    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(50_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
+    $streamWidth = isset($opts['values']['stream-width']) ? max(160, (int) $opts['values']['stream-width']) : (int) ($desktopPresetMeta['width'] ?? $desktopPrefs['default_width']);
+    $streamHeight = isset($opts['values']['stream-height']) ? max(120, (int) $opts['values']['stream-height']) : (int) ($desktopPresetMeta['height'] ?? $desktopPrefs['default_height']);
+    $streamFps = isset($opts['values']['stream-fps']) ? max(15, min(120, (int) $opts['values']['stream-fps'])) : (int) ($desktopPresetMeta['fps'] ?? $desktopPrefs['default_fps']);
+    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(50_000, (int) $opts['values']['stream-bitrate'])) : (int) ($desktopPresetMeta['bitrate_kbps'] ?? $desktopPrefs['default_bitrate_kbps']);
 
     if ($verifyEncodersOnBoot) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -1718,6 +1748,7 @@ if ($cmd === 'desktop') {
         &$desktopBridge,
         $streamHostBin,
         &$ffmpegFilters,
+        $streamPresetId,
     ): void {
         if ($liveVideoStreamer !== null) {
             $liveVideoStreamer->stop();
@@ -1772,6 +1803,7 @@ if ($cmd === 'desktop') {
             },
             nativeHostBin: $streamHostBin,
             ffmpegFilters: $ffmpegFilters,
+            pixelCrisp: $streamPresetId === \Valgorithms\Rigmesh\Stream\StreamPresets::ID_BYOND_PIXEL_CRISP,
         );
     };
     $rebuildLiveVideoStreamer();
@@ -1787,6 +1819,7 @@ if ($cmd === 'desktop') {
         defaultFps: $streamFps,
         defaultBitrateKbps: $streamBitrate,
     );
+    $viewerBridge->setRenderOptions($streamPresetId, $streamFilter, $streamIntegerScale);
 
     $exitCode = 0;
     $shutdownRequested = false;

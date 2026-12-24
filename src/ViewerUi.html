@@ -61,6 +61,17 @@
   #videoCanvas.fill {
     object-fit: cover;
   }
+  #videoCanvas.pixelated,
+  video.pixelated {
+    image-rendering: -moz-crisp-edges;
+    image-rendering: -webkit-optimize-contrast;
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+  }
+  #videoCanvas.integer-scale {
+    flex: 0 0 auto;
+    object-fit: fill;
+  }
   #toolbar {
     flex-shrink: 0;
     z-index: 20;
@@ -155,6 +166,8 @@
     <button id="lockMouseBtn" title="Lock cursor for games / relative mouse (Esc to unlock)">Game Lock</button>
     <button id="remoteCursorBtn" class="active" title="Toggle remote captured cursor (hide in Direct Mouse Mode to avoid double cursor)">Remote Cursor: On</button>
     <button id="audioBtn" title="Toggle remote 48 kHz stereo audio (IMA-ADPCM)">Audio: Off</button>
+    <button id="pixelCrispBtn" title="Toggle Pixel-Crisp (BYOND / 2D) preset: GL_NEAREST, pixelated canvas, integer scale, 60 fps, 48 kHz audio, direct input">Pixel-Crisp (BYOND / 2D)</button>
+    <button id="intScaleBtn" title="Snap aspect-fit scaling to integer multiples when viewport >= source resolution">Int Scale: Off</button>
     <button id="modeTouchBtn" title="Direct click-tap and drag-swipe for Android">Touch Mode</button>
     <button id="navBackBtn" title="Android Back">Back</button>
     <button id="navHomeBtn" title="Android Home">Home</button>
@@ -204,14 +217,108 @@
   };
 
   const appEl = document.getElementById('app');
+  const stageEl = document.getElementById('stage');
   const canvas = document.getElementById('videoCanvas');
+  const STREAM_PRESETS = {
+    'smooth-default': {
+      id: 'smooth-default',
+      label: 'Smooth (Default)',
+      fps: 30,
+      bitrate: 4000,
+      filter: 'linear',
+      integerScale: false,
+      audio: false,
+      directInput: true,
+      inputMode: 'pc',
+    },
+    'byond-pixel-crisp': {
+      id: 'byond-pixel-crisp',
+      label: 'Pixel-Crisp (BYOND / 2D)',
+      fps: 60,
+      bitrate: 20000,
+      filter: 'nearest',
+      integerScale: true,
+      audio: true,
+      directInput: true,
+      inputMode: 'pc',
+    },
+  };
   let canvasRectCache = null;
+  let scaleMode = 'fit';
+  let integerScale = false;
+  let filterMode = 'linear';
+  let activePreset = 'smooth-default';
+  let targetFps = 30;
+  let targetBitrate = 4000;
+  let presetSyncedFromServer = false;
+
+  function esc(val) {
+    return String(val ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  function computeIntegerFitRect(stageW, stageH, srcW, srcH, useIntegerScale) {
+    if (stageW <= 0 || stageH <= 0 || srcW <= 0 || srcH <= 0) {
+      return { width: Math.max(0, stageW), height: Math.max(0, stageH), offsetX: 0, offsetY: 0, scale: 1, integer: false };
+    }
+    if (useIntegerScale && stageW >= srcW && stageH >= srcH) {
+      const factor = Math.max(1, Math.floor(Math.min(stageW / srcW, stageH / srcH)));
+      const width = srcW * factor;
+      const height = srcH * factor;
+      return {
+        width,
+        height,
+        offsetX: (stageW - width) / 2,
+        offsetY: (stageH - height) / 2,
+        scale: factor,
+        integer: true,
+      };
+    }
+    const factor = Math.min(stageW / srcW, stageH / srcH);
+    const width = Math.max(1, Math.floor(srcW * factor));
+    const height = Math.max(1, Math.floor(srcH * factor));
+    return {
+      width,
+      height,
+      offsetX: (stageW - width) / 2,
+      offsetY: (stageH - height) / 2,
+      scale: factor,
+      integer: false,
+    };
+  }
+
   function refreshCanvasRect() {
     if (!canvas) return;
     const r = canvas.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) canvasRectCache = r;
   }
+
+  function applyCanvasLayout() {
+    if (!canvas) return;
+    if (integerScale && scaleMode === 'fit' && stageEl) {
+      const sr = stageEl.getBoundingClientRect();
+      const fit = computeIntegerFitRect(sr.width, sr.height, canvas.width || 1280, canvas.height || 720, true);
+      canvas.classList.add('integer-scale');
+      canvas.style.width = `${fit.width}px`;
+      canvas.style.height = `${fit.height}px`;
+    } else {
+      canvas.classList.remove('integer-scale');
+      canvas.style.width = '';
+      canvas.style.height = '';
+    }
+    refreshCanvasRect();
+  }
+
+  function syncPixelatedElements(nearest) {
+    if (canvas) canvas.classList.toggle('pixelated', nearest);
+    if (typeof document !== 'undefined' && document.querySelectorAll) {
+      document.querySelectorAll('video').forEach((v) => v.classList.toggle('pixelated', nearest));
+    }
+  }
+
   function initVideoRenderer(el) {
+    let activeFilter = 'linear';
     try {
       const gl = el.getContext('webgl2', {
         alpha: false,
@@ -264,17 +371,30 @@
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            const applyGlFilter = () => {
+              const glFilter = activeFilter === 'nearest' ? gl.NEAREST : gl.LINEAR;
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, glFilter);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, glFilter);
+            };
+            applyGlFilter();
             gl.clearColor(0, 0, 0, 1);
             return {
               name: 'WebGL2',
+              setFilter(mode) {
+                activeFilter = mode === 'nearest' ? 'nearest' : 'linear';
+                applyGlFilter();
+                syncPixelatedElements(activeFilter === 'nearest');
+              },
+              getFilter() {
+                return activeFilter;
+              },
               draw(frame, w, h) {
                 if (el.width !== w || el.height !== h) {
                   el.width = w;
                   el.height = h;
                   gl.viewport(0, 0, w, h);
-                  refreshCanvasRect();
+                  applyCanvasLayout();
                 }
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -291,11 +411,24 @@
     const ctx2d = el.getContext('2d', { alpha: false, desynchronized: true }) || el.getContext('2d');
     return {
       name: '2D',
+      setFilter(mode) {
+        activeFilter = mode === 'nearest' ? 'nearest' : 'linear';
+        syncPixelatedElements(activeFilter === 'nearest');
+        if (ctx2d && 'imageSmoothingEnabled' in ctx2d) {
+          ctx2d.imageSmoothingEnabled = activeFilter !== 'nearest';
+        }
+      },
+      getFilter() {
+        return activeFilter;
+      },
       draw(frame, w, h) {
         if (el.width !== w || el.height !== h) {
           el.width = w;
           el.height = h;
-          refreshCanvasRect();
+          applyCanvasLayout();
+        }
+        if (ctx2d && 'imageSmoothingEnabled' in ctx2d) {
+          ctx2d.imageSmoothingEnabled = activeFilter !== 'nearest';
         }
         ctx2d.drawImage(frame, 0, 0, el.width, el.height);
       },
@@ -308,9 +441,9 @@
   }
   const videoRenderer = initVideoRenderer(canvas);
   if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(() => refreshCanvasRect()).observe(canvas);
+    new ResizeObserver(() => applyCanvasLayout()).observe(stageEl || canvas);
   }
-  window.addEventListener('resize', refreshCanvasRect);
+  window.addEventListener('resize', applyCanvasLayout);
   window.addEventListener('scroll', refreshCanvasRect, { passive: true });
   const toolbar = document.getElementById('toolbar');
   const showHudBtn = document.getElementById('showHudBtn');
@@ -321,6 +454,9 @@
   const modePcBtn = document.getElementById('modePcBtn');
   const lockMouseBtn = document.getElementById('lockMouseBtn');
   const remoteCursorBtn = document.getElementById('remoteCursorBtn');
+  const audioBtn = document.getElementById('audioBtn');
+  const pixelCrispBtn = document.getElementById('pixelCrispBtn');
+  const intScaleBtn = document.getElementById('intScaleBtn');
   const modeTouchBtn = document.getElementById('modeTouchBtn');
   const navBackBtn = document.getElementById('navBackBtn');
   const navHomeBtn = document.getElementById('navHomeBtn');
@@ -341,7 +477,6 @@
   let inputMode = 'pc';
   let drawRemoteCursor = true;
   let autoModeSetForSession = false;
-  let scaleMode = 'fit';
   let touchPointerDown = false;
   let decoder = null;
   let currentCodecString = '';
@@ -698,29 +833,29 @@
     let drawH = ch;
     let offsetX = 0;
     let offsetY = 0;
-    if (scaleMode === 'fit') {
+    if (!canvas.classList.contains('integer-scale')) {
       const va = vw / vh;
       const ca = cw / ch;
-      if (ca > va) {
-        drawH = ch;
-        drawW = ch * va;
-        offsetX = (cw - drawW) / 2;
+      if (scaleMode === 'fit') {
+        if (ca > va) {
+          drawH = ch;
+          drawW = ch * va;
+          offsetX = (cw - drawW) / 2;
+        } else {
+          drawW = cw;
+          drawH = cw / va;
+          offsetY = (ch - drawH) / 2;
+        }
       } else {
-        drawW = cw;
-        drawH = cw / va;
-        offsetY = (ch - drawH) / 2;
-      }
-    } else {
-      const va = vw / vh;
-      const ca = cw / ch;
-      if (ca > va) {
-        drawW = cw;
-        drawH = cw / va;
-        offsetY = (ch - drawH) / 2;
-      } else {
-        drawH = ch;
-        drawW = ch * va;
-        offsetX = (cw - drawW) / 2;
+        if (ca > va) {
+          drawW = cw;
+          drawH = cw / va;
+          offsetY = (ch - drawH) / 2;
+        } else {
+          drawH = ch;
+          drawW = ch * va;
+          offsetX = (cw - drawW) / 2;
+        }
       }
     }
     const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left - offsetX) / Math.max(1, drawW)));
@@ -751,9 +886,170 @@
     }
   }
 
+  const IMA_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+  const IMA_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+  let audioEnabled = false;
+  let audioCtx = null;
+  let audioNextTime = 0;
+
+  function decodeImaAdpcmStereo(u8) {
+    if (u8.byteLength < 8) return null;
+    let predL = u8[0] | (u8[1] << 8); if (predL & 0x8000) predL -= 0x10000;
+    let idxL = Math.max(0, Math.min(88, u8[2]));
+    let predR = u8[4] | (u8[5] << 8); if (predR & 0x8000) predR -= 0x10000;
+    let idxR = Math.max(0, Math.min(88, u8[6]));
+    const n = u8.byteLength - 8;
+    const left = new Float32Array(n);
+    const right = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const b = u8[8 + i];
+      const nL = b & 0x0f;
+      const sL = IMA_STEP[idxL];
+      let dL = sL >> 3;
+      if (nL & 4) dL += sL;
+      if (nL & 2) dL += sL >> 1;
+      if (nL & 1) dL += sL >> 2;
+      predL = (nL & 8) ? predL - dL : predL + dL;
+      if (predL > 32767) predL = 32767; else if (predL < -32768) predL = -32768;
+      idxL = Math.max(0, Math.min(88, idxL + IMA_IDX[nL]));
+      left[i] = predL / 32768;
+
+      const nR = (b >> 4) & 0x0f;
+      const sR = IMA_STEP[idxR];
+      let dR = sR >> 3;
+      if (nR & 4) dR += sR;
+      if (nR & 2) dR += sR >> 1;
+      if (nR & 1) dR += sR >> 2;
+      predR = (nR & 8) ? predR - dR : predR + dR;
+      if (predR > 32767) predR = 32767; else if (predR < -32768) predR = -32768;
+      idxR = Math.max(0, Math.min(88, idxR + IMA_IDX[nR]));
+      right[i] = predR / 32768;
+    }
+    return { left, right };
+  }
+
+  function ensureAudioCtx() {
+    if (!audioCtx && typeof AudioContext !== 'undefined') {
+      try {
+        audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+        audioNextTime = 0;
+      } catch (_) {
+        audioCtx = null;
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function stopAudioPlayback() {
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      audioNextTime = 0;
+    }
+  }
+
+  function setAudioEnabled(nextOn) {
+    audioEnabled = Boolean(nextOn);
+    if (audioBtn) {
+      audioBtn.classList.toggle('active', audioEnabled);
+      audioBtn.textContent = audioEnabled ? 'Audio: On' : 'Audio: Off';
+    }
+    if (audioEnabled) ensureAudioCtx();
+    else stopAudioPlayback();
+  }
+
+  function handleAudioMessage(buffer) {
+    if (!audioEnabled || buffer.byteLength <= 22) return;
+    const ctx = ensureAudioCtx();
+    if (!ctx || ctx.state !== 'running') return;
+    const decoded = decodeImaAdpcmStereo(new Uint8Array(buffer, 14));
+    if (!decoded || decoded.left.length === 0) return;
+    const ab = ctx.createBuffer(2, decoded.left.length, 48000);
+    ab.copyToChannel(decoded.left, 0);
+    ab.copyToChannel(decoded.right, 1);
+    const src = ctx.createBufferSource();
+    src.buffer = ab;
+    src.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (audioNextTime < now + 0.015 || audioNextTime > now + 0.080) {
+      audioNextTime = now + 0.025;
+    }
+    src.start(audioNextTime);
+    audioNextTime += ab.duration;
+  }
+
+  function updatePresetButtons() {
+    if (pixelCrispBtn) {
+      pixelCrispBtn.classList.toggle('active', activePreset === 'byond-pixel-crisp');
+    }
+    if (intScaleBtn) {
+      intScaleBtn.classList.toggle('active', integerScale);
+      intScaleBtn.textContent = integerScale ? 'Int Scale: On' : 'Int Scale: Off';
+    }
+  }
+
+  function buildConnectPayload(target) {
+    return {
+      type: 'connect',
+      target,
+      draw_mouse: drawRemoteCursor,
+      preset: activePreset,
+      fps: targetFps,
+      bitrate: targetBitrate,
+      filter: filterMode,
+      integer_scale: integerScale,
+    };
+  }
+
+  function applyPreset(presetId, opts = {}) {
+    const key = STREAM_PRESETS[presetId] ? presetId : 'smooth-default';
+    const preset = STREAM_PRESETS[key];
+    activePreset = key;
+    filterMode = opts.overrideFilter === 'nearest' ? 'nearest' : (opts.overrideFilter === 'linear' ? 'linear' : preset.filter);
+    integerScale = typeof opts.overrideIntegerScale === 'boolean' ? opts.overrideIntegerScale : preset.integerScale;
+    targetFps = Number.isFinite(opts.overrideFps) ? opts.overrideFps : preset.fps;
+    targetBitrate = Number.isFinite(opts.overrideBitrate) ? opts.overrideBitrate : preset.bitrate;
+    videoRenderer.setFilter(filterMode);
+    if (integerScale) {
+      scaleMode = 'fit';
+      canvas.classList.remove('fill');
+      scaleBtn.textContent = 'Fit';
+    }
+    applyCanvasLayout();
+    updatePresetButtons();
+    if (opts.updateAudio !== false) {
+      setAudioEnabled(Boolean(preset.audio));
+    }
+    if (preset.directInput) {
+      setInputMode(preset.inputMode || 'pc');
+      if (connected && canvas) canvas.focus({ preventScroll: true });
+    }
+    if (opts.reconnect && connected) {
+      const activeTarget = (targetInput.value || peerSelect.value || '').trim();
+      if (activeTarget) {
+        resetDecoder(true);
+        showBanner(`Applying ${preset.label} (${targetFps} fps, ${Math.round(targetBitrate / 1000)} Mbps, ${filterMode})...`);
+        sendJson(buildConnectPayload(activeTarget));
+      }
+    }
+  }
+
   function handleStatus(st) {
     const wasConnected = connected;
     connected = Boolean(st.connected);
+    if (!presetSyncedFromServer && typeof st.preset === 'string' && STREAM_PRESETS[st.preset]) {
+      presetSyncedFromServer = true;
+      if (st.preset !== activePreset) {
+        applyPreset(st.preset, {
+          reconnect: false,
+          overrideFilter: st.filter,
+          overrideIntegerScale: typeof st.integer_scale === 'boolean' ? st.integer_scale : undefined,
+        });
+      }
+    }
     if (!connected) {
       autoModeSetForSession = false;
       resetDecoder(true);
@@ -783,9 +1079,10 @@
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       const qLen = decoder ? decoder.decodeQueueSize : 0;
       const modeTag = formatVideoMode(st.video_mode);
-      const modePart = modeTag ? ` • ${modeTag}` : '';
+      const modePart = modeTag ? ` • ${esc(modeTag)}` : '';
+      const filterPart = filterMode === 'nearest' ? ' • nearest' : '';
       const decPart = emaDecodeMs > 0 ? ` • dec=${emaDecodeMs.toFixed(1)}ms` : '';
-      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms${modePart} • ${videoRenderer.name}${decPart} • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
+      statsEl.innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms${modePart} • ${esc(videoRenderer.name)}${filterPart}${decPart} • ${esc(hidLabel)} • kf=${esc(st.keyframes ?? 0)} • q=${esc(qLen)} • drop=${esc(st.dropped)}`;
       if (lastDecodedCount === 0) {
         if (lastDecoderError) {
           showBanner(lastDecoderError, true);
@@ -808,6 +1105,33 @@
     }
   }
 
+  if (audioBtn) {
+    audioBtn.addEventListener('click', () => setAudioEnabled(!audioEnabled));
+  }
+  if (pixelCrispBtn) {
+    pixelCrispBtn.addEventListener('click', () => {
+      const next = activePreset === 'byond-pixel-crisp' ? 'smooth-default' : 'byond-pixel-crisp';
+      applyPreset(next, { reconnect: true });
+      if (!connected) {
+        showBanner(next === 'byond-pixel-crisp'
+          ? 'Pixel-Crisp (BYOND / 2D) armed: GL_NEAREST, pixelated canvas, integer scale, 60 fps, 48 kHz audio, direct input.'
+          : 'Smooth (Default) preset selected.');
+      }
+    });
+  }
+  if (intScaleBtn) {
+    intScaleBtn.addEventListener('click', () => {
+      integerScale = !integerScale;
+      if (integerScale) {
+        scaleMode = 'fit';
+        canvas.classList.remove('fill');
+        scaleBtn.textContent = 'Fit';
+      }
+      applyCanvasLayout();
+      updatePresetButtons();
+    });
+  }
+
   function connectWs() {
     if (!token) {
       showBanner('Missing viewer session token in URL. Launch with scripts/view-windows.ps1 or php bin/rigmesh view.');
@@ -822,97 +1146,6 @@
         showBanner('Ready — select a paired peer and click Connect.');
       }
     };
-    const IMA_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
-    const IMA_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
-    const audioBtn = document.getElementById('audioBtn');
-    let audioEnabled = false;
-    let audioCtx = null;
-    let audioNextTime = 0;
-
-    function decodeImaAdpcmStereo(u8) {
-      if (u8.byteLength < 8) return null;
-      let predL = u8[0] | (u8[1] << 8); if (predL & 0x8000) predL -= 0x10000;
-      let idxL = Math.max(0, Math.min(88, u8[2]));
-      let predR = u8[4] | (u8[5] << 8); if (predR & 0x8000) predR -= 0x10000;
-      let idxR = Math.max(0, Math.min(88, u8[6]));
-      const n = u8.byteLength - 8;
-      const left = new Float32Array(n);
-      const right = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const b = u8[8 + i];
-        const nL = b & 0x0f;
-        const sL = IMA_STEP[idxL];
-        let dL = sL >> 3;
-        if (nL & 4) dL += sL;
-        if (nL & 2) dL += sL >> 1;
-        if (nL & 1) dL += sL >> 2;
-        predL = (nL & 8) ? predL - dL : predL + dL;
-        if (predL > 32767) predL = 32767; else if (predL < -32768) predL = -32768;
-        idxL = Math.max(0, Math.min(88, idxL + IMA_IDX[nL]));
-        left[i] = predL / 32768;
-
-        const nR = (b >> 4) & 0x0f;
-        const sR = IMA_STEP[idxR];
-        let dR = sR >> 3;
-        if (nR & 4) dR += sR;
-        if (nR & 2) dR += sR >> 1;
-        if (nR & 1) dR += sR >> 2;
-        predR = (nR & 8) ? predR - dR : predR + dR;
-        if (predR > 32767) predR = 32767; else if (predR < -32768) predR = -32768;
-        idxR = Math.max(0, Math.min(88, idxR + IMA_IDX[nR]));
-        right[i] = predR / 32768;
-      }
-      return { left, right };
-    }
-
-    function ensureAudioCtx() {
-      if (!audioCtx && typeof AudioContext !== 'undefined') {
-        audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-        audioNextTime = 0;
-      }
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-      return audioCtx;
-    }
-
-    function stopAudioPlayback() {
-      if (audioCtx) {
-        try { audioCtx.close(); } catch (_) {}
-        audioCtx = null;
-        audioNextTime = 0;
-      }
-    }
-
-    function handleAudioMessage(buffer) {
-      if (!audioEnabled || buffer.byteLength <= 22) return;
-      const ctx = ensureAudioCtx();
-      if (!ctx || ctx.state !== 'running') return;
-      const decoded = decodeImaAdpcmStereo(new Uint8Array(buffer, 14));
-      if (!decoded || decoded.left.length === 0) return;
-      const ab = ctx.createBuffer(2, decoded.left.length, 48000);
-      ab.copyToChannel(decoded.left, 0);
-      ab.copyToChannel(decoded.right, 1);
-      const src = ctx.createBufferSource();
-      src.buffer = ab;
-      src.connect(ctx.destination);
-      const now = ctx.currentTime;
-      if (audioNextTime < now + 0.015 || audioNextTime > now + 0.080) {
-        audioNextTime = now + 0.025;
-      }
-      src.start(audioNextTime);
-      audioNextTime += ab.duration;
-    }
-
-    if (audioBtn) {
-      audioBtn.addEventListener('click', () => {
-        audioEnabled = !audioEnabled;
-        audioBtn.classList.toggle('active', audioEnabled);
-        audioBtn.textContent = audioEnabled ? 'Audio: On' : 'Audio: Off';
-        if (audioEnabled) ensureAudioCtx();
-        else stopAudioPlayback();
-      });
-    }
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
@@ -949,8 +1182,8 @@
     autoModeSetForSession = false;
     resetDecoder(true);
     if (audioEnabled) ensureAudioCtx();
-    showBanner(`Connecting encrypted UDP stream to ${target}...`);
-    sendJson({ type: 'connect', target, draw_mouse: drawRemoteCursor });
+    showBanner(`Connecting encrypted UDP stream to ${target} (${targetFps} fps, ${Math.round(targetBitrate / 1000)} Mbps, ${filterMode})...`);
+    sendJson(buildConnectPayload(target));
   });
 
   disconnectBtn.addEventListener('click', () => {
@@ -984,7 +1217,7 @@
     if (connected && activeTarget) {
       resetDecoder(true);
       showBanner(`Reconnecting to ${activeTarget} with remote cursor ${drawRemoteCursor ? 'shown' : 'hidden'}...`);
-      sendJson({ type: 'connect', target: activeTarget, draw_mouse: drawRemoteCursor });
+      sendJson(buildConnectPayload(activeTarget));
     }
   });
   navBackBtn.addEventListener('click', () => sendJson({ type: 'android_nav', action: 'back' }));
@@ -993,8 +1226,13 @@
 
   scaleBtn.addEventListener('click', () => {
     scaleMode = scaleMode === 'fit' ? 'fill' : 'fit';
+    if (scaleMode === 'fill' && integerScale) {
+      integerScale = false;
+      updatePresetButtons();
+    }
     canvas.classList.toggle('fill', scaleMode === 'fill');
     scaleBtn.textContent = scaleMode === 'fit' ? 'Fit' : 'Fill';
+    applyCanvasLayout();
   });
 
   fullscreenBtn.addEventListener('click', () => {
@@ -1010,7 +1248,7 @@
     } else {
       setHudVisible(true);
     }
-    setTimeout(refreshCanvasRect, 50);
+    setTimeout(applyCanvasLayout, 50);
   });
 
   releaseBtn.addEventListener('click', () => {

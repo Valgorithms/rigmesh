@@ -16,6 +16,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\StreamPresets;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 
 use function React\Promise\resolve;
@@ -336,6 +337,16 @@ final class DesktopAppBridge
                 return;
             }
 
+            if ($path === '/api/presets') {
+                $body = json_encode([
+                    'schema' => StreamPresets::SCHEMA,
+                    'presets' => StreamPresets::all(),
+                ], JSON_UNESCAPED_SLASHES) ?: '{"presets":{}}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
             if ($path === '/ws') {
                 $origin = $headers['origin'] ?? '';
                 if ($origin !== '') {
@@ -498,17 +509,52 @@ final class DesktopAppBridge
         }
 
         if ($type === 'update_viewer_prefs') {
-            $width = max(160, min(3840, (int) ($msg['width'] ?? 1280)));
-            $height = max(120, min(2160, (int) ($msg['height'] ?? 720)));
-            $fps = max(15, min(120, (int) ($msg['fps'] ?? 30)));
-            $bitrate = max(500, min(50_000, (int) ($msg['bitrate'] ?? 4000)));
+            $width = max(StreamPresets::MIN_WIDTH, min(StreamPresets::MAX_WIDTH, (int) ($msg['width'] ?? 1280)));
+            $height = max(StreamPresets::MIN_HEIGHT, min(StreamPresets::MAX_HEIGHT, (int) ($msg['height'] ?? 720)));
+            $fps = max(StreamPresets::MIN_FPS, min(StreamPresets::MAX_FPS, (int) ($msg['fps'] ?? 30)));
+            $bitrate = max(StreamPresets::MIN_BITRATE_KBPS, min(StreamPresets::MAX_BITRATE_KBPS, (int) ($msg['bitrate'] ?? 4000)));
+            $presetId = isset($msg['preset']) && is_string($msg['preset'])
+                ? StreamPresets::normalizePresetId($msg['preset'])
+                : null;
+            $filter = isset($msg['filter']) && is_string($msg['filter'])
+                ? StreamPresets::normalizeFilter($msg['filter'])
+                : null;
+            $integerScale = array_key_exists('integer_scale', $msg) ? (bool) $msg['integer_scale'] : null;
+
+            if ($presetId !== null) {
+                $presetMeta = StreamPresets::find($presetId);
+                if ($presetMeta !== null && !isset($msg['fps'])) {
+                    $fps = (int) $presetMeta['fps'];
+                }
+                if ($presetMeta !== null && !isset($msg['bitrate'])) {
+                    $bitrate = (int) $presetMeta['bitrate_kbps'];
+                }
+                if ($presetMeta !== null && $filter === null) {
+                    $filter = (string) $presetMeta['filter'];
+                }
+                if ($presetMeta !== null && $integerScale === null) {
+                    $integerScale = (bool) $presetMeta['integer_scale'];
+                }
+            }
+
             $this->viewer->updateStreamProfile($width, $height, $fps, $bitrate);
-            $this->state->saveDesktopPrefs([
+            $this->viewer->setRenderOptions($presetId, $filter, $integerScale);
+            $toSave = [
                 'default_width' => $width,
                 'default_height' => $height,
                 'default_fps' => $fps,
                 'default_bitrate_kbps' => $bitrate,
-            ]);
+            ];
+            if ($presetId !== null) {
+                $toSave['default_preset'] = $presetId;
+            }
+            if ($filter !== null) {
+                $toSave['default_filter'] = $filter;
+            }
+            if ($integerScale !== null) {
+                $toSave['integer_scale'] = $integerScale;
+            }
+            $this->state->saveDesktopPrefs($toSave);
             $this->broadcastDesktopStatus();
 
             return;
