@@ -9,7 +9,10 @@ param(
     [switch]$KeepExisting,
     [string]$CaptureSource = 'auto',
     [int]$StreamFps = 30,
-    [int]$StreamBitrate = 4000
+    [int]$StreamBitrate = 4000,
+    [switch]$NoAutoUpdate,
+    [int]$UpdateIntervalSeconds = 300,
+    [switch]$SkipStartupUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,9 +61,29 @@ function Ensure-PrivateFirewallRule {
     return $true
 }
 
+function Get-RepoRevisionKey {
+    param([Parameter(Mandatory)][string]$Dir)
+    $head = ''
+    $tag = ''
+    try { $head = (& git -C $Dir rev-parse HEAD 2>$null).Trim() } catch {}
+    try { $tag = (& git -C $Dir tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>$null | Select-Object -First 1) } catch {}
+    return "$head|$tag"
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $phpExe = Resolve-Php86
+$phpDir = Split-Path -Parent $phpExe
+$updateScript = Join-Path $RepoRoot 'scripts\update-windows.ps1'
 $effectiveLabel = if ($Label -and $Label.Trim() -ne '') { $Label.Trim() } else { $env:COMPUTERNAME }
+
+if (-not $NoAutoUpdate -and -not $SkipStartupUpdate -and (Test-Path $updateScript)) {
+    try {
+        Write-Host 'Checking for Rigmesh updates before starting...'
+        & $updateScript -RepoDir $RepoRoot -PhpDir $phpDir -SkipTests -Quiet
+    } catch {
+        Write-Host "Startup update check skipped (offline or unavailable): $($_.Exception.Message)"
+    }
+}
 
 if (-not $KeepExisting) {
     try {
@@ -100,6 +123,7 @@ if (-not $SkipFirewall) {
     }
 }
 
+$effectiveUpdateInterval = if ($NoAutoUpdate) { 0 } else { [Math]::Max(0, $UpdateIntervalSeconds) }
 $cliArgs = @(
     (Join-Path $RepoRoot 'bin\rigmesh'),
     'serve',
@@ -108,7 +132,8 @@ $cliArgs = @(
     '--label', $effectiveLabel,
     '--capture-source', $CaptureSource,
     '--stream-fps', "$StreamFps",
-    '--stream-bitrate', "$StreamBitrate"
+    '--stream-bitrate', "$StreamBitrate",
+    '--auto-update-interval', "$effectiveUpdateInterval"
 )
 if ($Pair) {
     $cliArgs += '--pair'
@@ -120,12 +145,38 @@ if ($LiveHid) {
     $cliArgs += '--live-hid'
 }
 
-Write-Host "Starting Rigmesh node '$effectiveLabel' on $Listen (LAN discovery UDP $DiscoveryPort)..."
 Push-Location $RepoRoot
 try {
-    & $phpExe @cliArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "Rigmesh serve exited with code $LASTEXITCODE."
+    while ($true) {
+        Write-Host "Starting Rigmesh node '$effectiveLabel' on $Listen (LAN discovery UDP $DiscoveryPort, auto-update ${effectiveUpdateInterval}s)..."
+        & $phpExe @cliArgs
+        $serveExit = $LASTEXITCODE
+
+        if ($serveExit -eq 75 -and -not $NoAutoUpdate) {
+            Write-Host 'New Rigmesh release detected while idle; applying verified update and restarting...'
+            $beforeRev = Get-RepoRevisionKey -Dir $RepoRoot
+            if (Test-Path $updateScript) {
+                try {
+                    & $updateScript -RepoDir $RepoRoot -PhpDir $phpDir -SkipTests
+                } catch {
+                    Write-Host "Auto-update attempt failed (will retry later): $($_.Exception.Message)"
+                }
+            }
+            $afterRev = Get-RepoRevisionKey -Dir $RepoRoot
+            if ($beforeRev -eq $afterRev) {
+                Write-Host 'Repository revision unchanged after update attempt; waiting 60s before restarting...'
+                Start-Sleep -Seconds 60
+            } else {
+                Write-Host 'Updated successfully; restarting Rigmesh node...'
+                Start-Sleep -Seconds 2
+            }
+            continue
+        }
+
+        if ($serveExit -eq 0) {
+            break
+        }
+        throw "Rigmesh serve exited with code $serveExit."
     }
 } finally {
     Pop-Location

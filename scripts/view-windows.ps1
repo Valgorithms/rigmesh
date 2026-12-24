@@ -5,7 +5,8 @@ param(
     [int]$Height = 720,
     [int]$Fps = 30,
     [int]$Bitrate = 4000,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$NoAutoUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,17 @@ function Resolve-Php86 {
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $phpExe = Resolve-Php86
+$phpDir = Split-Path -Parent $phpExe
+$updateScript = Join-Path $RepoRoot 'scripts\update-windows.ps1'
+
+if (-not $NoAutoUpdate -and (Test-Path $updateScript)) {
+    try {
+        & $updateScript -RepoDir $RepoRoot -PhpDir $phpDir -SkipTests -Quiet
+    } catch {
+        Write-Host "Startup update check skipped (offline or unavailable): $($_.Exception.Message)"
+    }
+}
+
 $cliPath = Join-Path $RepoRoot 'bin\rigmesh'
 
 $cliArgs = @(
