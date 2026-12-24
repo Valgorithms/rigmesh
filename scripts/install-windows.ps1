@@ -7,7 +7,8 @@ param(
     [int]$UpdateIntervalMinutes = 15,
     [int]$UpdateIntervalHours = 0,
     [switch]$IncludeVgpuIcd,
-    [switch]$VerifyCapabilities
+    [switch]$VerifyCapabilities,
+    [switch]$NoShortcuts
 )
 
 $ErrorActionPreference = 'Stop'
@@ -193,6 +194,35 @@ if (-not $DisableAutoUpdateTask) {
 if ($VerifyCapabilities) {
     Write-Host 'Probing and verifying host encoders...'
     Invoke-Checked $phpExe @((Join-Path $InstallDir 'bin\rigmesh'), 'capabilities', '--verify-encoders') | Out-Host
+}
+
+if (-not $NoShortcuts) {
+    $vbsPath = Join-Path $InstallDir 'scripts\launch-desktop.vbs'
+    $iconPath = Join-Path $InstallDir 'assets\rigmesh.ico'
+    if (Test-Path $vbsPath) {
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            foreach ($dir in @(
+                [Environment]::GetFolderPath('Desktop'),
+                [Environment]::GetFolderPath('Programs')
+            )) {
+                if (-not $dir -or -not (Test-Path $dir)) { continue }
+                $lnkPath = Join-Path $dir 'Rigmesh.lnk'
+                $sc = $wsh.CreateShortcut($lnkPath)
+                $sc.TargetPath = 'wscript.exe'
+                $sc.Arguments = "`"$vbsPath`""
+                $sc.WorkingDirectory = $InstallDir
+                $sc.Description = 'Rigmesh Desktop Control Center'
+                if (Test-Path $iconPath) {
+                    $sc.IconLocation = "$iconPath,0"
+                }
+                $sc.Save()
+                Write-Host "Created shortcut: $lnkPath"
+            }
+        } catch {
+            Write-Host "Warning: could not create Rigmesh shortcuts ($($_.Exception.Message))."
+        }
+    }
 }
 
 Write-Host 'Rigmesh Windows setup complete.'

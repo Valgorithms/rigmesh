@@ -511,6 +511,31 @@ final class LanPairingService
     }
 
     /**
+     * @return array{open: bool, formatted_pin: ?string, remaining_seconds: int, attempts_left: int, expires_at_unix: int}
+     */
+    public function activePairingStatus(?int $nowUnix = null): array
+    {
+        $now = $nowUnix ?? time();
+        if (!$this->isPairingOpen($now) || $this->activePin === null) {
+            return [
+                'open' => false,
+                'formatted_pin' => null,
+                'remaining_seconds' => 0,
+                'attempts_left' => 0,
+                'expires_at_unix' => 0,
+            ];
+        }
+
+        return [
+            'open' => true,
+            'formatted_pin' => self::formatPin($this->activePin),
+            'remaining_seconds' => max(0, $this->windowExpiresAtUnix - $now),
+            'attempts_left' => $this->attemptsLeft,
+            'expires_at_unix' => $this->windowExpiresAtUnix,
+        ];
+    }
+
+    /**
      * Handle an inbound RMLP UDP datagram.
      *
      * @return array{packet: string, paired_peer: ?TrustedPeer, paired_endpoint: ?string}|null

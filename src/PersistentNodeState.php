@@ -476,6 +476,164 @@ final class PersistentNodeState
         ];
     }
 
+    /**
+     * @return array{live_hid: bool, default_width: int, default_height: int, default_fps: int, default_bitrate_kbps: int}
+     */
+    public function loadDesktopPrefs(): array
+    {
+        $defaults = [
+            'live_hid' => false,
+            'default_width' => 1280,
+            'default_height' => 720,
+            'default_fps' => 30,
+            'default_bitrate_kbps' => 4000,
+        ];
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
+        if (!is_file($path)) {
+            return $defaults;
+        }
+        $data = $this->readJsonFile($path);
+
+        return [
+            'live_hid' => (bool) ($data['live_hid'] ?? $defaults['live_hid']),
+            'default_width' => max(160, min(3840, (int) ($data['default_width'] ?? $defaults['default_width']))),
+            'default_height' => max(120, min(2160, (int) ($data['default_height'] ?? $defaults['default_height']))),
+            'default_fps' => max(15, min(120, (int) ($data['default_fps'] ?? $defaults['default_fps']))),
+            'default_bitrate_kbps' => max(500, min(25_000, (int) ($data['default_bitrate_kbps'] ?? $defaults['default_bitrate_kbps']))),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $prefs
+     */
+    public function saveDesktopPrefs(array $prefs): void
+    {
+        $current = $this->loadDesktopPrefs();
+        $merged = [
+            'schema' => 'rigmesh.desktop_prefs.v1',
+            'live_hid' => array_key_exists('live_hid', $prefs) ? (bool) $prefs['live_hid'] : $current['live_hid'],
+            'default_width' => array_key_exists('default_width', $prefs)
+                ? max(160, min(3840, (int) $prefs['default_width']))
+                : $current['default_width'],
+            'default_height' => array_key_exists('default_height', $prefs)
+                ? max(120, min(2160, (int) $prefs['default_height']))
+                : $current['default_height'],
+            'default_fps' => array_key_exists('default_fps', $prefs)
+                ? max(15, min(120, (int) $prefs['default_fps']))
+                : $current['default_fps'],
+            'default_bitrate_kbps' => array_key_exists('default_bitrate_kbps', $prefs)
+                ? max(500, min(25_000, (int) $prefs['default_bitrate_kbps']))
+                : $current['default_bitrate_kbps'],
+        ];
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
+    }
+
+    /**
+     * @param array<string, mixed> $session
+     */
+    public function saveDesktopSession(array $session): void
+    {
+        $payload = [
+            'schema' => 'rigmesh.desktop_session.v1',
+            'pid' => (int) ($session['pid'] ?? getmypid()),
+            'host' => (string) ($session['host'] ?? '127.0.0.1'),
+            'port' => (int) ($session['port'] ?? 0),
+            'token' => (string) ($session['token'] ?? ''),
+            'url' => (string) ($session['url'] ?? ''),
+            'version' => (string) ($session['version'] ?? '0.0.0'),
+            'started_at_unix' => (int) ($session['started_at_unix'] ?? time()),
+        ];
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json', $payload);
+    }
+
+    /**
+     * @return array{schema: string, pid: int, host: string, port: int, token: string, url: string, version: string, started_at_unix: int}|null
+     */
+    public function loadDesktopSession(): ?array
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json';
+        if (!is_file($path)) {
+            return null;
+        }
+        $data = $this->readJsonFile($path);
+        $port = (int) ($data['port'] ?? 0);
+        $token = (string) ($data['token'] ?? '');
+        if ($port < 1 || $port > 65535 || $token === '') {
+            return null;
+        }
+
+        return [
+            'schema' => (string) ($data['schema'] ?? 'rigmesh.desktop_session.v1'),
+            'pid' => (int) ($data['pid'] ?? 0),
+            'host' => (string) ($data['host'] ?? '127.0.0.1'),
+            'port' => $port,
+            'token' => $token,
+            'url' => (string) ($data['url'] ?? "http://127.0.0.1:{$port}/?token={$token}"),
+            'version' => (string) ($data['version'] ?? '0.0.0'),
+            'started_at_unix' => (int) ($data['started_at_unix'] ?? 0),
+        ];
+    }
+
+    public function clearDesktopSession(): void
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json';
+        if (is_file($path)) {
+            @unlink($path);
+        }
+    }
+
+    public function revokePeer(string $peerId): bool
+    {
+        $trimmed = trim($peerId);
+        if ($trimmed === '') {
+            return false;
+        }
+        $store = $this->loadTrustStore();
+        $peer = $store->get($trimmed);
+        if ($peer === null) {
+            return false;
+        }
+        $store->revoke($trimmed);
+        $this->saveTrustStore($store);
+
+        return true;
+    }
+
+    public function updatePeer(string $peerId, ?string $label = null, ?string $endpoint = null): bool
+    {
+        $trimmed = trim($peerId);
+        if ($trimmed === '') {
+            return false;
+        }
+        $store = $this->loadTrustStore();
+        $peer = $store->get($trimmed);
+        if ($peer === null || $peer->revoked) {
+            return false;
+        }
+
+        if ($label !== null && trim($label) !== '') {
+            $cleanLabel = PrivacySanitizer::sanitizeString(trim($label));
+            $store->trust(
+                $peer->publicKey,
+                $cleanLabel,
+                $peer->grantedScopes,
+                $peer->trustTier,
+                $peer->expiresAtUnix,
+                $peer->allowedApplications,
+            );
+            $this->saveTrustStore($store);
+        }
+
+        if ($endpoint !== null) {
+            $cleanEp = self::normalizeEndpoint($endpoint);
+            if ($cleanEp !== '') {
+                $this->savePeerEndpoint($trimmed, $cleanEp);
+            }
+        }
+
+        return true;
+    }
+
     public static function normalizeEndpoint(string $endpoint): string
     {
         $trimmed = trim($endpoint);

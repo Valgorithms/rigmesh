@@ -344,6 +344,61 @@ final class ViewerWebBridgeTest extends TestCase
         self::assertFalse($disconnectedStatus['connected']);
     }
 
+    public function testCliViewCommandStartsCleanlyWithoutUndefinedLoopWarning(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-cli-view-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        $bin = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
+        $pipes = [];
+        $proc = proc_open(
+            [PHP_BINARY, $bin, '--state-dir', $stateDir, 'view', '--port', '0'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            dirname(__DIR__),
+        );
+        self::assertIsResource($proc);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $stdout = '';
+        $stderr = '';
+        $readyLine = null;
+        $deadline = microtime(true) + 5.0;
+        while (microtime(true) < $deadline) {
+            $stdout .= (string) stream_get_contents($pipes[1]);
+            $stderr .= (string) stream_get_contents($pipes[2]);
+            foreach (preg_split('/\r?\n/', $stdout) ?: [] as $line) {
+                if (str_contains($line, 'rigmesh.viewer.ready.v1')) {
+                    $readyLine = $line;
+                    break 2;
+                }
+            }
+            $status = proc_get_status($proc);
+            if (!$status['running']) {
+                break;
+            }
+            usleep(50_000);
+        }
+
+        proc_terminate($proc);
+        usleep(100_000);
+        $stderr .= (string) stream_get_contents($pipes[2]);
+        foreach ($pipes as $p) {
+            @fclose($p);
+        }
+        proc_close($proc);
+        $this->removeDir($stateDir);
+
+        self::assertNotNull($readyLine, "Expected rigmesh.viewer.ready.v1 JSON. stdout={$stdout} stderr={$stderr}");
+        $decoded = json_decode($readyLine, true);
+        self::assertIsArray($decoded);
+        self::assertSame('rigmesh.viewer.ready.v1', $decoded['schema'] ?? null);
+        self::assertStringStartsWith('http://127.0.0.1:', (string) ($decoded['url'] ?? ''));
+        self::assertStringNotContainsString('Undefined variable', $stderr);
+        self::assertStringNotContainsString('Fatal error', $stderr);
+        self::assertStringNotContainsString('PHP Warning', $stderr);
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";
