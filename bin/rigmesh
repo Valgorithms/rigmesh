@@ -36,24 +36,32 @@ function detectRepoVersion(string $dir, string $fallback): string
     if (!is_dir($dir)) {
         return $fallback;
     }
-    $pipes = [];
-    $proc = @proc_open(
-        ['git', '-C', $dir, 'describe', '--tags', '--abbrev=0'],
-        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-        $pipes,
-        null,
-        null,
-        ['bypass_shell' => true],
-    );
-    if (!is_resource($proc)) {
-        return $fallback;
-    }
-    fclose($pipes[0]);
-    $out = trim((string) stream_get_contents($pipes[1]));
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    if (proc_close($proc) === 0 && $out !== '') {
-        return ltrim($out, 'vV');
+    foreach ([
+        ['git', '-C', $dir, 'tag', '--points-at', 'HEAD', '--list', 'v[0-9]*', '--sort=-v:refname'],
+        ['git', '-C', $dir, 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*'],
+    ] as $cmd) {
+        $pipes = [];
+        $proc = @proc_open(
+            $cmd,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            null,
+            null,
+            ['bypass_shell' => true],
+        );
+        if (!is_resource($proc)) {
+            continue;
+        }
+        fclose($pipes[0]);
+        $out = trim((string) stream_get_contents($pipes[1]));
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        if (proc_close($proc) === 0 && $out !== '') {
+            $firstLine = trim(strtok($out, "\r\n") ?: '');
+            if ($firstLine !== '') {
+                return ltrim($firstLine, 'vV');
+            }
+        }
     }
 
     return $fallback;
@@ -61,7 +69,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.9.0'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.10.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -290,6 +298,14 @@ $promise = match ($cmd) {
         return React\Promise\resolve($node->switchVirtualGpu($sess->sessionId, $target, $reason)->toArray());
     })(),
     'update-check' => React\Promise\resolve($node->checkForUpdates()),
+    'update-binaries' => (static function () use ($updater, $root, $osEnv, $argv): React\Promise\PromiseInterface {
+        $extraArgs = array_slice($argv, 2);
+        $includeVgpu = in_array('--include-vgpu', $extraArgs, true);
+        $dryRun = in_array('--dry-run', $extraArgs, true);
+        $binUpdater = new \Valgorithms\Rigmesh\NativeBinaryUpdater($updater, $root, $osEnv);
+
+        return React\Promise\resolve($binUpdater->sync($includeVgpu, $dryRun));
+    })(),
     default => $node->status(),
 };
 

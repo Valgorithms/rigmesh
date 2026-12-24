@@ -1,0 +1,194 @@
+param(
+    [string]$InstallDir = (Join-Path $env:USERPROFILE 'rigmesh'),
+    [string]$PhpDir = 'C:\php86',
+    [string]$RepoUrl = 'https://github.com/Valgorithms/rigmesh.git',
+    [switch]$EnableAutoUpdateTask,
+    [int]$UpdateIntervalHours = 6,
+    [switch]$IncludeVgpuIcd,
+    [switch]$VerifyCapabilities
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [string[]]$Arguments = @()
+    )
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed ($LASTEXITCODE): $Exe $($Arguments -join ' ')"
+    }
+}
+
+function Add-UserPathEntry {
+    param([Parameter(Mandatory)][string]$Entry)
+    $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $current) {
+        $current = ''
+    }
+    $parts = $current -split ';' | Where-Object { $_ -ne '' }
+    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $Entry.TrimEnd('\') })) {
+        $updated = if ($current -ne '') { "$Entry;$current" } else { $Entry }
+        [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+    }
+    if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $Entry.TrimEnd('\') })) {
+        $env:Path = "$Entry;$env:Path"
+    }
+}
+
+function Ensure-Php86 {
+    param([Parameter(Mandatory)][string]$TargetDir)
+
+    $phpExe = Join-Path $TargetDir 'php.exe'
+    $candidate = if (Test-Path $phpExe) { $phpExe } else { (Get-Command php -ErrorAction SilentlyContinue).Source }
+    if ($candidate) {
+        $verRaw = (& $candidate -r 'echo PHP_VERSION;' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $verRaw -match '^(\d+)\.(\d+)\.') {
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            if ($major -gt 8 -or ($major -eq 8 -and $minor -ge 6)) {
+                Write-Host "Using existing PHP $verRaw at $candidate"
+                $candidateDir = Split-Path -Parent $candidate
+                Add-UserPathEntry -Entry $candidateDir
+                return $candidate
+            }
+        }
+    }
+
+    Write-Host "Installing PHP 8.6.1 into $TargetDir..."
+    if (-not (Test-Path $TargetDir)) {
+        New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    }
+
+    $tmpVc = Join-Path $env:TEMP ('vc_redist-' + [guid]::NewGuid().ToString('N') + '.exe')
+    $tmpZip = Join-Path $env:TEMP ('php86-' + [guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        try {
+            Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $tmpVc -UseBasicParsing
+            Start-Process -FilePath $tmpVc -ArgumentList '/install', '/quiet', '/norestart' -Wait
+        } catch {
+            Write-Host "Warning: VC++ Redistributable install skipped ($($_.Exception.Message))."
+        }
+
+        $downloaded = $false
+        foreach ($url in @(
+            'https://windows.php.net/downloads/releases/php-8.6.1-nts-Win32-vs18-x64.zip',
+            'https://windows.php.net/downloads/releases/archives/php-8.6.1-nts-Win32-vs18-x64.zip'
+        )) {
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+                $downloaded = $true
+                break
+            } catch {
+                Write-Host "PHP download URL unavailable, trying fallback..."
+            }
+        }
+        if (-not $downloaded) {
+            throw 'Failed to download PHP 8.6.1 x64 zip from windows.php.net.'
+        }
+
+        Expand-Archive -Path $tmpZip -DestinationPath $TargetDir -Force
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpVc
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip
+    }
+
+    $ini = Join-Path $TargetDir 'php.ini'
+    $iniDev = Join-Path $TargetDir 'php.ini-development'
+    if (-not (Test-Path $ini) -and (Test-Path $iniDev)) {
+        Copy-Item -Path $iniDev -Destination $ini -Force
+    }
+    if (Test-Path $ini) {
+        $content = Get-Content -Raw -Path $ini
+        $content = $content -replace ';?\s*extension_dir\s*=\s*"ext"', 'extension_dir = "ext"'
+        foreach ($ext in @('curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip')) {
+            $pattern = ';?\s*extension\s*=\s*' + [regex]::Escape($ext)
+            $content = [regex]::Replace($content, $pattern, "extension=$ext")
+        }
+        Set-Content -Path $ini -Value $content -Encoding ASCII
+    }
+
+    Add-UserPathEntry -Entry $TargetDir
+    Write-Host ("Installed PHP " + (& $phpExe -r 'echo PHP_VERSION;'))
+    return $phpExe
+}
+
+function Ensure-Composer {
+    param(
+        [Parameter(Mandatory)][string]$PhpExe,
+        [Parameter(Mandatory)][string]$TargetDir
+    )
+    if ($null -ne (Get-Command composer -ErrorAction SilentlyContinue)) {
+        Write-Host 'Composer already available on PATH.'
+        return
+    }
+
+    Write-Host "Installing Composer into $TargetDir..."
+    $setupPath = Join-Path $env:TEMP ('composer-setup-' + [guid]::NewGuid().ToString('N') + '.php')
+    try {
+        Invoke-WebRequest -Uri 'https://getcomposer.org/installer' -OutFile $setupPath -UseBasicParsing
+        Invoke-Checked $PhpExe @($setupPath, "--install-dir=$TargetDir", '--filename=composer.phar') | Out-Host
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $setupPath
+    }
+
+    $batPath = Join-Path $TargetDir 'composer.bat'
+    "@ECHO OFF`r`n`"$PhpExe`" `"%~dp0composer.phar`" %*`r`n" | Set-Content -Path $batPath -Encoding ASCII
+}
+
+Write-Host '=== Rigmesh Windows Installer ==='
+if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+    throw 'git is required on PATH before running install-windows.ps1.'
+}
+
+$phpExe = Ensure-Php86 -TargetDir $PhpDir
+Ensure-Composer -PhpExe $phpExe -TargetDir $PhpDir
+
+if (-not (Test-Path (Join-Path $InstallDir '.git'))) {
+    $parentDir = Split-Path -Parent $InstallDir
+    if ($parentDir -and -not (Test-Path $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    Write-Host "Cloning $RepoUrl into $InstallDir..."
+    Invoke-Checked git @('clone', '--recursive', $RepoUrl, $InstallDir) | Out-Host
+} else {
+    Write-Host "Existing checkout found at $InstallDir; updating..."
+}
+
+$updateScript = Join-Path $InstallDir 'scripts\update-windows.ps1'
+if (-not (Test-Path $updateScript)) {
+    throw "Expected update script not found at $updateScript."
+}
+
+$updateParams = @{
+    RepoDir = $InstallDir
+    PhpDir = $PhpDir
+}
+if ($IncludeVgpuIcd) {
+    $updateParams['IncludeVgpuIcd'] = $true
+}
+& $updateScript @updateParams
+
+if ($EnableAutoUpdateTask) {
+    if ($UpdateIntervalHours -lt 1) {
+        $UpdateIntervalHours = 1
+    }
+    $taskArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$updateScript`" -RepoDir `"$InstallDir`" -PhpDir `"$PhpDir`" -SkipTests -Quiet"
+    if ($IncludeVgpuIcd) {
+        $taskArgs += ' -IncludeVgpuIcd'
+    }
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs
+    $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
+    $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $UpdateIntervalHours)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName 'RigmeshAutoUpdate' -Action $action -Trigger @($triggerLogon, $triggerRepeat) -Settings $settings -Force | Out-Null
+    Write-Host "Registered per-user scheduled task 'RigmeshAutoUpdate' (logon + every $UpdateIntervalHours hour(s))."
+}
+
+if ($VerifyCapabilities) {
+    Write-Host 'Probing and verifying host encoders...'
+    Invoke-Checked $phpExe @((Join-Path $InstallDir 'bin\rigmesh'), 'capabilities', '--verify-encoders') | Out-Host
+}
+
+Write-Host 'Rigmesh Windows setup complete.'

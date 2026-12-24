@@ -2027,6 +2027,103 @@ PY;
         }
     }
 
+    public function testNativeBinaryUpdaterDownloadsVerifiesSwapsAndRollsBack(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-bin-upd-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0750, true);
+        $target = $tmpDir . DIRECTORY_SEPARATOR . 'rigmesh_vgpu_icd.dll';
+
+        $fetcher = new class implements ReleaseFetcherInterface {
+            public string $tag = 'v0.1.0';
+            public string $version = '0.1.0';
+            public string $payload = 'good-v0.1.0-bytes';
+            public ?string $shaOverride = null;
+
+            public function fetchLatest(string $repository, bool $allowPrerelease = false, ?string $assetPattern = null): ?ReleaseInfo
+            {
+                return new ReleaseInfo(
+                    repository: $repository,
+                    tagName: $this->tag,
+                    version: $this->version,
+                    assetName: "rigmesh_vgpu_icd-{$this->tag}-windows-x86_64.dll",
+                    assetUrl: 'https://example.invalid/rigmesh_vgpu_icd.dll',
+                    sha256: $this->shaOverride ?? hash('sha256', $this->payload),
+                );
+            }
+
+            public function downloadToFile(string $url, string $destinationPath): void
+            {
+                file_put_contents($destinationPath, $this->payload);
+            }
+        };
+
+        $updater = new \Valgorithms\Rigmesh\NativeBinaryUpdater(
+            new AutoUpdater($fetcher),
+            $tmpDir,
+            OsEnvironment::Windows,
+        );
+
+        $targets = [[
+            'id' => 'vgpu_icd',
+            'repository' => 'Valgorithms/rigmesh-vgpu',
+            'pattern' => '/rigmesh_vgpu_icd-.*-windows-x86_64\.dll$/',
+            'target_path' => $target,
+            'type' => 'vgpu_icd',
+            'health_check' => static fn (string $path): bool => str_starts_with((string) file_get_contents($path), 'good-'),
+        ]];
+
+        try {
+            // 1. Fresh install writes binary, .version sidecar, and Vulkan ICD manifest
+            $r1 = $updater->sync(targetsOverride: $targets);
+            self::assertSame(1, $r1['updated_count']);
+            self::assertSame('updated', $r1['results']['vgpu_icd']['status']);
+            self::assertSame('good-v0.1.0-bytes', file_get_contents($target));
+            self::assertSame('0.1.0', trim((string) file_get_contents($target . '.version')));
+            self::assertFileExists($tmpDir . DIRECTORY_SEPARATOR . 'rigmesh_vgpu_icd.json');
+
+            // 2. Idempotent skip when already up to date
+            $r2 = $updater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r2['updated_count']);
+            self::assertSame('up_to_date', $r2['results']['vgpu_icd']['status']);
+
+            // 3. Upgrade on newer release tag
+            $fetcher->tag = 'v0.2.0';
+            $fetcher->version = '0.2.0';
+            $fetcher->payload = 'good-v0.2.0-bytes';
+            $r3 = $updater->sync(targetsOverride: $targets);
+            self::assertSame(1, $r3['updated_count']);
+            self::assertSame('updated', $r3['results']['vgpu_icd']['status']);
+            self::assertSame('good-v0.2.0-bytes', file_get_contents($target));
+            self::assertSame('0.2.0', trim((string) file_get_contents($target . '.version')));
+
+            // 4. Reject tampered SHA-256 without overwriting working binary
+            $fetcher->tag = 'v0.3.0';
+            $fetcher->version = '0.3.0';
+            $fetcher->payload = 'good-tampered-bytes';
+            $fetcher->shaOverride = str_repeat('0', 64);
+            $r4 = $updater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r4['updated_count']);
+            self::assertSame('error', $r4['results']['vgpu_icd']['status']);
+            self::assertSame('good-v0.2.0-bytes', file_get_contents($target));
+            self::assertSame('0.2.0', trim((string) file_get_contents($target . '.version')));
+
+            // 5. Roll back automatically when post-swap health check fails
+            $fetcher->shaOverride = null;
+            $fetcher->payload = 'broken-v0.3.0-bytes';
+            $r5 = $updater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r5['updated_count']);
+            self::assertSame('rolled_back', $r5['results']['vgpu_icd']['status']);
+            self::assertTrue($r5['results']['vgpu_icd']['rolled_back']);
+            self::assertSame('good-v0.2.0-bytes', file_get_contents($target));
+            self::assertSame('0.2.0', trim((string) file_get_contents($target . '.version')));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($tmpDir);
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'
