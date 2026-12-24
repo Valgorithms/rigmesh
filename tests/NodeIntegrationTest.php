@@ -2275,6 +2275,270 @@ PY;
         }
     }
 
+    public function testLanDiscoveryAndSixDigitPinPairingEndToEnd(): void
+    {
+        $root = dirname(__DIR__);
+        $bin = $root . '/bin/rigmesh';
+        $baseDir = sys_get_temp_dir() . '/rigmesh-lan-' . bin2hex(random_bytes(6));
+        $dirHost = $baseDir . '/host';
+        $dirClient = $baseDir . '/client';
+        mkdir($dirHost, 0700, true);
+        mkdir($dirClient, 0700, true);
+
+        $runCli = static function (array $args) use ($bin, $root): array {
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, $bin, ...$args],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $root,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            return ['exit' => $exit, 'stdout' => trim($out), 'stderr' => trim($err)];
+        };
+
+        $serverProc = null;
+        $serverPipes = [];
+
+        try {
+            // 1. Deterministic cross-language PHP <-> Kotlin crypto vector
+            $ckp = sodium_crypto_sign_seed_keypair(str_repeat("\x11", 32));
+            $hkp = sodium_crypto_sign_seed_keypair(str_repeat("\x22", 32));
+            $vecClient = new \Valgorithms\Rigmesh\Security\DeviceIdentity(sodium_crypto_sign_publickey($ckp), sodium_crypto_sign_secretkey($ckp));
+            $vecHost = new \Valgorithms\Rigmesh\Security\DeviceIdentity(sodium_crypto_sign_publickey($hkp), sodium_crypto_sign_secretkey($hkp));
+            $cNonce = str_repeat("\x33", 16);
+            $hNonce = str_repeat("\x44", 16);
+
+            self::assertSame('peer_10ba682c8ad13513971e8b56', $vecClient->peerId);
+            self::assertSame('peer_1325b850c2871916eae203f0', $vecHost->peerId);
+
+            $announce = \Valgorithms\Rigmesh\LanPairingService::buildDiscoverAnnounce(
+                $vecHost,
+                'desktop-rig',
+                \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::Windows,
+                45120,
+                true,
+                300,
+                base64_encode($cNonce),
+            );
+            self::assertTrue(\Valgorithms\Rigmesh\LanPairingService::verifyDiscoverAnnounce($announce, base64_encode($cNonce)));
+            self::assertSame(
+                'YVjaeMTqgCTFOLTFR6F/6fgNm6EKbE4hXxZSe1C8Z2aYb2Jq0JJ+J+TGJdfnFdCBDQ/TXw4NnKeN+QKyBn8wCQ==',
+                $announce['sig_b64'],
+            );
+
+            $pairKey = \Valgorithms\Rigmesh\LanPairingService::derivePairKey('482 917', $vecClient->peerId, $vecHost->peerId, $cNonce, $hNonce);
+            self::assertSame('EjE8jbK1pR7e0lFYfoJOS7Ah6yx71Az/OGsxC4XGOGU=', base64_encode($pairKey));
+            self::assertSame(
+                '4XA3RQuvNwAUMsgRpJJm5SqHn838RAi6Ra5hEVHJ1kI=',
+                base64_encode(\Valgorithms\Rigmesh\LanPairingService::computeClientProof($pairKey, '0123456789abcdef', $vecClient->peerId, $vecHost->peerId)),
+            );
+            $hostProofB64 = base64_encode(\Valgorithms\Rigmesh\LanPairingService::computeHostProof($pairKey, '0123456789abcdef', $vecHost->peerId, $vecClient->peerId));
+            self::assertSame('EMhsy9sv1plfIKKN/wEoZgyOEAfNSNb1f+DsUMPq3sk=', $hostProofB64);
+
+            // 2. acceptPairingOffer strips BOM and wrapped text cleanly
+            $hostState = new \Valgorithms\Rigmesh\PersistentNodeState($dirHost);
+            $clientState = new \Valgorithms\Rigmesh\PersistentNodeState($dirClient);
+            $hostId = $hostState->loadOrCreateIdentity();
+            $clientId = $clientState->loadOrCreateIdentity();
+
+            $wrappedOffer = "\xEF\xBB\xBF```json\n" . json_encode($hostState->createPairingOffer($vecClient, 'bom-peer')) . "\n```";
+            $bomDir = $baseDir . '/bom';
+            $bomAccepted = (new \Valgorithms\Rigmesh\PersistentNodeState($bomDir))->acceptPairingOffer($wrappedOffer);
+            self::assertSame($vecClient->peerId, $bomAccepted['peer']->peerId);
+
+            // 3. Dedicated 5-attempt lockout verification on in-memory responder
+            $lockDir = $baseDir . '/lockout';
+            $lockState = new \Valgorithms\Rigmesh\PersistentNodeState($lockDir);
+            $lockTrust = new \Valgorithms\Rigmesh\Security\TrustStore();
+            $lockSvc = new \Valgorithms\Rigmesh\LanPairingService(
+                $vecHost,
+                $lockState,
+                $lockTrust,
+                'lock-host',
+                \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::LinuxNative,
+                45120,
+            );
+            $lockSvc->openPairingWindow('123456', 120, 5, persistWindowFile: true);
+            $wrongPinRes = null;
+            for ($attempt = 1; $attempt <= 5; $attempt++) {
+                $initNonce = random_bytes(16);
+                $initNonceB64 = base64_encode($initNonce);
+                $cPubB64 = base64_encode($vecClient->publicKey);
+                $cScopes = ['compute', 'observe'];
+                $initSig = base64_encode($vecClient->sign(\Valgorithms\Rigmesh\LanPairingService::pairInitTranscript(
+                    $vecClient->peerId,
+                    $cPubB64,
+                    'bad-client',
+                    'linux-native',
+                    45120,
+                    $cScopes,
+                    $initNonceB64,
+                )));
+                $chalRes = $lockSvc->handleDatagram(\Valgorithms\Rigmesh\LanPairingService::encodePacket([
+                    'type' => 'pair_challenge_req',
+                    'client_peer_id' => $vecClient->peerId,
+                    'client_public_key_b64' => $cPubB64,
+                    'client_label' => 'bad-client',
+                    'client_os_env' => 'linux-native',
+                    'client_service_port' => 45120,
+                    'client_scopes' => $cScopes,
+                    'client_nonce_b64' => $initNonceB64,
+                    'sig_b64' => $initSig,
+                ]), '127.0.0.1', 50000);
+                self::assertNotNull($chalRes);
+                $chalMsg = \Valgorithms\Rigmesh\LanPairingService::decodePacket($chalRes['packet']);
+                self::assertSame('pair_challenge_resp', $chalMsg['type'] ?? null);
+
+                $badProofB64 = base64_encode(str_repeat("\x00", 32));
+                $confirmSig = base64_encode($vecClient->sign(\Valgorithms\Rigmesh\LanPairingService::pairConfirmTranscript(
+                    (string) $chalMsg['challenge_id'],
+                    $vecClient->peerId,
+                    $badProofB64,
+                )));
+                $wrongPinRes = $lockSvc->handleDatagram(\Valgorithms\Rigmesh\LanPairingService::encodePacket([
+                    'type' => 'pair_confirm_req',
+                    'challenge_id' => (string) $chalMsg['challenge_id'],
+                    'client_peer_id' => $vecClient->peerId,
+                    'client_proof_b64' => $badProofB64,
+                    'sig_b64' => $confirmSig,
+                ]), '127.0.0.1', 50000);
+            }
+            $lockMsg = \Valgorithms\Rigmesh\LanPairingService::decodePacket((string) ($wrongPinRes['packet'] ?? ''));
+            self::assertSame('pair_error', $lockMsg['type'] ?? null);
+            self::assertSame('pairing_closed', $lockMsg['error'] ?? null);
+            self::assertSame(0, $lockMsg['attempts_left'] ?? null);
+            self::assertFalse($lockSvc->isPairingOpen());
+            self::assertNull($lockState->loadPairingWindow());
+
+            // 4. Spawn live serve daemon with pairing initially CLOSED
+            $serverProc = proc_open(
+                [PHP_BINARY, $bin, '--state-dir', $dirHost, 'serve', '--listen', '127.0.0.1:0', '--discovery-port', '0', '--no-udp', '--label', 'peer-host'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $serverPipes,
+                $root,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($serverProc);
+            fclose($serverPipes[0]);
+
+            $readyLine = trim((string) fgets($serverPipes[1]));
+            $ready = json_decode($readyLine, true);
+            if (!is_array($ready) || ($ready['schema'] ?? '') !== 'rigmesh.serve.ready.v1') {
+                $srvErr = (string) stream_get_contents($serverPipes[2]);
+                self::fail("serve did not emit ready JSON (got '{$readyLine}'). Stderr: {$srvErr}");
+            }
+            self::assertFalse($ready['pairing_open'] ?? true);
+            $discRaw = (string) ($ready['lan_discovery_address'] ?? '');
+            self::assertNotSame('', $discRaw);
+            [, $discPort] = \Valgorithms\Rigmesh\Transport\Wan\StunCodec::splitHostPort((string) preg_replace('#^udp://#i', '', $discRaw));
+
+            // 5. Open pairing window via pairing_window.json and confirm live serve picks it up
+            $hostState->savePairingWindow('482917', time() + 120, 5, 'peer-host');
+            $discovered = [];
+            $deadline = microtime(true) + 3.5;
+            while (microtime(true) < $deadline) {
+                $discovered = \Valgorithms\Rigmesh\LanPairingService::discoverPeers(
+                    $clientId,
+                    'peer-client',
+                    \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::LinuxNative,
+                    $discPort,
+                    0.4,
+                    ['127.0.0.1'],
+                );
+                if ($discovered !== [] && ($discovered[0]['pairing_open'] ?? false) === true) {
+                    break;
+                }
+                usleep(200_000);
+            }
+            self::assertCount(1, $discovered);
+            self::assertSame($hostId->peerId, $discovered[0]['peer_id']);
+            self::assertTrue($discovered[0]['pairing_open']);
+
+            // 6. Wrong PIN rejected and decrements attempts without trusting
+            try {
+                \Valgorithms\Rigmesh\LanPairingService::pairWithHost(
+                    $clientId,
+                    $clientState,
+                    'peer-client',
+                    \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::LinuxNative,
+                    '127.0.0.1',
+                    $discPort,
+                    '000000',
+                    $hostId->peerId,
+                );
+                self::fail('Expected wrong PIN to be rejected.');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('Wrong 6-digit PIN', $e->getMessage());
+                self::assertStringContainsString('4 attempt', $e->getMessage());
+            }
+            self::assertNull($clientState->loadTrustStore()->get($hostId->peerId));
+
+            // 7. Correct PIN (with formatting space) mutually pairs both nodes & saves endpoints
+            $paired = \Valgorithms\Rigmesh\LanPairingService::pairWithHost(
+                $clientId,
+                $clientState,
+                'peer-client',
+                \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::LinuxNative,
+                '127.0.0.1',
+                $discPort,
+                '482 917',
+                $hostId->peerId,
+            );
+            self::assertTrue($paired['ok']);
+            self::assertSame($hostId->peerId, $paired['peer']->peerId);
+            self::assertNotNull($clientState->loadTrustStore()->get($hostId->peerId));
+            self::assertNotNull($hostState->loadTrustStore()->get($clientId->peerId));
+            self::assertArrayHasKey($hostId->peerId, $clientState->loadPeerEndpoints());
+            self::assertArrayHasKey($clientId->peerId, $hostState->loadPeerEndpoints());
+
+            // 8. Immediate mesh-probe over encrypted TCP succeeds using the auto-saved endpoint
+            $probeRes = $runCli(['--state-dir', $dirClient, 'mesh-probe', '--timeout', '3.0']);
+            self::assertSame(0, $probeRes['exit'], $probeRes['stderr']);
+            $probe = json_decode($probeRes['stdout'], true);
+            self::assertSame(1, $probe['reachable_count'] ?? null);
+            self::assertTrue($probe['peers'][0]['reachable'] ?? false);
+        } finally {
+            if (is_resource($serverProc)) {
+                proc_terminate($serverProc);
+                foreach ($serverPipes as $pipe) {
+                    if (is_resource($pipe)) {
+                        fclose($pipe);
+                    }
+                }
+                proc_close($serverProc);
+            }
+            $cleanup = static function (string $dir) use (&$cleanup): void {
+                if (!is_dir($dir)) {
+                    return;
+                }
+                foreach (scandir($dir) ?: [] as $item) {
+                    if ($item === '.' || $item === '..') {
+                        continue;
+                    }
+                    $p = $dir . DIRECTORY_SEPARATOR . $item;
+                    if (is_dir($p)) {
+                        $cleanup($p);
+                    } else {
+                        @unlink($p);
+                    }
+                }
+                @rmdir($dir);
+            };
+            $cleanup($baseDir);
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'

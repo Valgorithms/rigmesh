@@ -10,6 +10,7 @@ foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php
     }
 }
 
+use React\Datagram\Socket as DatagramSocket;
 use React\EventLoop\Loop;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
@@ -21,6 +22,7 @@ use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\LanPairingService;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Peripherals\Driver\NativeBridgeInjector;
 use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
@@ -43,6 +45,7 @@ use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\ShareConfig;
 use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
@@ -318,13 +321,255 @@ if ($cmd === 'peers') {
     exit(0);
 }
 
+function bindDiscoverySocket(
+    \React\EventLoop\LoopInterface $loop,
+    LanPairingService $lanPairing,
+    string $bindHost,
+    int $port,
+    bool $announcePaired = false,
+): DatagramSocket {
+    $errno = 0;
+    $errstr = '';
+    $resource = @stream_socket_server("udp://{$bindHost}:{$port}", $errno, $errstr, STREAM_SERVER_BIND);
+    if (!is_resource($resource)) {
+        throw new RuntimeException("Unable to bind LAN discovery UDP socket {$bindHost}:{$port}: {$errstr} ({$errno})");
+    }
+    $socket = new DatagramSocket($loop, $resource);
+    $socket->on('message', static function (string $data, string $peerAddress) use ($socket, $lanPairing, $announcePaired): void {
+        try {
+            [$srcIp, $srcPort] = StunCodec::splitHostPort($peerAddress);
+        } catch (Throwable) {
+            return;
+        }
+        $result = $lanPairing->handleDatagram($data, $srcIp, $srcPort);
+        if ($result === null) {
+            return;
+        }
+        $socket->send($result['packet'], $peerAddress);
+        if ($announcePaired && $result['paired_peer'] !== null) {
+            $peer = $result['paired_peer'];
+            $epNote = $result['paired_endpoint'] !== null ? ' (endpoint saved)' : '';
+            fwrite(STDERR, "[rigmesh] Paired with {$peer->label} ({$peer->peerId}){$epNote}\n");
+        }
+    });
+    $socket->on('error', static function (Throwable $_): void {
+    });
+
+    return $socket;
+}
+
+if ($cmd === 'discover') {
+    $opts = parseCliArgs($cmdArgs, ['timeout', 'port', 'target', 'label', 'service-port']);
+    $timeout = max(0.3, (float) ($opts['values']['timeout'] ?? 2.0));
+    $port = (int) ($opts['values']['port'] ?? LanPairingService::DEFAULT_DISCOVERY_PORT);
+    $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
+    $servicePort = (int) ($opts['values']['service-port'] ?? 45120);
+    $targets = isset($opts['values']['target']) && trim($opts['values']['target']) !== ''
+        ? [trim($opts['values']['target'])]
+        : [];
+
+    try {
+        $peers = LanPairingService::discoverPeers($identity, $label, $osEnv, $port, $timeout, $targets, $servicePort);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Discovery failed: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+
+    echo json_encode([
+        'count' => count($peers),
+        'peers' => $peers,
+        'provenance' => Provenance::Measured->value,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
+if ($cmd === 'pair-lan') {
+    $opts = parseCliArgs($cmdArgs, ['pin', 'target', 'port', 'service-port', 'ttl', 'timeout', 'label']);
+    $join = isset($opts['flags']['join']);
+    $port = (int) ($opts['values']['port'] ?? LanPairingService::DEFAULT_DISCOVERY_PORT);
+    $servicePort = (int) ($opts['values']['service-port'] ?? 45120);
+    $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
+    $ttl = max(15, (int) ($opts['values']['ttl'] ?? LanPairingService::DEFAULT_WINDOW_SECONDS));
+    $timeout = max(0.5, (float) ($opts['values']['timeout'] ?? 2.5));
+    $targetArg = isset($opts['values']['target']) && trim($opts['values']['target']) !== ''
+        ? trim($opts['values']['target'])
+        : null;
+    $pinArg = isset($opts['values']['pin']) ? $opts['values']['pin'] : null;
+
+    if ($join) {
+        $targets = $targetArg !== null ? [$targetArg] : [];
+        try {
+            $discovered = LanPairingService::discoverPeers($identity, $label, $osEnv, $port, $timeout, $targets, $servicePort);
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'LAN discovery failed: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+
+        $selectedHost = null;
+        $selectedPeerId = null;
+        $selectedDiscoveryPort = $port;
+
+        if ($discovered === []) {
+            if ($targetArg === null) {
+                fwrite(STDERR, "No Rigmesh hosts discovered on LAN UDP {$port}. Pass --target <host> or open --pair on the host first.\n");
+                exit(1);
+            }
+            $selectedHost = $targetArg;
+        } else {
+            $openPeers = array_values(array_filter($discovered, static fn (array $p): bool => $p['pairing_open']));
+            $candidates = $openPeers !== [] ? $openPeers : $discovered;
+            if (count($candidates) === 1) {
+                $chosen = $candidates[0];
+            } else {
+                fwrite(STDERR, "Discovered Rigmesh hosts:\n");
+                foreach ($candidates as $idx => $cand) {
+                    $flag = $cand['pairing_open'] ? ' [PAIRING OPEN]' : ' [pairing closed]';
+                    fwrite(STDERR, sprintf("  [%d] %s (%s, %s)%s\n", $idx + 1, $cand['label'], $cand['os_env'], substr($cand['peer_id'], 0, 14), $flag));
+                }
+                fwrite(STDERR, 'Select host number [1]: ');
+                $choiceRaw = trim((string) fgets(STDIN));
+                $choiceIdx = $choiceRaw === '' ? 0 : ((int) $choiceRaw - 1);
+                if (!isset($candidates[$choiceIdx])) {
+                    fwrite(STDERR, "Invalid host selection.\n");
+                    exit(1);
+                }
+                $chosen = $candidates[$choiceIdx];
+            }
+            $selectedHost = $chosen['host'];
+            $selectedPeerId = $chosen['peer_id'];
+            $selectedDiscoveryPort = $chosen['discovery_port'] > 0 ? $chosen['discovery_port'] : $port;
+            if (!$chosen['pairing_open']) {
+                fwrite(STDERR, "Warning: {$chosen['label']} did not advertise an open pairing window yet. Attempting anyway...\n");
+            }
+        }
+
+        if ($pinArg === null) {
+            fwrite(STDERR, 'Enter the 6-digit pairing PIN shown on the host: ');
+            $pinArg = trim((string) fgets(STDIN));
+        }
+
+        try {
+            $result = LanPairingService::pairWithHost(
+                identity: $identity,
+                state: $state,
+                localLabel: $label,
+                localOsEnv: $osEnv,
+                targetHost: $selectedHost,
+                discoveryPort: $selectedDiscoveryPort,
+                pin: $pinArg,
+                expectedHostPeerId: $selectedPeerId,
+                localServicePort: $servicePort,
+                timeoutSeconds: max(3.0, $timeout),
+            );
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'LAN pairing failed: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+
+        $peer = $result['peer'];
+        echo json_encode([
+            'ok' => true,
+            'peer_id' => $peer->peerId,
+            'label' => $peer->label,
+            'host_os_env' => $result['host_os_env'],
+            'endpoint_saved' => $result['endpoint'] !== '',
+            'scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes),
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(0);
+    }
+
+    // Host mode: open a 6-digit PIN pairing window either directly or via an already-running serve daemon.
+    $lanPairing = new LanPairingService($identity, $state, $trustStore, $label, $osEnv, $servicePort);
+    try {
+        $window = $lanPairing->openPairingWindow($pinArg, $ttl, LanPairingService::MAX_PIN_ATTEMPTS, persistWindowFile: false);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Invalid pairing configuration: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+
+    $loop = Loop::get();
+    $discoverySocket = null;
+    $attachedToDaemon = false;
+    try {
+        $discoverySocket = bindDiscoverySocket($loop, $lanPairing, '0.0.0.0', $port, announcePaired: true);
+    } catch (Throwable) {
+        $attachedToDaemon = true;
+        $state->savePairingWindow($window['pin'], $window['expires_at_unix'], $window['attempts_left'], $label);
+    }
+
+    fwrite(STDERR, "\n========================================\n");
+    fwrite(STDERR, "  Rigmesh LAN Pairing Window Open\n");
+    fwrite(STDERR, "  PIN: {$window['formatted_pin']}\n");
+    fwrite(STDERR, "  Expires in: {$ttl}s (Ctrl+C to stop)\n");
+    if ($attachedToDaemon) {
+        fwrite(STDERR, "  Mode: attached to running serve daemon\n");
+    } else {
+        fwrite(STDERR, "  Discovery UDP port: {$port}\n");
+    }
+    fwrite(STDERR, "========================================\n\n");
+
+    $knownPeers = [];
+    foreach ($state->loadTrustStore()->all() as $existingPeer) {
+        if (!$existingPeer->revoked) {
+            $knownPeers[$existingPeer->peerId] = true;
+        }
+    }
+
+    $expiresAt = $window['expires_at_unix'];
+    $timer = $loop->addPeriodicTimer(1.0, static function () use ($loop, $state, $attachedToDaemon, $expiresAt, &$knownPeers, &$discoverySocket): void {
+        if ($attachedToDaemon) {
+            foreach ($state->loadTrustStore()->all() as $p) {
+                if (!$p->revoked && !isset($knownPeers[$p->peerId])) {
+                    $knownPeers[$p->peerId] = true;
+                    fwrite(STDERR, "[rigmesh] Paired with {$p->label} ({$p->peerId})\n");
+                }
+            }
+            if ($state->loadPairingWindow() === null) {
+                fwrite(STDERR, "[rigmesh] Pairing window closed.\n");
+                $loop->stop();
+
+                return;
+            }
+        }
+        if (time() >= $expiresAt) {
+            fwrite(STDERR, "[rigmesh] Pairing window expired.\n");
+            $discoverySocket?->close();
+            $discoverySocket = null;
+            if ($attachedToDaemon) {
+                $state->clearPairingWindow();
+            }
+            $loop->stop();
+        }
+    });
+
+    $node->signals->onShutdown(static function () use ($loop, $timer, $state, $attachedToDaemon, &$discoverySocket): void {
+        $loop->cancelTimer($timer);
+        $discoverySocket?->close();
+        $discoverySocket = null;
+        if ($attachedToDaemon) {
+            $state->clearPairingWindow();
+        }
+        $loop->stop();
+    });
+    $node->signals->attach($loop);
+    $loop->run();
+    if ($attachedToDaemon) {
+        $state->clearPairingWindow();
+    }
+    exit(0);
+}
+
 if ($cmd === 'serve') {
-    $opts = parseCliArgs($cmdArgs, ['listen', 'label']);
+    $opts = parseCliArgs($cmdArgs, ['listen', 'label', 'pair-ttl', 'discovery-port']);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
     $verifyEncoders = isset($opts['flags']['verify-encoders']);
     $liveHid = isset($opts['flags']['live-hid']);
     $noUdp = isset($opts['flags']['no-udp']);
+    $noDiscovery = isset($opts['flags']['no-discovery']);
+    $openPair = isset($opts['flags']['pair']);
+    $pairTtl = max(15, (int) ($opts['values']['pair-ttl'] ?? LanPairingService::DEFAULT_WINDOW_SECONDS));
+    $discoveryPortOpt = isset($opts['values']['discovery-port']) ? (int) $opts['values']['discovery-port'] : null;
 
     if ($verifyEncoders) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -389,8 +634,11 @@ if ($cmd === 'serve') {
     );
 
     $loop = Loop::get();
-    $loop->addPeriodicTimer(2.0, static function () use ($state, $trustStore): void {
+    /** @var LanPairingService|null $lanPairing */
+    $lanPairing = null;
+    $loop->addPeriodicTimer(1.0, static function () use ($state, $trustStore, &$lanPairing): void {
         $state->syncTrustStoreInto($trustStore);
+        $lanPairing?->syncPairingWindowFromDisk();
     });
 
     $rpcHandler = static function (Frame $frame, string $remotePeerId) use ($osEnv, $identity, $label, $pool): Frame {
@@ -419,6 +667,34 @@ if ($cmd === 'serve') {
     };
 
     $tcpAddr = $serveNode->startNetworkListener($rpcHandler, $listen);
+    try {
+        [, $boundTcpPort] = StunCodec::splitHostPort((string) preg_replace('#^tcp://#i', '', $tcpAddr));
+    } catch (Throwable) {
+        $boundTcpPort = 45120;
+    }
+
+    $discoverySocket = null;
+    $discoveryAddr = null;
+    if (!$noDiscovery) {
+        $lanPairing = new LanPairingService($identity, $state, $trustStore, $label, $osEnv, $boundTcpPort);
+        $lanPairing->syncPairingWindowFromDisk();
+        if ($openPair) {
+            $window = $lanPairing->openPairingWindow(null, $pairTtl, LanPairingService::MAX_PIN_ATTEMPTS, persistWindowFile: false);
+            fwrite(STDERR, "\n========================================\n");
+            fwrite(STDERR, "  Rigmesh LAN Pairing Window Open\n");
+            fwrite(STDERR, "  PIN: {$window['formatted_pin']}\n");
+            fwrite(STDERR, "  Expires in: {$pairTtl}s\n");
+            fwrite(STDERR, "========================================\n\n");
+        }
+        $discPort = $discoveryPortOpt ?? (str_ends_with($listen, ':0') ? 0 : LanPairingService::DEFAULT_DISCOVERY_PORT);
+        $discBindHost = str_starts_with($listen, '127.0.0.1') ? '127.0.0.1' : '0.0.0.0';
+        try {
+            $discoverySocket = bindDiscoverySocket($loop, $lanPairing, $discBindHost, $discPort, announcePaired: true);
+            $discoveryAddr = $discoverySocket->getLocalAddress();
+        } catch (Throwable $e) {
+            fwrite(STDERR, '[rigmesh] Warning: LAN discovery socket unavailable: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . "\n");
+        }
+    }
 
     $udpServer = null;
     $udpAddr = null;
@@ -485,7 +761,9 @@ if ($cmd === 'serve') {
         $udpAddr = $udpServer->listen($udpListen);
     }
 
-    $serveNode->signals->onShutdown(static function () use (&$udpServer, $loop): void {
+    $serveNode->signals->onShutdown(static function () use (&$udpServer, &$discoverySocket, $loop): void {
+        $discoverySocket?->close();
+        $discoverySocket = null;
         $udpServer?->close();
         $udpServer = null;
         $loop->stop();
@@ -498,6 +776,8 @@ if ($cmd === 'serve') {
         'label' => $label,
         'tcp_address' => $tcpAddr,
         'udp_address' => $udpAddr,
+        'lan_discovery_address' => $discoveryAddr,
+        'pairing_open' => $lanPairing !== null && $lanPairing->isPairingOpen(),
         'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
         'verified_features' => $verifiedFeatures,
         'hid_mode' => $hidMode,
