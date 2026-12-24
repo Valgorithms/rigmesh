@@ -63,6 +63,7 @@ use Valgorithms\Rigmesh\Security\GuestSessionGrant;
 use Valgorithms\Rigmesh\Security\GuestSessionManager;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Storage\CheckpointSyncService;
 use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\LocalChunkStore;
 use Valgorithms\Rigmesh\Storage\StorageServer;
@@ -135,6 +136,8 @@ final class Node
     private array $stopCallbacks = [];
     private ?IcdBridgeServer $vgpuBridgeServer = null;
     private ?StorageServer $storageServer = null;
+    private ?CheckpointSyncService $checkpointSync = null;
+    private bool $checkpointSyncOpsRegistered = false;
     private ?RamServer $ramServer = null;
     private ?NbdBlockServer $ramNbdServer = null;
     private ?IscsiBlockServer $ramIscsiServer = null;
@@ -1055,6 +1058,7 @@ final class Node
             'auto_updater_attached' => $this->updater !== null,
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
+            'checkpoint_sync_attached' => $this->checkpointSync !== null,
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
@@ -1182,6 +1186,109 @@ final class Node
         $this->storageServer = $server;
 
         return $address;
+    }
+
+    /**
+     * Attach a CheckpointSyncService and register opt-in local IPC and scoped R3 network ops:
+     *   - storage.sync_plan (Observe)
+     *   - storage.pull_chunks (Observe)
+     *   - storage.commit_checkpoint (Control)
+     */
+    public function configureCheckpointSync(CheckpointSyncService $service): void
+    {
+        $this->checkpointSync = $service;
+        if ($this->checkpointSyncOpsRegistered) {
+            return;
+        }
+
+        $this->registerIpcOp('storage.sync_plan', fn (Frame $frame): Frame => $this->handleCheckpointSyncPlan($frame));
+        $this->registerIpcOp('storage.pull_chunks', fn (Frame $frame): Frame => $this->handleCheckpointPullChunks($frame));
+        $this->registerIpcOp('storage.commit_checkpoint', fn (Frame $frame): Frame => $this->handleCheckpointCommit($frame));
+
+        $this->registerNetworkOp('storage.sync_plan', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleCheckpointSyncPlan($frame));
+        $this->registerNetworkOp('storage.pull_chunks', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleCheckpointPullChunks($frame));
+        $this->registerNetworkOp('storage.commit_checkpoint', CapabilityScope::Control, fn (Frame $frame): Frame => $this->handleCheckpointCommit($frame));
+
+        $this->checkpointSyncOpsRegistered = true;
+    }
+
+    private function handleCheckpointSyncPlan(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+        $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+        $chunkSize = isset($h['chunk_size']) ? (int) $h['chunk_size'] : CheckpointSyncService::DEFAULT_CHUNK_BYTES;
+
+        $plan = $this->checkpointSync->syncPlan($rootName, $relPath, $marker, $chunkSize);
+        $encoded = json_encode($plan, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        if (strlen($encoded) > 200_000) {
+            $filesJson = json_encode($plan['files'], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            unset($plan['files']);
+            $plan['files_in_payload'] = true;
+
+            return new Frame($plan, $filesJson);
+        }
+
+        return new Frame($plan);
+    }
+
+    private function handleCheckpointPullChunks(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $rawHashes = $h['hashes'] ?? ($frame->payload !== '' ? json_decode($frame->payload, true, 16, JSON_THROW_ON_ERROR) : []);
+        if (!is_array($rawHashes) || !array_is_list($rawHashes)) {
+            throw new InvalidArgumentException('hashes must be a list of 64-character lowercase SHA-256 digests.');
+        }
+        $maxBatchBytes = isset($h['max_batch_bytes']) ? (int) $h['max_batch_bytes'] : CheckpointSyncService::DEFAULT_MAX_BATCH_BYTES;
+
+        $res = $this->checkpointSync->pullChunksRaw($rootName, $rawHashes, $maxBatchBytes);
+        $payload = '';
+        $index = [];
+        $offset = 0;
+        foreach ($res['chunks'] as $hash => $bytes) {
+            $len = strlen($bytes);
+            $index[] = ['hash' => $hash, 'offset' => $offset, 'length' => $len];
+            $payload .= $bytes;
+            $offset += $len;
+        }
+
+        return new Frame([
+            'ok' => true,
+            'encoding' => 'rm01.chunk_batch.v1',
+            'chunks_index' => $index,
+            'missing' => $res['missing'],
+            'deferred' => $res['deferred'],
+            'bytes_returned' => $res['bytes_returned'],
+            'provenance' => $res['provenance'],
+        ], $payload);
+    }
+
+    private function handleCheckpointCommit(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+        $checkpointId = (string) ($h['checkpoint_id'] ?? '');
+        $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+        $manifest = isset($h['manifest']) && is_array($h['manifest'])
+            ? $h['manifest']
+            : ($frame->payload !== '' ? json_decode($frame->payload, true, 64, JSON_THROW_ON_ERROR) : null);
+        if (!is_array($manifest)) {
+            throw new InvalidArgumentException('Checkpoint manifest is required.');
+        }
+
+        return new Frame($this->checkpointSync->commitCheckpoint($rootName, $relPath, $checkpointId, $manifest, $marker));
     }
 
     public function ramPoolDescriptor(): ?RamPoolDescriptor
