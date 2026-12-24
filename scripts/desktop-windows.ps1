@@ -281,9 +281,19 @@ try {
             $cliArgs += @('--ui-port', "$lastUiPort", '--ui-token', $lastUiToken)
         }
 
+        $jitArgs = @()
+        try {
+            $probeOut = (& $phpExe -d 'opcache.enable_cli=1' -d 'opcache.jit=tracing' -d 'opcache.jit_buffer_size=64M' -r 'echo 1;' 2>$null)
+            if ($LASTEXITCODE -eq 0 -and ([string]$probeOut).Trim() -eq '1') {
+                $jitArgs = @('-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M')
+            }
+        } catch {
+        }
+        $allArgs = $jitArgs + $cliArgs
+
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $phpExe
-        $escapedArgs = $cliArgs | ForEach-Object {
+        $escapedArgs = $allArgs | ForEach-Object {
             if ($_ -match '\s') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
         }
         $psi.Arguments = ($escapedArgs -join ' ')
@@ -296,9 +306,13 @@ try {
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
 
-        Write-DesktopLog "Starting Rigmesh Desktop backend ('$effectiveLabel' on $Listen, auto-update ${effectiveUpdateInterval}s)..."
+        Write-DesktopLog "Starting Rigmesh Desktop backend ('$effectiveLabel' on $Listen, auto-update ${effectiveUpdateInterval}s, jit=$($jitArgs.Count -gt 0))..."
         if (-not $proc.Start()) {
             throw 'Failed to start Rigmesh Desktop backend process.'
+        }
+        try {
+            $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal
+        } catch {
         }
 
         while (-not $proc.StandardOutput.EndOfStream) {

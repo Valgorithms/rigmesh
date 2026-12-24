@@ -76,6 +76,7 @@ final class ViewerWebBridge
     private float $currentFps = 0.0;
     private int $bytesWindow = 0;
     private int $inputSeq = 1;
+    private int $lastInstantIdrRequestNs = 0;
     private string $lastError = '';
     private ?string $lastKeyframeMessage = null;
     private string $remoteVideoMode = 'unknown';
@@ -325,6 +326,18 @@ final class ViewerWebBridge
                     return;
                 }
                 $this->handleIncomingVideoFrame($frame);
+            });
+            $stream->onIdrNeeded(function () use ($gen, $stream): void {
+                if ($gen !== $this->connectGeneration || !$this->connected || $this->sessionId === null) {
+                    return;
+                }
+                $nowNs = hrtime(true);
+                if (($nowNs - $this->lastInstantIdrRequestNs) < 350_000_000) {
+                    return;
+                }
+                $this->lastInstantIdrRequestNs = $nowNs;
+                $stream->reassembler()->consumeIdrRecoveryFlag();
+                $stream->requestIdr($this->sessionId)->then(static fn () => null, static fn () => null);
             });
 
             return $udp->probeRttMs(1.0)
@@ -767,6 +780,57 @@ final class ViewerWebBridge
         return $out;
     }
 
+    /**
+     * Decode compact binary WebSocket input control messages (0x10..0x14):
+     * - 0x10 (5B): mouse_abs [u16 x, u16 y]
+     * - 0x11 (5B): mouse_rel [i16 dx, i16 dy]
+     * - 0x12 (3B): mouse_btn [u8 code, u8 pressed]
+     * - 0x13 (3B): mouse_wheel [i8 wx, i8 wy]
+     * - 0x14 (3B): key [u8 code, u8 pressed]
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function decodeBinaryControlMessage(string $payload): ?array
+    {
+        $len = strlen($payload);
+        if ($len < 3) {
+            return null;
+        }
+        $type = ord($payload[0]);
+        if ($type === 0x10 && $len === 5) {
+            /** @var array{x: int, y: int} $u */
+            $u = unpack('nx/ny', $payload, 1);
+
+            return ['type' => 'mouse_abs', 'x' => $u['x'], 'y' => $u['y']];
+        }
+        if ($type === 0x11 && $len === 5) {
+            /** @var array{dx: int, dy: int} $u */
+            $u = unpack('ndx/ndy', $payload, 1);
+            $dx = $u['dx'] >= 0x8000 ? $u['dx'] - 0x10000 : $u['dx'];
+            $dy = $u['dy'] >= 0x8000 ? $u['dy'] - 0x10000 : $u['dy'];
+
+            return ['type' => 'mouse_rel', 'dx' => $dx, 'dy' => $dy];
+        }
+        if ($type === 0x12 && $len === 3) {
+            return ['type' => 'mouse_btn', 'code' => ord($payload[1]), 'pressed' => ord($payload[2]) !== 0];
+        }
+        if ($type === 0x13 && $len === 3) {
+            $wx = ord($payload[1]);
+            $wy = ord($payload[2]);
+
+            return [
+                'type' => 'mouse_wheel',
+                'wx' => $wx >= 0x80 ? $wx - 0x100 : $wx,
+                'wy' => $wy >= 0x80 ? $wy - 0x100 : $wy,
+            ];
+        }
+        if ($type === 0x14 && $len === 3) {
+            return ['type' => 'key', 'code' => ord($payload[1]), 'pressed' => ord($payload[2]) !== 0];
+        }
+
+        return null;
+    }
+
     public static function packVideoMessage(EncodedFrame $frame, int $fallbackWidth, int $fallbackHeight): string
     {
         $w = $frame->width > 0 ? $frame->width : max(160, $fallbackWidth);
@@ -992,6 +1056,13 @@ final class ViewerWebBridge
             }
             if ($opcode === 0x9) {
                 $entry['conn']->write(self::encodeWsFrame($payload, 0xA));
+                continue;
+            }
+            if ($opcode === 0x2) {
+                $decoded = self::decodeBinaryControlMessage($payload);
+                if ($decoded !== null) {
+                    $textBatch[] = $decoded;
+                }
                 continue;
             }
             if ($opcode !== 0x1 || $payload === '') {

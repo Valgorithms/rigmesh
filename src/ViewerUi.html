@@ -204,7 +204,113 @@
 
   const appEl = document.getElementById('app');
   const canvas = document.getElementById('videoCanvas');
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
+  let canvasRectCache = null;
+  function refreshCanvasRect() {
+    if (!canvas) return;
+    const r = canvas.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) canvasRectCache = r;
+  }
+  function initVideoRenderer(el) {
+    try {
+      const gl = el.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        desynchronized: true,
+        powerPreference: 'high-performance',
+      });
+      if (gl) {
+        const vsSrc = `#version 300 es
+          out vec2 vUv;
+          void main() {
+            vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+            vUv = pos * 0.5 + 0.5;
+            vUv.y = 1.0 - vUv.y;
+            gl_Position = vec4(pos, 0.0, 1.0);
+          }`;
+        const fsSrc = `#version 300 es
+          precision mediump float;
+          in vec2 vUv;
+          uniform sampler2D uTex;
+          out vec4 fragColor;
+          void main() {
+            fragColor = texture(uTex, vUv);
+          }`;
+        const compile = (type, src) => {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+            gl.deleteShader(s);
+            return null;
+          }
+          return s;
+        };
+        const vs = compile(gl.VERTEX_SHADER, vsSrc);
+        const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+        if (vs && fs) {
+          const prog = gl.createProgram();
+          gl.attachShader(prog, vs);
+          gl.attachShader(prog, fs);
+          gl.linkProgram(prog);
+          gl.deleteShader(vs);
+          gl.deleteShader(fs);
+          if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+            gl.useProgram(prog);
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.clearColor(0, 0, 0, 1);
+            return {
+              name: 'WebGL2',
+              draw(frame, w, h) {
+                if (el.width !== w || el.height !== h) {
+                  el.width = w;
+                  el.height = h;
+                  gl.viewport(0, 0, w, h);
+                  refreshCanvasRect();
+                }
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+              },
+              clear() {
+                gl.viewport(0, 0, el.width, el.height);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+              },
+            };
+          }
+        }
+      }
+    } catch (_) {}
+    const ctx2d = el.getContext('2d', { alpha: false, desynchronized: true }) || el.getContext('2d');
+    return {
+      name: '2D',
+      draw(frame, w, h) {
+        if (el.width !== w || el.height !== h) {
+          el.width = w;
+          el.height = h;
+          refreshCanvasRect();
+        }
+        ctx2d.drawImage(frame, 0, 0, el.width, el.height);
+      },
+      clear() {
+        if (!ctx2d) return;
+        ctx2d.fillStyle = '#000';
+        ctx2d.fillRect(0, 0, el.width, el.height);
+      },
+    };
+  }
+  const videoRenderer = initVideoRenderer(canvas);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => refreshCanvasRect()).observe(canvas);
+  }
+  window.addEventListener('resize', refreshCanvasRect);
+  window.addEventListener('scroll', refreshCanvasRect, { passive: true });
   const toolbar = document.getElementById('toolbar');
   const showHudBtn = document.getElementById('showHudBtn');
   const peerSelect = document.getElementById('peerSelect');
@@ -249,7 +355,56 @@
   let pendingAbsPt = null;
   let pendingAbsTimer = 0;
   let lastAbsSentAt = 0;
-  const MOUSE_THROTTLE_MS = 8;
+  const MOUSE_THROTTLE_MS = 4;
+  let decodeStartByPts = new Map();
+  let emaDecodeMs = 0;
+  let rawPointerActive = false;
+
+  const binBuf5 = new Uint8Array(5);
+  const binBuf3 = new Uint8Array(3);
+  function sendBinary(buf) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(buf);
+    }
+  }
+  function sendMouseAbsBin(x, y) {
+    const cx = Math.max(0, Math.min(65535, x | 0));
+    const cy = Math.max(0, Math.min(65535, y | 0));
+    binBuf5[0] = 0x10;
+    binBuf5[1] = (cx >> 8) & 0xFF;
+    binBuf5[2] = cx & 0xFF;
+    binBuf5[3] = (cy >> 8) & 0xFF;
+    binBuf5[4] = cy & 0xFF;
+    sendBinary(binBuf5);
+  }
+  function sendMouseRelBin(dx, dy) {
+    const cx = Math.max(-32768, Math.min(32767, dx | 0));
+    const cy = Math.max(-32768, Math.min(32767, dy | 0));
+    binBuf5[0] = 0x11;
+    binBuf5[1] = (cx >> 8) & 0xFF;
+    binBuf5[2] = cx & 0xFF;
+    binBuf5[3] = (cy >> 8) & 0xFF;
+    binBuf5[4] = cy & 0xFF;
+    sendBinary(binBuf5);
+  }
+  function sendMouseBtnBin(code, pressed) {
+    binBuf3[0] = 0x12;
+    binBuf3[1] = code & 0xFF;
+    binBuf3[2] = pressed ? 1 : 0;
+    sendBinary(binBuf3);
+  }
+  function sendMouseWheelBin(wx, wy) {
+    binBuf3[0] = 0x13;
+    binBuf3[1] = Math.max(-128, Math.min(127, wx | 0)) & 0xFF;
+    binBuf3[2] = Math.max(-128, Math.min(127, wy | 0)) & 0xFF;
+    sendBinary(binBuf3);
+  }
+  function sendKeyBin(code, pressed) {
+    binBuf3[0] = 0x14;
+    binBuf3[1] = code & 0xFF;
+    binBuf3[2] = pressed ? 1 : 0;
+    sendBinary(binBuf3);
+  }
 
   function formatVideoMode(mode) {
     if (!mode || mode === 'unknown') return '';
@@ -257,8 +412,9 @@
     if (m === 'synthetic') return 'synthetic';
     const parts = m.split(':');
     if (parts.length === 3 && parts[0] === 'live-ffmpeg') {
+      const cap = parts[2] === 'ddagrab-cuda' ? 'ddagrab-gpu' : parts[2];
       const enc = parts[1].replace(/^h264_/, '').replace(/^lib/, '');
-      return `${parts[2]}/${enc}`;
+      return `${cap}/${enc}`;
     }
     return m;
   }
@@ -281,7 +437,7 @@
       pendingRelDx = 0;
       pendingRelDy = 0;
       lastRelSentAt = performance.now();
-      sendJson({ type: 'mouse_rel', dx, dy });
+      sendMouseRelBin(dx, dy);
     }
   }
 
@@ -314,7 +470,7 @@
       lastSentAbsX = pt.x;
       lastSentAbsY = pt.y;
       lastAbsSentAt = performance.now();
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendMouseAbsBin(pt.x, pt.y);
     }
   }
 
@@ -352,9 +508,10 @@
     lastDecoderError = '';
     lastSentAbsX = -1;
     lastSentAbsY = -1;
-    if (clearCanvas) {
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    decodeStartByPts.clear();
+    emaDecodeMs = 0;
+    if (clearCanvas && videoRenderer) {
+      videoRenderer.clear();
     }
   }
 
@@ -446,13 +603,15 @@
     try {
       decoder = new VideoDecoder({
         output: (frame) => {
-          const dw = frame.displayWidth || frame.codedWidth;
-          const dh = frame.displayHeight || frame.codedHeight;
-          if (dw > 0 && dh > 0 && (canvas.width !== dw || canvas.height !== dh)) {
-            canvas.width = dw;
-            canvas.height = dh;
+          const t0 = decodeStartByPts.get(frame.timestamp);
+          if (t0 !== undefined) {
+            decodeStartByPts.delete(frame.timestamp);
+            const dt = performance.now() - t0;
+            emaDecodeMs = emaDecodeMs === 0 ? dt : (emaDecodeMs * 0.8 + dt * 0.2);
           }
-          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          const dw = frame.displayWidth || frame.codedWidth || canvas.width || 1280;
+          const dh = frame.displayHeight || frame.codedHeight || canvas.height || 720;
+          videoRenderer.draw(frame, dw, dh);
           frame.close();
           lastDecodedCount += 1;
           lastDecoderError = '';
@@ -506,12 +665,14 @@
     if (!decoder || decoder.state !== 'configured' || waitingForKeyframe) {
       return;
     }
-    if (decoder.decodeQueueSize > 1 && !isKeyframe) {
+    if (decoder.decodeQueueSize > 3 && !isKeyframe) {
       waitingForKeyframe = true;
       sendJson({ type: 'request_idr' });
       return;
     }
     try {
+      if (decodeStartByPts.size > 32) decodeStartByPts.clear();
+      decodeStartByPts.set(ptsUs, performance.now());
       const chunk = new EncodedVideoChunk({
         type: isKeyframe ? 'key' : 'delta',
         timestamp: ptsUs,
@@ -519,13 +680,15 @@
       });
       decoder.decode(chunk);
     } catch (_) {
+      decodeStartByPts.delete(ptsUs);
       waitingForKeyframe = true;
       sendJson({ type: 'request_idr' });
     }
   }
 
   function mapCanvasToAbs(ev) {
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectCache || canvas.getBoundingClientRect();
+    if (!canvasRectCache && rect.width > 0 && rect.height > 0) canvasRectCache = rect;
     const cw = rect.width;
     const ch = rect.height;
     const vw = canvas.width || 1280;
@@ -620,7 +783,8 @@
       const qLen = decoder ? decoder.decodeQueueSize : 0;
       const modeTag = formatVideoMode(st.video_mode);
       const modePart = modeTag ? ` • ${modeTag}` : '';
-      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms${modePart} • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
+      const decPart = emaDecodeMs > 0 ? ` • dec=${emaDecodeMs.toFixed(1)}ms` : '';
+      statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms${modePart} • ${videoRenderer.name}${decPart} • ${hidLabel} • kf=${st.keyframes ?? 0} • q=${qLen} • drop=${st.dropped}`;
       if (lastDecodedCount === 0) {
         if (lastDecoderError) {
           showBanner(lastDecoderError, true);
@@ -748,6 +912,7 @@
     } else {
       setHudVisible(true);
     }
+    setTimeout(refreshCanvasRect, 50);
   });
 
   releaseBtn.addEventListener('click', () => {
@@ -774,25 +939,25 @@
       touchPointerDown = true;
       const pt = mapCanvasToAbs(ev);
       flushPendingAbs(true);
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-      sendJson({ type: 'mouse_btn', code: 0, pressed: true });
+      sendMouseAbsBin(pt.x, pt.y);
+      sendMouseBtnBin(0, true);
       return;
     }
     ev.preventDefault();
     canvas.focus({ preventScroll: true });
     if (document.pointerLockElement === canvas) {
       flushPendingMouse(true);
-      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
+      sendMouseBtnBin(mapJsMouseButton(ev.button), true);
     } else {
       canvas.setPointerCapture?.(ev.pointerId);
       const pt = mapCanvasToAbs(ev);
       flushPendingAbs(true);
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: true });
+      sendMouseAbsBin(pt.x, pt.y);
+      sendMouseBtnBin(mapJsMouseButton(ev.button), true);
     }
   });
 
-  canvas.addEventListener('pointermove', (ev) => {
+  function handlePointerMoveEvent(ev) {
     if (!connected) return;
     if (inputMode === 'touch') {
       if (!touchPointerDown) return;
@@ -807,6 +972,16 @@
     } else {
       scheduleAbsMouse(mapCanvasToAbs(ev));
     }
+  }
+  canvas.addEventListener('pointerrawupdate', (ev) => {
+    if (ev.pointerType === 'mouse' || inputMode === 'pc') {
+      rawPointerActive = true;
+      handlePointerMoveEvent(ev);
+    }
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    if (rawPointerActive && ev.pointerType === 'mouse') return;
+    handlePointerMoveEvent(ev);
   });
 
   function endPointer(ev) {
@@ -816,20 +991,20 @@
       try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
       flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-      sendJson({ type: 'mouse_btn', code: 0, pressed: false });
+      sendMouseAbsBin(pt.x, pt.y);
+      sendMouseBtnBin(0, false);
       return;
     }
     if (!connected) return;
     try { canvas.releasePointerCapture?.(ev.pointerId); } catch (_) {}
     if (document.pointerLockElement === canvas) {
       flushPendingMouse(true);
-      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
+      sendMouseBtnBin(mapJsMouseButton(ev.button), false);
     } else {
       flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
-      sendJson({ type: 'mouse_btn', code: mapJsMouseButton(ev.button), pressed: false });
+      sendMouseAbsBin(pt.x, pt.y);
+      sendMouseBtnBin(mapJsMouseButton(ev.button), false);
     }
   }
   canvas.addEventListener('pointerup', endPointer);
@@ -843,11 +1018,11 @@
     } else {
       flushPendingAbs(true);
       const pt = mapCanvasToAbs(ev);
-      sendJson({ type: 'mouse_abs', x: pt.x, y: pt.y });
+      sendMouseAbsBin(pt.x, pt.y);
     }
     const wx = ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1);
     const wy = ev.deltaY === 0 ? 0 : (ev.deltaY > 0 ? -1 : 1);
-    sendJson({ type: 'mouse_wheel', wx, wy });
+    sendMouseWheelBin(wx, wy);
   }, { passive: false });
 
   function isKeyboardCaptured() {
@@ -866,7 +1041,7 @@
       ev.preventDefault();
       flushPendingMouse(true);
       flushPendingAbs(true);
-      sendJson({ type: 'key', code: hid, pressed: true });
+      sendKeyBin(hid, true);
     }
   });
 
@@ -877,7 +1052,7 @@
       ev.preventDefault();
       flushPendingMouse(true);
       flushPendingAbs(true);
-      sendJson({ type: 'key', code: hid, pressed: false });
+      sendKeyBin(hid, false);
     }
   });
 

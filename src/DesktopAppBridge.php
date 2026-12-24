@@ -443,6 +443,13 @@ final class DesktopAppBridge
                 $entry['conn']->write(ViewerWebBridge::encodeWsFrame($payload, 0xA));
                 continue;
             }
+            if ($opcode === 0x2) {
+                $decoded = ViewerWebBridge::decodeBinaryControlMessage($payload);
+                if ($decoded !== null) {
+                    $textBatch[] = $decoded;
+                }
+                continue;
+            }
             if ($opcode !== 0x1 || $payload === '') {
                 continue;
             }

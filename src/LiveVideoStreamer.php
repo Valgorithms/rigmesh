@@ -25,6 +25,9 @@ use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 final class LiveVideoStreamer
 {
     public const int MAX_BUFFER_BYTES = 4_194_304;
+    public const string CAPTURE_DDAGRAB_CUDA = 'ddagrab-cuda';
+
+    private static bool $zeroCopyCudaUnavailable = false;
 
     /** @var callable(EncodedFrame): void */
     private $onFrame;
@@ -51,6 +54,7 @@ final class LiveVideoStreamer
     private string $lastError = '';
 
     private bool $running = false;
+    private bool $triedZeroCopyFallback = false;
     private bool $triedCaptureFallback = false;
     private bool $triedEncoderFallback = false;
     private string $activeEncoder;
@@ -77,6 +81,7 @@ final class LiveVideoStreamer
         callable $onFrame,
         private readonly bool $allowLibx264Fallback = true,
         ?callable $onLog = null,
+        private readonly bool $cacheZeroCopyFailure = true,
     ) {
         $this->preferredEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
         $this->preferredCaptureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
@@ -84,6 +89,11 @@ final class LiveVideoStreamer
         $this->captureSource = $this->preferredCaptureSource;
         $this->onFrame = $onFrame;
         $this->onLog = $onLog;
+    }
+
+    public static function resetZeroCopyCache(): void
+    {
+        self::$zeroCopyCudaUnavailable = false;
     }
 
     public function __destruct()
@@ -323,12 +333,29 @@ final class LiveVideoStreamer
         return 'libx264';
     }
 
-    public static function resolveDefaultCaptureSource(OsEnvironment $osEnv, bool $ffmpegAvailable): string
-    {
+    /**
+     * @param list<string> $ffmpegFilters
+     */
+    public static function resolveDefaultCaptureSource(
+        OsEnvironment $osEnv,
+        bool $ffmpegAvailable,
+        string $encoder = '',
+        array $ffmpegFilters = [],
+    ): string {
         if (!$ffmpegAvailable) {
             return 'synthetic';
         }
         if ($osEnv === OsEnvironment::Windows) {
+            if (
+                $encoder === 'h264_nvenc'
+                && !self::$zeroCopyCudaUnavailable
+                && in_array('ddagrab', $ffmpegFilters, true)
+                && in_array('hwmap', $ffmpegFilters, true)
+                && in_array('scale_cuda', $ffmpegFilters, true)
+            ) {
+                return self::CAPTURE_DDAGRAB_CUDA;
+            }
+
             return 'ddagrab';
         }
         $display = getenv('DISPLAY');
@@ -370,7 +397,12 @@ final class LiveVideoStreamer
             '-flags', 'low_delay',
         ];
 
-        if ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
+        if ($captureSource === self::CAPTURE_DDAGRAB_CUDA && $osEnv === OsEnvironment::Windows && $encoder === 'h264_nvenc') {
+            $cmd = [
+                ...$cmd,
+                '-filter_complex', "ddagrab=framerate={$fps}:draw_mouse={$mouseFlag},hwmap=derive_device=cuda,scale_cuda=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:interp_algo=bilinear:format=nv12",
+            ];
+        } elseif ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
             $cmd = [
                 ...$cmd,
                 '-filter_complex_threads', '4',
@@ -400,15 +432,15 @@ final class LiveVideoStreamer
         ];
 
         if ($encoder === 'h264_nvenc') {
-            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc-lookahead', '0', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
+            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-delay', '0', '-dpb_size', '1', '-multipass', 'disabled', '-rc-lookahead', '0', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
         } elseif ($encoder === 'libx264') {
-            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1'];
+            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1:ref=1'];
         } elseif ($encoder === 'h264_amf') {
-            $cmd = [...$cmd, '-usage', 'ultralowlatency'];
+            $cmd = [...$cmd, '-usage', 'ultralowlatency', '-quality', 'speed', '-rc', 'cbr', '-header_insertion_mode', 'idr'];
         } elseif ($encoder === 'h264_qsv') {
-            $cmd = [...$cmd, '-preset', 'veryfast', '-async_depth', '1'];
+            $cmd = [...$cmd, '-profile:v', 'baseline', '-preset', 'veryfast', '-async_depth', '1', '-look_ahead', '0', '-forced_idr', '1', '-aud', '1'];
         } elseif ($encoder === 'h264_vaapi') {
-            $cmd = [...$cmd, '-rc_mode', 'CBR'];
+            $cmd = [...$cmd, '-rc_mode', 'CBR', '-async_depth', '1', '-aud', '1'];
         }
 
         return [...$cmd, '-flush_packets', '1', '-max_delay', '0', '-an', '-f', 'h264', $tcpUri];
@@ -427,6 +459,7 @@ final class LiveVideoStreamer
         $this->stop();
         $this->activeEncoder = $this->preferredEncoder;
         $this->captureSource = $this->preferredCaptureSource;
+        $this->triedZeroCopyFallback = false;
         $this->triedCaptureFallback = false;
         $this->triedEncoderFallback = false;
         $this->lastError = '';
@@ -710,11 +743,17 @@ final class LiveVideoStreamer
             : ($fallbackReason !== '' ? $fallbackReason : "ffmpeg ({$failedEncoder}/{$failedCapture}) stopped unexpectedly.");
         $this->lastError = $errMsg;
 
-        $canFallbackCapture = $this->framesEmitted === 0
+        $canFallbackZeroCopy = $this->framesEmitted === 0
+            && $this->captureSource === self::CAPTURE_DDAGRAB_CUDA
+            && !$this->triedZeroCopyFallback
+            && $this->activeProfile !== null;
+        $canFallbackCapture = !$canFallbackZeroCopy
+            && $this->framesEmitted === 0
             && $this->captureSource === 'ddagrab'
             && !$this->triedCaptureFallback
             && $this->activeProfile !== null;
-        $canFallbackEncoder = !$canFallbackCapture
+        $canFallbackEncoder = !$canFallbackZeroCopy
+            && !$canFallbackCapture
             && $this->framesEmitted === 0
             && $this->activeEncoder !== 'libx264'
             && $this->allowLibx264Fallback
@@ -724,7 +763,21 @@ final class LiveVideoStreamer
         $profile = $this->activeProfile;
         $this->stop();
 
-        if ($canFallbackCapture && $profile !== null) {
+        if ($canFallbackZeroCopy && $profile !== null) {
+            $this->logWarning("Zero-copy {$failedCapture} failed ({$errMsg}); falling back to ddagrab with {$this->activeEncoder}.");
+            $this->triedZeroCopyFallback = true;
+            if ($this->cacheZeroCopyFailure) {
+                self::$zeroCopyCudaUnavailable = true;
+            }
+            $this->captureSource = 'ddagrab';
+            try {
+                $this->startInternal($profile);
+            } catch (Throwable $e) {
+                $this->lastError = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->logWarning("Fallback capture ddagrab failed: {$this->lastError}");
+                $this->stop();
+            }
+        } elseif ($canFallbackCapture && $profile !== null) {
             $this->logWarning("Capture {$failedCapture} failed ({$errMsg}); falling back to gdigrab with {$this->activeEncoder}.");
             $this->triedCaptureFallback = true;
             $this->captureSource = 'gdigrab';

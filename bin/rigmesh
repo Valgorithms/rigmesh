@@ -656,13 +656,14 @@ if ($cmd === 'serve') {
         $state->saveVerifiedFeatures($verifiedFeatures);
     }
 
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
     if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
         $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
-        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+        $ffmpegFilters = $ffmpegAvailable ? NativeCaptureProbe::probeFfmpegFilters() : [];
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters);
     } else {
         $captureSource = $captureSourceArg;
     }
-    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
 
     $hidBin = findHidBridgeBinary($root);
     if ($hidBin !== null) {
@@ -762,9 +763,7 @@ if ($cmd === 'serve') {
                 }
                 $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
-                    foreach ($fragments as $frag) {
-                        $udpServer->sendDatagram($token, $frag);
-                    }
+                    $udpServer->sendDatagrams($token, $fragments);
                 }
             },
         );
@@ -1554,13 +1553,14 @@ if ($cmd === 'desktop') {
         $state->saveVerifiedFeatures($verifiedFeatures);
     }
 
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
     $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
     if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
-        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+        $ffmpegFilters = $ffmpegAvailable ? NativeCaptureProbe::probeFfmpegFilters() : [];
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters);
     } else {
         $captureSource = $captureSourceArg;
     }
-    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
 
     $hidBin = findHidBridgeBinary($root);
     $injector = new \Valgorithms\Rigmesh\SwitchableInputInjector($hidBin, liveMode: $liveHid);
@@ -1681,9 +1681,7 @@ if ($cmd === 'desktop') {
                 }
                 $fragments = MediaPacketCodec::fragment($frame, $minMtu, skipCrc: $allSkipCrc);
                 foreach ($targetTokens as $token) {
-                    foreach ($fragments as $frag) {
-                        $udpServer->sendDatagram($token, $frag);
-                    }
+                    $udpServer->sendDatagrams($token, $fragments);
                 }
             },
             onLog: static function (string $msg) use (&$desktopBridge): void {
