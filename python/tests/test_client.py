@@ -34,6 +34,14 @@ def _start_mock_server(expected_token: str) -> tuple[socket.socket, int, threadi
                 elif hdr.get("op") == "status":
                     out_h = json.dumps({"ok": True, "network_exposed": False}).encode("utf-8")
                     out_p = b""
+                elif hdr.get("op") == "custom.op":
+                    # App-registered op (Node::registerIpcOp); handlers never see the token.
+                    reply = {k: v for k, v in hdr.items() if k != "token"}
+                    out_h = json.dumps({"ok": True, "seen": reply}).encode("utf-8")
+                    out_p = payload[::-1]
+                elif hdr.get("op") == "custom.fail":
+                    out_h = json.dumps({"error": "handler failed"}).encode("utf-8")
+                    out_p = b""
                 else:
                     out_h = json.dumps({"ok": True, "executed_on": "rigmesh"}).encode("utf-8")
                     out_p = payload.upper()
@@ -61,6 +69,21 @@ class RigmeshClientTest(unittest.TestCase):
             res2, where2 = bad.run_with_fallback("ml.small_rt", b"hi", lambda b: b"local:" + b)
             self.assertEqual(res2, b"local:hi")
             self.assertEqual(where2, "local-fallback")
+        finally:
+            srv.close()
+
+    def test_custom_op_request(self) -> None:
+        srv, port, _ = _start_mock_server("secret-tok")
+        try:
+            client = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            reply = client.request("custom.op", {"value": 7}, b"abc")
+            self.assertTrue(reply.header["ok"])
+            self.assertEqual(reply.header["seen"], {"op": "custom.op", "value": 7})
+            self.assertEqual(reply.payload, b"cba")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                client.request("custom.fail")
+            self.assertEqual(str(ctx.exception), "handler failed")
         finally:
             srv.close()
 

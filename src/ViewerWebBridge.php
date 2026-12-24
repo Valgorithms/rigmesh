@@ -27,6 +27,7 @@ use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
 use Valgorithms\Rigmesh\Stream\StreamClient;
+use Valgorithms\Rigmesh\Stream\StreamPresets;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
 
@@ -60,6 +61,9 @@ final class ViewerWebBridge
     private int $connectGeneration = 0;
     private bool $connected = false;
     private bool $drawRemoteCursor = true;
+    private string $activePreset = StreamPresets::ID_SMOOTH_DEFAULT;
+    private string $filterMode = StreamPresets::FILTER_LINEAR;
+    private bool $integerScale = false;
     private string $targetLabel = '';
     private string $targetEndpoint = '';
     private string $remoteOsEnv = 'unknown';
@@ -143,10 +147,47 @@ final class ViewerWebBridge
 
     public function updateStreamProfile(int $width, int $height, int $fps, int $bitrateKbps): void
     {
-        $this->defaultWidth = max(160, min(3840, $width));
-        $this->defaultHeight = max(120, min(2160, $height));
-        $this->defaultFps = max(15, min(120, $fps));
-        $this->defaultBitrateKbps = max(500, min(50_000, $bitrateKbps));
+        $this->defaultWidth = max(StreamPresets::MIN_WIDTH, min(StreamPresets::MAX_WIDTH, $width));
+        $this->defaultHeight = max(StreamPresets::MIN_HEIGHT, min(StreamPresets::MAX_HEIGHT, $height));
+        $this->defaultFps = max(StreamPresets::MIN_FPS, min(StreamPresets::MAX_FPS, $fps));
+        $this->defaultBitrateKbps = max(StreamPresets::MIN_BITRATE_KBPS, min(StreamPresets::MAX_BITRATE_KBPS, $bitrateKbps));
+    }
+
+    /**
+     * Apply a named StreamPresets entry and return its resolved metadata, or null if unknown.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function applyPreset(string $presetId, ?int $width = null, ?int $height = null): ?array
+    {
+        $preset = StreamPresets::find($presetId, $width, $height);
+        if ($preset === null) {
+            return null;
+        }
+        $this->activePreset = $preset['id'];
+        $this->filterMode = StreamPresets::normalizeFilter((string) $preset['filter']);
+        $this->integerScale = (bool) $preset['integer_scale'];
+        $this->updateStreamProfile(
+            $width ?? $this->defaultWidth,
+            $height ?? $this->defaultHeight,
+            (int) $preset['fps'],
+            (int) $preset['bitrate_kbps'],
+        );
+
+        return $preset;
+    }
+
+    public function setRenderOptions(?string $presetId = null, ?string $filterMode = null, ?bool $integerScale = null): void
+    {
+        if ($presetId !== null) {
+            $this->activePreset = StreamPresets::normalizePresetId($presetId);
+        }
+        if ($filterMode !== null) {
+            $this->filterMode = StreamPresets::normalizeFilter($filterMode);
+        }
+        if ($integerScale !== null) {
+            $this->integerScale = $integerScale;
+        }
     }
 
     /**
@@ -606,6 +647,9 @@ final class ViewerWebBridge
             'video_mode' => $this->remoteVideoMode,
             'video_warning' => $this->videoWarning,
             'draw_mouse' => $this->drawRemoteCursor,
+            'preset' => $this->activePreset,
+            'filter' => $this->filterMode,
+            'integer_scale' => $this->integerScale,
             'rtt_ms' => $this->rttMs,
             'width' => $this->videoWidth,
             'height' => $this->videoHeight,
@@ -949,6 +993,16 @@ final class ViewerWebBridge
                 return;
             }
 
+            if ($path === '/api/presets') {
+                $body = json_encode([
+                    'schema' => StreamPresets::SCHEMA,
+                    'presets' => StreamPresets::all(),
+                ], JSON_UNESCAPED_SLASHES) ?: '{"presets":{}}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
             if ($path === '/ws') {
                 $origin = $headers['origin'] ?? '';
                 if ($origin !== '') {
@@ -1108,6 +1162,15 @@ final class ViewerWebBridge
         if ($type === 'connect') {
             if (array_key_exists('draw_mouse', $msg)) {
                 $this->drawRemoteCursor = (bool) $msg['draw_mouse'];
+            }
+            if (isset($msg['preset']) && is_string($msg['preset']) && trim($msg['preset']) !== '') {
+                $this->applyPreset($msg['preset']);
+            }
+            if (isset($msg['filter']) && is_string($msg['filter'])) {
+                $this->filterMode = StreamPresets::normalizeFilter($msg['filter']);
+            }
+            if (array_key_exists('integer_scale', $msg)) {
+                $this->integerScale = (bool) $msg['integer_scale'];
             }
             if (
                 isset($msg['width'])

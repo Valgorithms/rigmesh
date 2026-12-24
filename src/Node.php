@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh;
 
+use InvalidArgumentException;
 use Monolog\Level;
 use Monolog\Logger;
 use React\EventLoop\Loop;
@@ -62,6 +63,7 @@ use Valgorithms\Rigmesh\Security\GuestSessionGrant;
 use Valgorithms\Rigmesh\Security\GuestSessionManager;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Storage\CheckpointSyncService;
 use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\LocalChunkStore;
 use Valgorithms\Rigmesh\Storage\StorageServer;
@@ -70,12 +72,14 @@ use Valgorithms\Rigmesh\Stream\Capture\CaptureEncoderInterface;
 use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\StreamServer;
+use Valgorithms\Rigmesh\System\HostMetrics;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
 use Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer;
 use Valgorithms\Rigmesh\Transport\Wan\RelayPeerEndpoint;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
+use Valgorithms\Rigmesh\Tunnel\TunnelServer;
 use Valgorithms\Rigmesh\Vgpu\IcdBridgeServer;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
@@ -87,6 +91,19 @@ use function React\Promise\resolve;
  */
 final class Node
 {
+    public const array BUILTIN_IPC_OPS = [
+        'status', 'inventory', 'metrics', 'doctor', 'explain', 'run', 'pool', 'vgpu-switch', 'update-check',
+        'storage-shares', 'storage-list', 'storage-stat', 'storage-read', 'storage-write', 'storage-delete',
+        'storage-pool', 'storage-pool-put', 'storage-pool-get',
+        'ram-pool', 'ram-region-create', 'ram-write', 'ram-read', 'ram-region-destroy',
+        'guest-invite', 'guest-list', 'guest-kick',
+        'peripherals-status', 'peripherals-focus', 'peripherals-send', 'peripherals-release-all',
+        'stream-status', 'stream-open', 'stream-feedback', 'stream-request-idr', 'stream-close',
+        'capabilities', 'delegate', 'shutdown',
+    ];
+    public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
+    private const string IPC_OP_PATTERN = '/^[a-z][a-z0-9_.-]{0,63}$/D';
+
     public readonly LoopInterface $loop;
     public readonly OsEnvironment $osEnv;
     public readonly Logger $logger;
@@ -110,8 +127,17 @@ final class Node
     private ?BlindRelayServer $relayServer = null;
     private ?RelayPeerEndpoint $relayEndpoint = null;
     private ?SocketServer $ipcServer = null;
+    private ?TunnelServer $tunnelServer = null;
+    /** @var array<string, callable(Frame): (Frame|PromiseInterface<Frame>)> */
+    private array $ipcOps = [];
+    /** @var array<string, array{scope: CapabilityScope|callable, handler: callable(Frame, string): (Frame|PromiseInterface<Frame>)}> */
+    private array $networkOps = [];
+    /** @var list<callable(): void> */
+    private array $stopCallbacks = [];
     private ?IcdBridgeServer $vgpuBridgeServer = null;
     private ?StorageServer $storageServer = null;
+    private ?CheckpointSyncService $checkpointSync = null;
+    private bool $checkpointSyncOpsRegistered = false;
     private ?RamServer $ramServer = null;
     private ?NbdBlockServer $ramNbdServer = null;
     private ?IscsiBlockServer $ramIscsiServer = null;
@@ -155,6 +181,7 @@ final class Node
         ?PeerCapabilityDirectory $peerDirectory = null,
         ?CapabilityDelegationPlanner $delegationPlanner = null,
         ?array $localFeatures = null,
+        private readonly ?string $metricsDiskPath = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -305,6 +332,8 @@ final class Node
                     $this->inventory()->then(static function (array $inv) use ($conn, $codec): void {
                         $conn->end($codec->encode(new Frame(['ok' => true, ...$inv])));
                     });
+                } elseif ($op === 'metrics') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->hostMetrics()])));
                 } elseif ($op === 'doctor') {
                     $conn->end($codec->encode(new Frame(['ok' => true, ...$this->doctorReport()])));
                 } elseif ($op === 'explain') {
@@ -778,6 +807,8 @@ final class Node
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
+                } elseif (isset($this->ipcOps[$op])) {
+                    $this->dispatchIpcOp($this->ipcOps[$op], $req, $conn, $codec);
                 } else {
                     $conn->end($codec->encode(new Frame(['error' => "unknown op: {$op}"])));
                 }
@@ -787,6 +818,136 @@ final class Node
         $this->ipcServer = $server;
 
         return (string) $server->getAddress();
+    }
+
+    /**
+     * Register an application-defined local IPC operation. Built-in names and duplicates are rejected.
+     *
+     * @param callable(Frame): (Frame|PromiseInterface<Frame>) $handler
+     */
+    public function registerIpcOp(string $op, callable $handler): void
+    {
+        if (preg_match(self::IPC_OP_PATTERN, $op) !== 1) {
+            throw new InvalidArgumentException('Invalid IPC op name; expected ' . self::IPC_OP_PATTERN . '.');
+        }
+        if (in_array($op, self::BUILTIN_IPC_OPS, true)) {
+            throw new InvalidArgumentException("IPC op '{$op}' is built in and cannot be registered.");
+        }
+        if (isset($this->ipcOps[$op])) {
+            throw new InvalidArgumentException("IPC op '{$op}' is already registered.");
+        }
+        $this->ipcOps[$op] = $handler;
+    }
+
+    /**
+     * Register an application-defined network operation guarded by either a fixed CapabilityScope or a
+     * per-frame callable resolver returning a CapabilityScope.
+     *
+     * @param CapabilityScope|(callable(Frame): CapabilityScope) $scope
+     * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $handler
+     */
+    public function registerNetworkOp(string $op, CapabilityScope|callable $scope, callable $handler): void
+    {
+        if (preg_match(self::IPC_OP_PATTERN, $op) !== 1) {
+            throw new InvalidArgumentException('Invalid network op name; expected ' . self::IPC_OP_PATTERN . '.');
+        }
+        if (in_array($op, self::BUILTIN_NETWORK_OPS, true)) {
+            throw new InvalidArgumentException("Network op '{$op}' is built in and cannot be registered.");
+        }
+        if (isset($this->networkOps[$op])) {
+            throw new InvalidArgumentException("Network op '{$op}' is already registered.");
+        }
+        $this->networkOps[$op] = ['scope' => $scope, 'handler' => $handler];
+    }
+
+    /**
+     * Bound local IPC address (for example `tcp://127.0.0.1:12345`), or null when the IPC server is not running.
+     */
+    public function ipcAddress(): ?string
+    {
+        return $this->ipcServer?->getAddress();
+    }
+
+    /**
+     * Bound encrypted peer TCP address, or null when the network listener is not running.
+     */
+    public function networkAddress(): ?string
+    {
+        return $this->networkServer?->address();
+    }
+
+    /**
+     * Start the encrypted TCP stream tunnel server ONLY when SharePolicy enables networking.
+     *
+     * @param list<int> $allowedTargetPorts
+     */
+    public function startTunnelServer(array $allowedTargetPorts, string $uri = '127.0.0.1:0'): string
+    {
+        if (!$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start tunnel server: SharePolicy disables network sharing.');
+        }
+        $server = new TunnelServer($this->identity, $this->trustStore, $this->policy, $allowedTargetPorts, $this->loop);
+        $addr = $server->listen($uri);
+        $this->tunnelServer = $server;
+
+        return $addr;
+    }
+
+    public function tunnelServerAddress(): ?string
+    {
+        return $this->tunnelServer?->address();
+    }
+
+    /**
+     * Register a callback run once inside stop(), after the network, tunnel and IPC servers have closed.
+     *
+     * @param callable(): void $cb
+     */
+    public function onStop(callable $cb): void
+    {
+        $this->stopCallbacks[] = $cb;
+    }
+
+    /**
+     * @param callable(Frame): (Frame|PromiseInterface<Frame>) $handler
+     */
+    private function dispatchIpcOp(callable $handler, Frame $req, ConnectionInterface $conn, FrameCodec $codec): void
+    {
+        $reply = static function (mixed $result) use ($conn, $codec): void {
+            if (!$result instanceof Frame) {
+                $conn->end($codec->encode(new Frame(['error' => 'invalid handler reply'])));
+
+                return;
+            }
+            try {
+                $bytes = $codec->encode($result);
+            } catch (Throwable) {
+                // Not JSON-encodable or over the frame size limits.
+                $bytes = $codec->encode(new Frame(['error' => 'invalid handler reply']));
+            }
+            $conn->end($bytes);
+        };
+        $fail = static function (Throwable $e) use ($conn, $codec): void {
+            $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+        };
+
+        $header = $req->header;
+        unset($header['token']);
+
+        try {
+            $result = $handler(new Frame($header, $req->payload));
+        } catch (Throwable $e) {
+            $fail($e);
+
+            return;
+        }
+
+        if ($result instanceof PromiseInterface) {
+            $result->then($reply, $fail);
+
+            return;
+        }
+        $reply($result);
     }
 
     /**
@@ -897,11 +1058,13 @@ final class Node
             'auto_updater_attached' => $this->updater !== null,
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
+            'checkpoint_sync_attached' => $this->checkpointSync !== null,
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
             'stream_attached' => $this->streamServer !== null,
             'stream_listening' => $this->streamServer !== null && $this->streamServer->isListening(),
+            'host_metrics' => $this->hostMetrics(),
         ]);
     }
 
@@ -910,7 +1073,32 @@ final class Node
      */
     public function inventory(): PromiseInterface
     {
-        return $this->hardware->inventoryReport($this->osEnv, $this->provenance);
+        return $this->hardware->inventoryReport($this->osEnv, $this->provenance)->then(
+            function (array $report): array {
+                $report['host_metrics'] = $this->hostMetrics();
+
+                return $report;
+            }
+        );
+    }
+
+    /**
+     * @return array{
+     *   schema: string,
+     *   logical_cores: ?int,
+     *   free_memory_mb: ?float,
+     *   total_memory_mb: ?float,
+     *   free_disk_mb: ?float,
+     *   os_env: string,
+     *   provenance: string
+     * }
+     */
+    public function hostMetrics(): array
+    {
+        return HostMetrics::collect(
+            diskPath: $this->metricsDiskPath,
+            osEnv: $this->osEnv,
+        );
     }
 
     /**
@@ -998,6 +1186,109 @@ final class Node
         $this->storageServer = $server;
 
         return $address;
+    }
+
+    /**
+     * Attach a CheckpointSyncService and register opt-in local IPC and scoped R3 network ops:
+     *   - storage.sync_plan (Observe)
+     *   - storage.pull_chunks (Observe)
+     *   - storage.commit_checkpoint (Control)
+     */
+    public function configureCheckpointSync(CheckpointSyncService $service): void
+    {
+        $this->checkpointSync = $service;
+        if ($this->checkpointSyncOpsRegistered) {
+            return;
+        }
+
+        $this->registerIpcOp('storage.sync_plan', fn (Frame $frame): Frame => $this->handleCheckpointSyncPlan($frame));
+        $this->registerIpcOp('storage.pull_chunks', fn (Frame $frame): Frame => $this->handleCheckpointPullChunks($frame));
+        $this->registerIpcOp('storage.commit_checkpoint', fn (Frame $frame): Frame => $this->handleCheckpointCommit($frame));
+
+        $this->registerNetworkOp('storage.sync_plan', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleCheckpointSyncPlan($frame));
+        $this->registerNetworkOp('storage.pull_chunks', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleCheckpointPullChunks($frame));
+        $this->registerNetworkOp('storage.commit_checkpoint', CapabilityScope::Control, fn (Frame $frame): Frame => $this->handleCheckpointCommit($frame));
+
+        $this->checkpointSyncOpsRegistered = true;
+    }
+
+    private function handleCheckpointSyncPlan(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+        $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+        $chunkSize = isset($h['chunk_size']) ? (int) $h['chunk_size'] : CheckpointSyncService::DEFAULT_CHUNK_BYTES;
+
+        $plan = $this->checkpointSync->syncPlan($rootName, $relPath, $marker, $chunkSize);
+        $encoded = json_encode($plan, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        if (strlen($encoded) > 200_000) {
+            $filesJson = json_encode($plan['files'], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            unset($plan['files']);
+            $plan['files_in_payload'] = true;
+
+            return new Frame($plan, $filesJson);
+        }
+
+        return new Frame($plan);
+    }
+
+    private function handleCheckpointPullChunks(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $rawHashes = $h['hashes'] ?? ($frame->payload !== '' ? json_decode($frame->payload, true, 16, JSON_THROW_ON_ERROR) : []);
+        if (!is_array($rawHashes) || !array_is_list($rawHashes)) {
+            throw new InvalidArgumentException('hashes must be a list of 64-character lowercase SHA-256 digests.');
+        }
+        $maxBatchBytes = isset($h['max_batch_bytes']) ? (int) $h['max_batch_bytes'] : CheckpointSyncService::DEFAULT_MAX_BATCH_BYTES;
+
+        $res = $this->checkpointSync->pullChunksRaw($rootName, $rawHashes, $maxBatchBytes);
+        $payload = '';
+        $index = [];
+        $offset = 0;
+        foreach ($res['chunks'] as $hash => $bytes) {
+            $len = strlen($bytes);
+            $index[] = ['hash' => $hash, 'offset' => $offset, 'length' => $len];
+            $payload .= $bytes;
+            $offset += $len;
+        }
+
+        return new Frame([
+            'ok' => true,
+            'encoding' => 'rm01.chunk_batch.v1',
+            'chunks_index' => $index,
+            'missing' => $res['missing'],
+            'deferred' => $res['deferred'],
+            'bytes_returned' => $res['bytes_returned'],
+            'provenance' => $res['provenance'],
+        ], $payload);
+    }
+
+    private function handleCheckpointCommit(Frame $frame): Frame
+    {
+        if ($this->checkpointSync === null) {
+            return new Frame(['error' => 'no checkpoint sync service configured']);
+        }
+        $h = $frame->header;
+        $rootName = (string) ($h['root'] ?? ($h['share_id'] ?? ''));
+        $relPath = (string) ($h['rel_path'] ?? ($h['path'] ?? ''));
+        $checkpointId = (string) ($h['checkpoint_id'] ?? '');
+        $marker = isset($h['required_marker']) && $h['required_marker'] !== '' ? (string) $h['required_marker'] : null;
+        $manifest = isset($h['manifest']) && is_array($h['manifest'])
+            ? $h['manifest']
+            : ($frame->payload !== '' ? json_decode($frame->payload, true, 64, JSON_THROW_ON_ERROR) : null);
+        if (!is_array($manifest)) {
+            throw new InvalidArgumentException('Checkpoint manifest is required.');
+        }
+
+        return new Frame($this->checkpointSync->commitCheckpoint($rootName, $relPath, $checkpointId, $manifest, $marker));
     }
 
     public function ramPoolDescriptor(): ?RamPoolDescriptor
@@ -1580,7 +1871,21 @@ final class Node
         }
 
         $op = (string) ($frame->header['op'] ?? '');
-        $effectiveScope = in_array($op, ['capabilities', 'pool_status', 'ping'], true) ? CapabilityScope::Observe : $requiredScope;
+        if (in_array($op, ['capabilities', 'pool_status', 'ping', 'metrics'], true)) {
+            $effectiveScope = CapabilityScope::Observe;
+        } elseif (isset($this->networkOps[$op])) {
+            $spec = $this->networkOps[$op]['scope'];
+            try {
+                $effectiveScope = $spec instanceof CapabilityScope ? $spec : $spec($frame);
+            } catch (Throwable $e) {
+                return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+            }
+            if (!$effectiveScope instanceof CapabilityScope) {
+                return new Frame(['error' => 'invalid scope resolver']);
+            }
+        } else {
+            $effectiveScope = $requiredScope;
+        }
         $context = [
             'network_scope' => $networkScope,
             'active_guest_count' => count($this->guestSessions->activeSessions()),
@@ -1596,10 +1901,26 @@ final class Node
             return new Frame(['error' => $decision->reason]);
         }
 
+        if (isset($this->networkOps[$op])) {
+            try {
+                return ($this->networkOps[$op]['handler'])($frame, $remotePeerId);
+            } catch (Throwable $e) {
+                return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+            }
+        }
+
         if ($op === 'capabilities') {
             return $this->localCapabilityProfile()->then(
-                static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
+                fn (NodeCapabilityProfile $profile): Frame => new Frame([
+                    'ok' => true,
+                    'profile' => $profile->toArray(),
+                    'host_metrics' => $this->hostMetrics(),
+                ])
             );
+        }
+
+        if ($op === 'metrics') {
+            return new Frame(['ok' => true, ...$this->hostMetrics()]);
         }
 
         if ($op === 'run' && isset($frame->header['capability_requirement']) && is_array($frame->header['capability_requirement'])) {
@@ -1751,6 +2072,10 @@ final class Node
             $this->ipcServer->close();
             $this->ipcServer = null;
         }
+        if ($this->tunnelServer !== null) {
+            $this->tunnelServer->close();
+            $this->tunnelServer = null;
+        }
         if ($this->vgpuBridgeServer !== null) {
             $this->vgpuBridgeServer->close();
             $this->vgpuBridgeServer = null;
@@ -1774,6 +2099,17 @@ final class Node
         }
         $this->ramPool?->zeroizeAll();
         $this->ramSlab?->zeroizeAll();
+        $callbacks = $this->stopCallbacks;
+        $this->stopCallbacks = [];
+        foreach ($callbacks as $cb) {
+            try {
+                $cb();
+            } catch (Throwable $e) {
+                $this->logger->warning('Node stop callback failed.', [
+                    'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ]);
+            }
+        }
         $this->logger->info('Node graceful stop triggered.');
     }
 

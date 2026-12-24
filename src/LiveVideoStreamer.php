@@ -64,6 +64,7 @@ final class LiveVideoStreamer
     private string $captureSource;
     private bool $drawMouse = true;
     private bool $audioEnabled = true;
+    private bool $pixelCrisp = false;
     private ?StreamProfile $activeProfile = null;
     private int $frameSeq = 0;
     private int $audioFrameSeq = 0;
@@ -92,12 +93,14 @@ final class LiveVideoStreamer
         bool $audioEnabled = true,
         private readonly array $ffmpegFilters = [],
         private readonly bool $nativeHostSyntheticTest = false,
+        bool $pixelCrisp = false,
     ) {
         $this->preferredEncoder = trim($encoder) !== '' ? trim($encoder) : 'libx264';
         $this->preferredCaptureSource = trim($captureSource) !== '' ? trim($captureSource) : 'synthetic';
         $this->activeEncoder = $this->preferredEncoder;
         $this->captureSource = $this->preferredCaptureSource;
         $this->audioEnabled = $audioEnabled;
+        $this->pixelCrisp = $pixelCrisp;
         $this->onFrame = $onFrame;
         $this->onLog = $onLog;
     }
@@ -489,6 +492,7 @@ final class LiveVideoStreamer
         string $encoder,
         string $captureSource,
         bool $drawMouse = true,
+        bool $pixelCrisp = false,
     ): array {
         $w = max(160, $profile->width - ($profile->width % 2));
         $h = max(120, $profile->height - ($profile->height % 2));
@@ -497,7 +501,9 @@ final class LiveVideoStreamer
         $bufKbps = max(500, (int) ($kbps / 4));
         $gop = (string) max(15, $fps);
         $pixFmt = in_array($encoder, ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_vaapi'], true) ? 'nv12' : 'yuv420p';
-        $scaleFilter = "scale=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear,format={$pixFmt}";
+        $scaleAlgo = $pixelCrisp ? 'neighbor' : 'bilinear';
+        $cudaInterp = $pixelCrisp ? 'nearest' : 'bilinear';
+        $scaleFilter = "scale=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags={$scaleAlgo},format={$pixFmt}";
         $mouseFlag = $drawMouse ? '1' : '0';
 
         $cmd = [
@@ -511,7 +517,7 @@ final class LiveVideoStreamer
         if ($captureSource === self::CAPTURE_DDAGRAB_CUDA && $osEnv === OsEnvironment::Windows && $encoder === 'h264_nvenc') {
             $cmd = [
                 ...$cmd,
-                '-filter_complex', "ddagrab=framerate={$fps}:draw_mouse={$mouseFlag},hwmap=derive_device=cuda,scale_cuda=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:interp_algo=bilinear:format=nv12",
+                '-filter_complex', "ddagrab=framerate={$fps}:draw_mouse={$mouseFlag},hwmap=derive_device=cuda,scale_cuda=w='min({$w},iw)':h='min({$h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:interp_algo={$cudaInterp}:format=nv12",
             ];
         } elseif ($captureSource === 'ddagrab' && $osEnv === OsEnvironment::Windows) {
             $cmd = [
@@ -664,6 +670,16 @@ final class LiveVideoStreamer
     public function audioEnabled(): bool
     {
         return $this->audioEnabled;
+    }
+
+    public function setPixelCrisp(bool $enabled): void
+    {
+        $this->pixelCrisp = $enabled;
+    }
+
+    public function pixelCrisp(): bool
+    {
+        return $this->pixelCrisp;
     }
 
     private function sendNativeCommand(string $line): bool
@@ -860,7 +876,7 @@ final class LiveVideoStreamer
             if (!str_contains($tcpUri, '?')) {
                 $tcpUri .= '?tcp_nodelay=1';
             }
-            $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource, $this->drawMouse);
+            $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource, $this->drawMouse, $this->pixelCrisp);
         }
         $nullDev = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $tmpErr = @tempnam(sys_get_temp_dir(), $nativeMode ? 'rigmesh-sh-' : 'rigmesh-ff-');
