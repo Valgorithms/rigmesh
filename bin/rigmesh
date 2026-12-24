@@ -92,6 +92,31 @@ function detectRepoVersion(string $dir, string $fallback): string
     return $fallback;
 }
 
+function detectRepoHead(string $dir): string
+{
+    if (!is_dir($dir)) {
+        return '';
+    }
+    $pipes = [];
+    $proc = @proc_open(
+        ['git', '-C', $dir, 'rev-parse', 'HEAD'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes,
+        null,
+        null,
+        ['bypass_shell' => true],
+    );
+    if (!is_resource($proc)) {
+        return '';
+    }
+    fclose($pipes[0]);
+    $out = trim((string) stream_get_contents($pipes[1]));
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+
+    return proc_close($proc) === 0 ? $out : '';
+}
+
 /**
  * @param list<string> $rawArgs
  * @return array{flags: array<string, bool>, values: array<string, string>, positionals: list<string>}
@@ -694,9 +719,13 @@ if ($cmd === 'serve') {
                     return;
                 }
                 $fragments = MediaPacketCodec::fragment($frame, 1170);
+                $fragTotal = count($fragments);
                 foreach ($tokens as $token) {
-                    foreach ($fragments as $frag) {
+                    foreach ($fragments as $idx => $frag) {
                         $udpServer->sendDatagram($token, $frag);
+                        if ($idx > 0 && (($idx + 1) % 12 === 0) && ($idx + 1) < $fragTotal) {
+                            usleep(250);
+                        }
                     }
                 }
             },
@@ -1467,9 +1496,13 @@ if ($cmd === 'desktop') {
                     return;
                 }
                 $fragments = MediaPacketCodec::fragment($frame, 1170);
+                $fragTotal = count($fragments);
                 foreach ($tokens as $token) {
-                    foreach ($fragments as $frag) {
+                    foreach ($fragments as $idx => $frag) {
                         $udpServer->sendDatagram($token, $frag);
+                        if ($idx > 0 && (($idx + 1) % 12 === 0) && ($idx + 1) < $fragTotal) {
+                            usleep(250);
+                        }
                     }
                 }
             },
@@ -2155,6 +2188,7 @@ if ($cmd === 'desktop') {
         },
     ];
 
+    $repoHead = detectRepoHead($root);
     $desktopBridge = new \Valgorithms\Rigmesh\DesktopAppBridge(
         identity: $identity,
         trustStore: $trustStore,
@@ -2166,6 +2200,7 @@ if ($cmd === 'desktop') {
         osEnv: $osEnv,
         callbacks: $callbacks,
         sessionToken: $uiToken !== '' ? $uiToken : null,
+        repoHead: $repoHead,
     );
 
     try {
@@ -2181,6 +2216,7 @@ if ($cmd === 'desktop') {
         'token' => $uiInfo['token'],
         'url' => $uiInfo['url'],
         'version' => $componentVersions['Valgorithms/rigmesh'],
+        'head' => $repoHead,
         'started_at_unix' => time(),
     ]);
     $desktopBridge->pushLog('info', "Rigmesh Desktop v{$componentVersions['Valgorithms/rigmesh']} ready ({$injector->modeLabel()}).");

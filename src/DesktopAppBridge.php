@@ -65,6 +65,7 @@ final class DesktopAppBridge
         array $callbacks = [],
         ?string $sessionToken = null,
         ?string $htmlTemplateOverride = null,
+        private readonly string $repoHead = '',
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->callbacks = $callbacks;
@@ -320,6 +321,7 @@ final class DesktopAppBridge
                     'ok' => true,
                     'schema' => 'rigmesh.desktop.ping.v1',
                     'version' => $this->appVersion,
+                    'head' => $this->repoHead,
                     'pid' => getmypid(),
                     'url' => $this->endpointInfo()['url'],
                 ], JSON_UNESCAPED_SLASHES) ?: '{"ok":true}';

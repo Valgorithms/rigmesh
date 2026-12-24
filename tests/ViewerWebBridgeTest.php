@@ -198,6 +198,7 @@ final class ViewerWebBridgeTest extends TestCase
         $connectedStatus = null;
         $receivedBinary = null;
         $disconnectedStatus = null;
+        $postVideoStatus = null;
         $videoPushed = false;
         $sentHid = false;
         $disconnectSent = false;
@@ -211,9 +212,11 @@ final class ViewerWebBridgeTest extends TestCase
             $info,
             $loop,
             $udpServer,
+            $bridge,
             $videoPayload,
             &$connectedStatus,
             &$receivedBinary,
+            &$postVideoStatus,
             &$disconnectedStatus,
             &$videoPushed,
             &$sentHid,
@@ -226,11 +229,13 @@ final class ViewerWebBridgeTest extends TestCase
                 $conn,
                 $loop,
                 $udpServer,
+                $bridge,
                 $videoPayload,
                 &$rawBuf,
                 &$upgraded,
                 &$connectedStatus,
                 &$receivedBinary,
+                &$postVideoStatus,
                 &$disconnectedStatus,
                 &$videoPushed,
                 &$sentHid,
@@ -253,6 +258,7 @@ final class ViewerWebBridgeTest extends TestCase
                 foreach ($frames as $frame) {
                     if ($frame['opcode'] === 0x2) {
                         $receivedBinary = $frame['payload'];
+                        $postVideoStatus = $bridge->statusPayload();
                         if (!$sentHid) {
                             $sentHid = true;
                             foreach ([
@@ -317,6 +323,10 @@ final class ViewerWebBridgeTest extends TestCase
 
         self::assertIsArray($connectedStatus);
         self::assertTrue($connectedStatus['connected']);
+        self::assertArrayHasKey('keyframes', $connectedStatus);
+        self::assertGreaterThanOrEqual(0, $connectedStatus['keyframes']);
+        self::assertIsArray($postVideoStatus);
+        self::assertSame(1, $postVideoStatus['keyframes'] ?? null);
         self::assertSame('virtual-memory', $connectedStatus['hid_driver']);
         self::assertIsString($receivedBinary);
         self::assertSame(1, ord($receivedBinary[0]));

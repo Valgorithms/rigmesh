@@ -1211,8 +1211,9 @@
           lastDecodedCount += 1;
           if (lastDecodedCount === 1) showViewerBanner('');
         },
-        error: () => {
+        error: (err) => {
           waitingForKeyframe = true;
+          showViewerBanner(`VideoDecoder error: ${err && err.message ? err.message : err}`, true);
           sendJson({ type: 'request_idr' });
         },
       });
@@ -1293,7 +1294,7 @@
         if (lastDecodedCount === 0) sendJson({ type: 'request_idr' });
       }
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
-      $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • drop=${esc(st.dropped)}`;
+      $('viewerStats').innerHTML = `<span class="live">LIVE</span> ${esc(st.width)}x${esc(st.height)} • ${esc(st.fps)} fps • ${esc(st.rtt_ms)} ms • ${esc(hidLabel)} • kf=${esc(st.keyframes ?? 0)} • drop=${esc(st.dropped)}`;
       if (lastDecodedCount === 0) {
         if (st.video_warning) {
           let warnText = st.video_warning;

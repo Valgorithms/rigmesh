@@ -541,13 +541,14 @@ final class PersistentNodeState
             'token' => (string) ($session['token'] ?? ''),
             'url' => (string) ($session['url'] ?? ''),
             'version' => (string) ($session['version'] ?? '0.0.0'),
+            'head' => (string) ($session['head'] ?? ''),
             'started_at_unix' => (int) ($session['started_at_unix'] ?? time()),
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json', $payload);
     }
 
     /**
-     * @return array{schema: string, pid: int, host: string, port: int, token: string, url: string, version: string, started_at_unix: int}|null
+     * @return array{schema: string, pid: int, host: string, port: int, token: string, url: string, version: string, head: string, started_at_unix: int}|null
      */
     public function loadDesktopSession(): ?array
     {
@@ -570,6 +571,7 @@ final class PersistentNodeState
             'token' => $token,
             'url' => (string) ($data['url'] ?? "http://127.0.0.1:{$port}/?token={$token}"),
             'version' => (string) ($data['version'] ?? '0.0.0'),
+            'head' => (string) ($data['head'] ?? ''),
             'started_at_unix' => (int) ($data['started_at_unix'] ?? 0),
         ];
     }
