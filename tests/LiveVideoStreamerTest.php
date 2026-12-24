@@ -178,38 +178,63 @@ final class LiveVideoStreamerTest extends TestCase
         $loop = LoopFactory::create();
         /** @var list<EncodedFrame> $frames */
         $frames = [];
+        /** @var list<EncodedFrame> $afterFrames */
+        $afterFrames = [];
+        $prof1 = new StreamProfile(640, 360, 30, 2000, VideoCodec::H264);
+        $prof2 = new StreamProfile(1280, 720, 60, 4000, VideoCodec::H264);
+
+        $restarted = false;
+        $firstCount = 0;
+        $firstHealthy = false;
+        $firstMatched = false;
+
+        /** @var LiveVideoStreamer|null $streamer */
+        $streamer = null;
         $streamer = new LiveVideoStreamer(
             loop: $loop,
             osEnv: HostOsDetector::detect(),
             encoder: 'libx264',
             captureSource: 'lavfi',
-            onFrame: static function (EncodedFrame $frame) use (&$frames): void {
+            onFrame: static function (EncodedFrame $frame) use (
+                &$streamer,
+                $loop,
+                $prof1,
+                $prof2,
+                &$frames,
+                &$afterFrames,
+                &$restarted,
+                &$firstCount,
+                &$firstHealthy,
+                &$firstMatched,
+            ): void {
                 $frames[] = $frame;
+                if (!$restarted && $frame->width === 640 && $frame->height === 360 && $streamer !== null) {
+                    $restarted = true;
+                    $firstCount = count($frames);
+                    $firstHealthy = $streamer->isHealthy();
+                    $firstMatched = $streamer->profileMatches($prof1);
+                    $loop->futureTick(static function () use ($streamer, $prof2): void {
+                        $streamer->restart($prof2);
+                    });
+
+                    return;
+                }
+                if ($restarted && $frame->width === 1280 && $frame->height === 720) {
+                    $afterFrames[] = $frame;
+                    if (count($afterFrames) >= 2) {
+                        $loop->stop();
+                    }
+                }
             },
         );
 
-        $prof1 = new StreamProfile(640, 360, 30, 2000, VideoCodec::H264);
-        $prof2 = new StreamProfile(1280, 720, 60, 4000, VideoCodec::H264);
-
-        $firstCount = 0;
-        $firstHealthy = false;
-        $firstMatched = false;
-
         $streamer->start($prof1);
-        $loop->addTimer(0.6, static function () use ($streamer, $prof1, $prof2, &$frames, &$firstCount, &$firstHealthy, &$firstMatched): void {
-            $firstCount = count($frames);
-            $firstHealthy = $streamer->isHealthy();
-            $firstMatched = $streamer->profileMatches($prof1);
-            $streamer->restart($prof2);
-        });
-        $loop->addTimer(1.4, static function () use ($streamer, $loop): void {
-            $loop->stop();
-        });
+        $loop->addTimer(8.0, static fn () => $loop->stop());
         $loop->run();
 
         $afterHealthy = $streamer->isHealthy();
         $afterProfile = $streamer->activeProfile();
-        $afterFrames = array_slice($frames, $firstCount);
+        $afterError = $streamer->lastError();
         $streamer->stop();
 
         self::assertTrue($firstHealthy);
@@ -220,7 +245,11 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertSame(1280, $afterProfile->width);
         self::assertSame(720, $afterProfile->height);
         self::assertSame(60, $afterProfile->fps);
-        self::assertGreaterThan(0, count($afterFrames));
+        self::assertGreaterThan(
+            0,
+            count($afterFrames),
+            'Expected frames after restart to 1280x720@60 (lastError: ' . ($afterError !== '' ? $afterError : 'none') . ').',
+        );
         self::assertSame(1280, $afterFrames[count($afterFrames) - 1]->width);
         self::assertSame(720, $afterFrames[count($afterFrames) - 1]->height);
         self::assertFalse($streamer->isHealthy());
