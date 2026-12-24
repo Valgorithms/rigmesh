@@ -633,7 +633,7 @@ if ($cmd === 'serve') {
     $captureSourceArg = strtolower(trim($opts['values']['capture-source'] ?? 'auto'));
     $requestedEncoder = strtolower(trim($opts['values']['stream-encoder'] ?? 'auto'));
     $streamFps = max(5, min(120, (int) ($opts['values']['stream-fps'] ?? 30)));
-    $streamBitrate = max(500, min(25_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
+    $streamBitrate = max(500, min(50_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
     $streamWidth = max(160, (int) ($opts['values']['stream-width'] ?? 1280));
     $streamHeight = max(120, (int) ($opts['values']['stream-height'] ?? 720));
     $noAutoUpdate = isset($opts['flags']['no-auto-update']);
@@ -684,6 +684,7 @@ if ($cmd === 'serve') {
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
         ],
+        maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
     );
@@ -1538,7 +1539,7 @@ if ($cmd === 'desktop') {
     $streamWidth = isset($opts['values']['stream-width']) ? max(160, (int) $opts['values']['stream-width']) : $desktopPrefs['default_width'];
     $streamHeight = isset($opts['values']['stream-height']) ? max(120, (int) $opts['values']['stream-height']) : $desktopPrefs['default_height'];
     $streamFps = isset($opts['values']['stream-fps']) ? max(15, min(120, (int) $opts['values']['stream-fps'])) : $desktopPrefs['default_fps'];
-    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(25_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
+    $streamBitrate = isset($opts['values']['stream-bitrate']) ? max(500, min(50_000, (int) $opts['values']['stream-bitrate'])) : $desktopPrefs['default_bitrate_kbps'];
 
     if ($verifyEncodersOnBoot) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -1575,6 +1576,7 @@ if ($cmd === 'desktop') {
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
         ],
+        maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
     );

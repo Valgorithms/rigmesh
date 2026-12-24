@@ -146,7 +146,7 @@ final class ViewerWebBridge
         $this->defaultWidth = max(160, min(3840, $width));
         $this->defaultHeight = max(120, min(2160, $height));
         $this->defaultFps = max(15, min(120, $fps));
-        $this->defaultBitrateKbps = max(500, min(25_000, $bitrateKbps));
+        $this->defaultBitrateKbps = max(500, min(50_000, $bitrateKbps));
     }
 
     /**

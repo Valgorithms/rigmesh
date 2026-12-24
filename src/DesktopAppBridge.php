@@ -501,7 +501,7 @@ final class DesktopAppBridge
             $width = max(160, min(3840, (int) ($msg['width'] ?? 1280)));
             $height = max(120, min(2160, (int) ($msg['height'] ?? 720)));
             $fps = max(15, min(120, (int) ($msg['fps'] ?? 30)));
-            $bitrate = max(500, min(25_000, (int) ($msg['bitrate'] ?? 4000)));
+            $bitrate = max(500, min(50_000, (int) ($msg['bitrate'] ?? 4000)));
             $this->viewer->updateStreamProfile($width, $height, $fps, $bitrate);
             $this->state->saveDesktopPrefs([
                 'default_width' => $width,
