@@ -24,6 +24,7 @@ use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\LanPairingService;
 use Valgorithms\Rigmesh\LiveVideoStreamer;
+use Valgorithms\Rigmesh\LocalRm01WorkerClient;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Peripherals\Driver\NativeBridgeInjector;
 use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
@@ -119,12 +120,15 @@ function detectRepoHead(string $dir): string
 
 /**
  * @param list<string> $rawArgs
- * @return array{flags: array<string, bool>, values: array<string, string>, positionals: list<string>}
+ * @param list<string> $valueOptions
+ * @param list<string> $multiValueOptions
+ * @return array{flags: array<string, bool>, values: array<string, string>, multi: array<string, list<string>>, positionals: list<string>}
  */
-function parseCliArgs(array $rawArgs, array $valueOptions = []): array
+function parseCliArgs(array $rawArgs, array $valueOptions = [], array $multiValueOptions = []): array
 {
     $flags = [];
     $values = [];
+    $multi = [];
     $positionals = [];
     $count = count($rawArgs);
     for ($i = 0; $i < $count; $i++) {
@@ -133,10 +137,19 @@ function parseCliArgs(array $rawArgs, array $valueOptions = []): array
             $eqPos = strpos($arg, '=');
             if ($eqPos !== false) {
                 $name = substr($arg, 2, $eqPos - 2);
-                $values[$name] = substr($arg, $eqPos + 1);
+                $val = substr($arg, $eqPos + 1);
+                if (in_array($name, $multiValueOptions, true)) {
+                    $multi[$name][] = $val;
+                } else {
+                    $values[$name] = $val;
+                }
                 continue;
             }
             $name = substr($arg, 2);
+            if (in_array($name, $multiValueOptions, true) && isset($rawArgs[$i + 1])) {
+                $multi[$name][] = $rawArgs[++$i];
+                continue;
+            }
             if (in_array($name, $valueOptions, true) && isset($rawArgs[$i + 1])) {
                 $values[$name] = $rawArgs[++$i];
                 continue;
@@ -147,7 +160,7 @@ function parseCliArgs(array $rawArgs, array $valueOptions = []): array
         $positionals[] = $arg;
     }
 
-    return ['flags' => $flags, 'values' => $values, 'positionals' => $positionals];
+    return ['flags' => $flags, 'values' => $values, 'multi' => $multi, 'positionals' => $positionals];
 }
 
 /**
@@ -603,7 +616,11 @@ if ($cmd === 'serve') {
         'stream-width',
         'stream-height',
         'auto-update-interval',
-    ]);
+        'ipc-listen',
+        'ipc-token',
+        'delegate-peer',
+        'worker-timeout',
+    ], ['worker']);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
     $verifyEncoders = isset($opts['flags']['verify-encoders']);
@@ -621,6 +638,10 @@ if ($cmd === 'serve') {
     $streamHeight = max(120, (int) ($opts['values']['stream-height'] ?? 720));
     $noAutoUpdate = isset($opts['flags']['no-auto-update']);
     $autoUpdateInterval = $noAutoUpdate ? 0 : max(0, (int) ($opts['values']['auto-update-interval'] ?? 300));
+    $workerTimeout = max(0.1, (float) ($opts['values']['worker-timeout'] ?? 2.0));
+    $ipcListen = isset($opts['values']['ipc-listen']) ? trim($opts['values']['ipc-listen']) : null;
+    $delegatePeerOpt = isset($opts['values']['delegate-peer']) ? trim($opts['values']['delegate-peer']) : null;
+    $workerSpecs = $opts['multi']['worker'] ?? [];
 
     if ($verifyEncoders) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -756,6 +777,7 @@ if ($cmd === 'serve') {
         &$liveVideoStreamer,
         &$udpServer,
         &$discoverySocket,
+        $serveNode,
         $loop,
     ): void {
         if ($updateRestartScheduled) {
@@ -777,6 +799,7 @@ if ($cmd === 'serve') {
         $discoverySocket = null;
         $udpServer?->close();
         $udpServer = null;
+        $serveNode->stop();
         $loop->stop();
     };
 
@@ -829,6 +852,24 @@ if ($cmd === 'serve') {
         });
     }
 
+    /** @var array<string, LocalRm01WorkerClient> $workers */
+    $workers = [];
+    foreach ($workerSpecs as $rawSpec) {
+        try {
+            $parsed = LocalRm01WorkerClient::parseWorkerSpec($rawSpec);
+            $workers[$parsed['workload_id']] = new LocalRm01WorkerClient(
+                $parsed['host'],
+                $parsed['port'],
+                $parsed['token'],
+                $workerTimeout,
+                $loop,
+            );
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Invalid --worker spec: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+    }
+
     $rpcHandler = static function (Frame $frame, string $remotePeerId) use (
         $osEnv,
         $identity,
@@ -836,10 +877,11 @@ if ($cmd === 'serve') {
         $pool,
         $componentVersions,
         $updateWatcher,
+        $workers,
         &$activeStreamSessions,
         $triggerUpdateRestart,
         $loop,
-    ): Frame {
+    ): Frame|\React\Promise\PromiseInterface {
         $op = (string) ($frame->header['op'] ?? '');
         if ($op === 'ping') {
             return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
@@ -879,6 +921,22 @@ if ($cmd === 'serve') {
         }
         if ($op === 'run') {
             $wid = (string) ($frame->header['workload_id'] ?? 'default');
+            if (isset($workers[$wid])) {
+                return $workers[$wid]->run($wid, $frame->payload)->then(
+                    static fn (Frame $reply): Frame => new Frame(
+                        [
+                            'ok' => true,
+                            'executed_on' => (string) ($reply->header['executed_on'] ?? "worker:{$osEnv->value}"),
+                            'peer_id' => $identity->peerId,
+                            'workload_id' => $wid,
+                        ],
+                        $reply->payload,
+                    ),
+                    static fn (Throwable $e): Frame => new Frame([
+                        'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                    ]),
+                );
+            }
 
             return new Frame(
                 [
@@ -1050,7 +1108,7 @@ if ($cmd === 'serve') {
                 $req = CapabilityRequirement::fromArray($frame->header['capability_requirement']);
                 if (!$req->isEmpty()) {
                     return $serveNode->localCapabilityProfile()->then(
-                        static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame {
+                        static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame|\React\Promise\PromiseInterface {
                             $match = $matcher->evaluate($profile, $req, CapabilityScope::Compute);
                             if (!$match->capable) {
                                 return new Frame([
@@ -1083,12 +1141,62 @@ if ($cmd === 'serve') {
         $udpAddr = $udpServer->listen($udpListen);
     }
 
-    $serveNode->signals->onShutdown(static function () use (&$liveVideoStreamer, &$udpServer, &$discoverySocket, $loop): void {
+    $ipcAddr = null;
+    if ($ipcListen !== null && $ipcListen !== '') {
+        $ipcToken = (string) ($opts['values']['ipc-token'] ?? (getenv('RIGMESH_IPC_TOKEN') ?: ''));
+        if ($ipcToken === '') {
+            fwrite(STDERR, "A non-empty --ipc-token or RIGMESH_IPC_TOKEN is required when --ipc-listen is set.\n");
+            exit(1);
+        }
+        $ipcRunHandler = static function (string $wid, string $payload) use (
+            $workers,
+            $delegatePeerOpt,
+            $trustStore,
+            $state,
+            $identity,
+            $workerTimeout,
+            $loop,
+        ): \React\Promise\PromiseInterface {
+            if (isset($workers[$wid])) {
+                return $workers[$wid]->run($wid, $payload);
+            }
+            $endpoints = $state->loadPeerEndpoints();
+            $targetEp = null;
+            if ($delegatePeerOpt !== null && $delegatePeerOpt !== '') {
+                $peer = $trustStore->get($delegatePeerOpt);
+                if ($peer !== null && !$peer->revoked && !$peer->isExpired() && isset($endpoints[$peer->peerId])) {
+                    $targetEp = $endpoints[$peer->peerId];
+                }
+            } else {
+                foreach ($trustStore->all() as $peer) {
+                    if (!$peer->revoked && !$peer->isExpired() && isset($endpoints[$peer->peerId])) {
+                        $targetEp = $endpoints[$peer->peerId];
+                        break;
+                    }
+                }
+            }
+            if ($targetEp === null) {
+                return \React\Promise\reject(new RuntimeException("no local worker or paired peer available for workload: {$wid}"));
+            }
+            $peerClient = new TcpTransportClient('tcp://' . $targetEp, $identity, $trustStore, $workerTimeout, $loop);
+
+            return $peerClient->sendFrame(new Frame(['op' => 'run', 'workload_id' => $wid], $payload));
+        };
+        try {
+            $ipcAddr = $serveNode->startLocalIpcServer($ipcToken, $ipcListen, $ipcRunHandler);
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Invalid --ipc-listen address: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+    }
+
+    $serveNode->signals->onShutdown(static function () use (&$liveVideoStreamer, &$udpServer, &$discoverySocket, $serveNode, $loop): void {
         $liveVideoStreamer?->stop();
         $discoverySocket?->close();
         $discoverySocket = null;
         $udpServer?->close();
         $udpServer = null;
+        $serveNode->stop();
         $loop->stop();
     });
     $serveNode->signals->attach($loop);
@@ -1099,6 +1207,8 @@ if ($cmd === 'serve') {
         'label' => $label,
         'tcp_address' => $tcpAddr,
         'udp_address' => $udpAddr,
+        'ipc_address' => $ipcAddr,
+        'registered_workers' => array_keys($workers),
         'lan_discovery_address' => $discoveryAddr,
         'pairing_open' => $lanPairing !== null && $lanPairing->isPairingOpen(),
         'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
@@ -1667,6 +1777,22 @@ if ($cmd === 'desktop') {
         }
         if ($op === 'run') {
             $wid = (string) ($frame->header['workload_id'] ?? 'default');
+            if (isset($workers[$wid])) {
+                return $workers[$wid]->run($wid, $frame->payload)->then(
+                    static fn (Frame $reply): Frame => new Frame(
+                        [
+                            'ok' => true,
+                            'executed_on' => (string) ($reply->header['executed_on'] ?? "worker:{$osEnv->value}"),
+                            'peer_id' => $identity->peerId,
+                            'workload_id' => $wid,
+                        ],
+                        $reply->payload,
+                    ),
+                    static fn (Throwable $e): Frame => new Frame([
+                        'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                    ]),
+                );
+            }
 
             return new Frame(
                 [

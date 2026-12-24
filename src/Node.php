@@ -250,14 +250,26 @@ final class Node
     }
 
     /**
-     * Start the local RM01 loopback IPC server (127.0.0.1 only) for non-PHP consumers (e.g., stream-avatar Python client).
+     * Start the local RM01 loopback IPC server (127.0.0.1 / localhost / ::1 only) for non-PHP consumers (e.g., stream-avatar Python client).
      *
-     * @param (callable(string, string): string)|null $runHandler receives ($workloadId, $payload) and returns result bytes
+     * @param (callable(string, string): (string|Frame|PromiseInterface<string|Frame>))|null $runHandler receives ($workloadId, $payload) and returns result bytes, Frame, or promise
      */
     public function startLocalIpcServer(string $authToken, string $uri = '127.0.0.1:0', ?callable $runHandler = null): string
     {
         if ($authToken === '') {
             throw new RuntimeException('Local IPC auth token must not be empty.');
+        }
+
+        $stripped = (string) preg_replace('#^tcp://#i', '', trim($uri));
+        if (str_starts_with($stripped, '[')) {
+            $close = strpos($stripped, ']');
+            $ipcHost = $close !== false ? strtolower(substr($stripped, 1, $close - 1)) : '';
+        } else {
+            $colon = strrpos($stripped, ':');
+            $ipcHost = $colon !== false ? strtolower(substr($stripped, 0, $colon)) : strtolower($stripped);
+        }
+        if (!in_array($ipcHost, ['127.0.0.1', 'localhost', '::1'], true)) {
+            throw new RuntimeException('Local IPC server only allows loopback bind addresses.');
         }
 
         $codec = new FrameCodec();
@@ -306,9 +318,30 @@ final class Node
 
                         return;
                     }
+                    $sendResult = static function (mixed $resolved) use ($conn, $codec): void {
+                        if ($resolved instanceof Frame) {
+                            $header = $resolved->header;
+                            if (!isset($header['error'])) {
+                                $header = ['ok' => true, 'executed_on' => 'rigmesh', ...$header];
+                            }
+                            $conn->end($codec->encode(new Frame($header, $resolved->payload)));
+
+                            return;
+                        }
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'executed_on' => 'rigmesh'], (string) $resolved)));
+                    };
                     try {
                         $out = $runHandler($wid, $req->payload);
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'executed_on' => 'rigmesh'], $out)));
+                        if ($out instanceof PromiseInterface) {
+                            $out->then(
+                                $sendResult,
+                                static function (Throwable $e) use ($conn, $codec): void {
+                                    $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                                },
+                            );
+                        } else {
+                            $sendResult($out);
+                        }
                     } catch (Throwable $e) {
                         $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
