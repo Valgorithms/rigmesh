@@ -214,6 +214,79 @@ final class LiveVideoStreamer
         ];
     }
 
+    public static function hasTrailingVclNal(string $buffer): bool
+    {
+        $sc = self::findStartCode($buffer, 0);
+        if ($sc === null || $sc[0] !== 0) {
+            return false;
+        }
+        $nalPos = $sc[1];
+        if (strlen($buffer) <= $nalPos) {
+            return false;
+        }
+        $nalType = ord($buffer[$nalPos]) & 0x1F;
+
+        return $nalType === 1 || $nalType === 5;
+    }
+
+    /**
+     * Flush both any pending accumulated access unit and a trailing single VCL NAL sitting in $buffer
+     * when no subsequent start code has arrived yet (avoids holding the latest frame for 16-33 ms).
+     *
+     * @return array{payload: string, is_keyframe: bool}|null
+     */
+    public static function flushTrailingAccessUnit(
+        string &$buffer,
+        string &$pendingAu,
+        bool &$pendingIsKeyframe,
+        string $cachedSps,
+        string $cachedPps,
+    ): ?array {
+        if ($buffer !== '') {
+            $sc = self::findStartCode($buffer, 0);
+            if ($sc !== null && $sc[0] === 0 && strlen($buffer) > $sc[1]) {
+                $nalPos = $sc[1];
+                $nalType = ord($buffer[$nalPos]) & 0x1F;
+                if ($nalType === 1 || $nalType === 5) {
+                    $isFirstSlice = strlen($buffer) > ($nalPos + 1) ? ((ord($buffer[$nalPos + 1]) & 0x80) !== 0) : true;
+                    if ($pendingAu !== '' && $isFirstSlice) {
+                        return self::flushPendingAccessUnit($pendingAu, $pendingIsKeyframe, $cachedSps, $cachedPps);
+                    }
+                    $pendingAu .= "\x00\x00\x00\x01" . substr($buffer, $nalPos);
+                    if ($nalType === 5) {
+                        $pendingIsKeyframe = true;
+                    }
+                    $buffer = '';
+                }
+            }
+        }
+
+        return self::flushPendingAccessUnit($pendingAu, $pendingIsKeyframe, $cachedSps, $cachedPps);
+    }
+
+    /**
+     * Disable Nagle's algorithm (TCP_NODELAY) on a ReactPHP TCP socket connection
+     * to prevent Windows 40-200 ms Delayed ACK stalls on loopback video/WebSocket traffic.
+     */
+    public static function enableTcpNoDelay(ConnectionInterface $conn): void
+    {
+        if (
+            !property_exists($conn, 'stream')
+            || !is_resource($conn->stream)
+            || !function_exists('socket_import_stream')
+            || !function_exists('socket_set_option')
+            || !defined('SOL_TCP')
+            || !defined('TCP_NODELAY')
+        ) {
+            return;
+        }
+        $sock = @socket_import_stream($conn->stream);
+        if ($sock !== false) {
+            @socket_set_option($sock, SOL_TCP, TCP_NODELAY, 1);
+            unset($sock);
+        }
+    }
+
     /**
      * @param list<string> $verifiedFeatures
      */
@@ -268,9 +341,17 @@ final class LiveVideoStreamer
         $kbps = max(500, $profile->bitrateKbps);
         $bufKbps = max(500, (int) ($kbps / 4));
         $gop = (string) max(15, $fps);
-        $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+        $scaleFilter = "scale=w={$w}:h={$h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
 
-        $cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error'];
+        $cmd = [
+            'ffmpeg',
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-fflags', 'nobuffer',
+            '-flags', 'low_delay',
+            '-probesize', '32',
+            '-analyzeduration', '0',
+        ];
 
         if ($captureSource === 'lavfi') {
             $cmd = [...$cmd, '-f', 'lavfi', '-re', '-i', "testsrc2=size={$w}x{$h}:rate={$fps}", '-vf', $scaleFilter];
@@ -295,7 +376,7 @@ final class LiveVideoStreamer
         ];
 
         if ($encoder === 'h264_nvenc') {
-            $cmd = [...$cmd, '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
+            $cmd = [...$cmd, '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc-lookahead', '0', '-rc', 'cbr', '-forced-idr', '1', '-aud', '1'];
         } elseif ($encoder === 'libx264') {
             $cmd = [...$cmd, '-preset', 'ultrafast', '-tune', 'zerolatency', '-x264-params', 'repeat-headers=1:bframes=0:scenecut=0:slices=1:sliced-threads=0:aud=1'];
         } elseif ($encoder === 'h264_amf') {
@@ -306,7 +387,7 @@ final class LiveVideoStreamer
             $cmd = [...$cmd, '-rc_mode', 'CBR'];
         }
 
-        return [...$cmd, '-an', '-f', 'h264', $tcpUri];
+        return [...$cmd, '-flush_packets', '1', '-max_delay', '0', '-an', '-f', 'h264', $tcpUri];
     }
 
     public function start(StreamProfile $profile): void
@@ -443,6 +524,7 @@ final class LiveVideoStreamer
 
                 return;
             }
+            self::enableTcpNoDelay($conn);
             $this->activeConn = $conn;
             $conn->on('data', function (string $chunk) use ($profile): void {
                 if (!$this->running) {
@@ -463,19 +545,19 @@ final class LiveVideoStreamer
                     $this->loop->cancelTimer($this->flushTimer);
                     $this->flushTimer = null;
                 }
-                if ($this->pendingAu !== '') {
-                    $this->flushTimer = $this->loop->addTimer(0.005, function () use ($profile): void {
+                if ($this->pendingAu !== '' || self::hasTrailingVclNal($this->buffer)) {
+                    $this->flushTimer = $this->loop->addTimer(0.004, function () use ($profile): void {
                         $this->flushTimer = null;
                         if (!$this->running) {
                             return;
                         }
-                        $unit = self::flushPendingAccessUnit(
+                        while (($unit = self::flushTrailingAccessUnit(
+                            $this->buffer,
                             $this->pendingAu,
                             $this->pendingIsKeyframe,
                             $this->cachedSps,
                             $this->cachedPps,
-                        );
-                        if ($unit !== null) {
+                        )) !== null) {
                             $this->emitUnit($unit, $profile);
                         }
                     });
@@ -488,6 +570,9 @@ final class LiveVideoStreamer
 
         $rawAddr = (string) $server->getAddress();
         $tcpUri = 'tcp://' . preg_replace('#^tcp://#i', '', $rawAddr);
+        if (!str_contains($tcpUri, '?')) {
+            $tcpUri .= '?tcp_nodelay=1';
+        }
         $cmd = self::buildFfmpegCommand($tcpUri, $profile, $this->osEnv, $this->activeEncoder, $this->captureSource);
         $nullDev = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $tmpErr = @tempnam(sys_get_temp_dir(), 'rigmesh-ff-');
