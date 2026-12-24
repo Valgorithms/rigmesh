@@ -2736,6 +2736,188 @@ PY;
         }
     }
 
+    public function testLocalRm01WorkerForwardingAndEncryptedTwoNodeRelay(): void
+    {
+        // 1. Validate parseWorkerSpec (IPv4, IPv6, rejects non-loopback & empty token)
+        $v4 = \Valgorithms\Rigmesh\LocalRm01WorkerClient::parseWorkerSpec('streamavatar.hand_landmarks.v1=127.0.0.1:50123:secret-tok');
+        self::assertSame('streamavatar.hand_landmarks.v1', $v4['workload_id']);
+        self::assertSame('127.0.0.1', $v4['host']);
+        self::assertSame(50123, $v4['port']);
+        self::assertSame('secret-tok', $v4['token']);
+
+        $v6 = \Valgorithms\Rigmesh\LocalRm01WorkerClient::parseWorkerSpec('wid=[::1]:50124:tok:with:colons');
+        self::assertSame('::1', $v6['host']);
+        self::assertSame(50124, $v6['port']);
+        self::assertSame('tok:with:colons', $v6['token']);
+
+        foreach (['wid=192.168.1.5:50123:tok', 'wid=127.0.0.1:50123:', 'no-equals-sign'] as $badSpec) {
+            try {
+                \Valgorithms\Rigmesh\LocalRm01WorkerClient::parseWorkerSpec($badSpec);
+                self::fail("Expected invalid worker spec to throw: {$badSpec}");
+            } catch (\InvalidArgumentException) {
+                self::assertTrue(true);
+            }
+        }
+
+        // 2. Build mock loopback RM01 worker + Node B (network listener) + Node A (local IPC relay)
+        $loop = new \React\EventLoop\StreamSelectLoop();
+        $codec = new \Valgorithms\Rigmesh\Protocol\Framing\FrameCodec();
+        $workerToken = 'worker-secret-' . bin2hex(random_bytes(4));
+        $ipcToken = 'ipc-secret-' . bin2hex(random_bytes(4));
+        $wid = 'streamavatar.hand_landmarks.v1';
+
+        $workerServer = new \React\Socket\SocketServer('127.0.0.1:0', [], $loop);
+        $workerServer->on('connection', static function (\React\Socket\ConnectionInterface $conn) use ($codec, $workerToken, $wid): void {
+            $buf = '';
+            $conn->on('data', static function (string $chunk) use ($conn, &$buf, $codec, $workerToken, $wid): void {
+                $buf .= $chunk;
+                $frames = $codec->drain($buf);
+                if ($frames === []) {
+                    return;
+                }
+                $req = $frames[0];
+                if (!hash_equals($workerToken, (string) ($req->header['token'] ?? ''))) {
+                    $conn->end($codec->encode(new \Valgorithms\Rigmesh\Protocol\Framing\Frame(['error' => 'unauthorized'])));
+
+                    return;
+                }
+                if (($req->header['workload_id'] ?? '') !== $wid) {
+                    $conn->end($codec->encode(new \Valgorithms\Rigmesh\Protocol\Framing\Frame(['error' => 'unsupported workload'])));
+
+                    return;
+                }
+                $conn->end($codec->encode(new \Valgorithms\Rigmesh\Protocol\Framing\Frame(
+                    ['ok' => true, 'executed_on' => 'rigmesh:CPU', 'workload_id' => $wid],
+                    'SAO1:' . strrev($req->payload),
+                )));
+            });
+        });
+        $workerAddr = (string) preg_replace('#^tcp://#i', '', (string) $workerServer->getAddress());
+        [, $workerPort] = \Valgorithms\Rigmesh\Transport\Wan\StunCodec::splitHostPort($workerAddr);
+
+        $osEnv = \Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment::Windows;
+        $doctor = new \Valgorithms\Rigmesh\Env\EnvDoctor([]);
+        $hw = new \Valgorithms\Rigmesh\Hardware\HardwareRegistry([]);
+        $idA = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+        $idB = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+        $trustA = new \Valgorithms\Rigmesh\Security\TrustStore();
+        $trustB = new \Valgorithms\Rigmesh\Security\TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [\Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope::Compute]);
+        $trustB->trust($idA->publicKey, 'node-a', [\Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope::Compute]);
+        $policyOpen = new \Valgorithms\Rigmesh\Security\SharePolicy(networkEnabled: true, enabledScopes: [\Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope::Compute]);
+
+        $nodeB = new \Valgorithms\Rigmesh\Node(
+            doctor: $doctor,
+            hardware: $hw,
+            osEnv: $osEnv,
+            identity: $idB,
+            trustStore: $trustB,
+            policy: $policyOpen,
+            loop: $loop,
+        );
+        $workerClient = new \Valgorithms\Rigmesh\LocalRm01WorkerClient('127.0.0.1', $workerPort, $workerToken, 2.0, $loop);
+        $nodeBAddr = $nodeB->startNetworkListener(static function (\Valgorithms\Rigmesh\Protocol\Framing\Frame $frame) use ($workerClient, $wid): \React\Promise\PromiseInterface {
+            return $workerClient->run($wid, $frame->payload)->then(
+                static fn (\Valgorithms\Rigmesh\Protocol\Framing\Frame $reply): \Valgorithms\Rigmesh\Protocol\Framing\Frame => new \Valgorithms\Rigmesh\Protocol\Framing\Frame(
+                    ['ok' => true, 'executed_on' => (string) ($reply->header['executed_on'] ?? 'worker')],
+                    $reply->payload,
+                ),
+            );
+        }, '127.0.0.1:0');
+
+        $nodeA = new \Valgorithms\Rigmesh\Node(
+            doctor: $doctor,
+            hardware: $hw,
+            osEnv: $osEnv,
+            identity: $idA,
+            trustStore: $trustA,
+            policy: $policyOpen,
+            loop: $loop,
+        );
+        $ipcAddr = $nodeA->startLocalIpcServer($ipcToken, '127.0.0.1:0', static function (string $w, string $p) use ($nodeBAddr, $idA, $trustA, $loop): \React\Promise\PromiseInterface {
+            $tcp = new \Valgorithms\Rigmesh\Transport\TcpTransportClient($nodeBAddr, $idA, $trustA, 2.0, $loop);
+
+            return $tcp->sendFrame(new \Valgorithms\Rigmesh\Protocol\Framing\Frame(['op' => 'run', 'workload_id' => $w], $p));
+        });
+        $ipcHostPort = (string) preg_replace('#^tcp://#i', '', $ipcAddr);
+        [, $ipcPort] = \Valgorithms\Rigmesh\Transport\Wan\StunCodec::splitHostPort($ipcHostPort);
+
+        $py = self::findPython();
+        $pySrc = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+        $pyOk = null;
+        $pyErr = '';
+        $badErr = '';
+
+        try {
+            // 3. Test worker auth failure returns sanitized error without leaking token
+            $badClient = new \Valgorithms\Rigmesh\LocalRm01WorkerClient('127.0.0.1', $workerPort, 'wrong-token-xyz', 2.0, $loop);
+            $badClient->run($wid, 'abc')->then(
+                static function (): void {},
+                static function (\Throwable $e) use (&$badErr): void {
+                    $badErr = $e->getMessage();
+                },
+            );
+
+            // 4. Run Python RigmeshClient against Node A IPC -> encrypted Node B -> LocalRm01WorkerClient -> worker
+            if ($py !== null) {
+                $script = <<<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient('127.0.0.1', int(sys.argv[2]), sys.argv[3], timeout=3.0)
+out, where = c.run_with_fallback(sys.argv[4], b'SAH1:crop', lambda b: b'FALLBACK:' + b)
+print(json.dumps({'out': out.decode('utf-8'), 'where': where}))
+PY;
+                $tmpPy = sys_get_temp_dir() . '/rigmesh-4hop-' . bin2hex(random_bytes(4)) . '.py';
+                file_put_contents($tmpPy, $script);
+                $procPipes = [];
+                $proc = proc_open(
+                    [$py, $tmpPy, $pySrc, (string) $ipcPort, $ipcToken, $wid],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                    $procPipes,
+                    null,
+                    null,
+                    ['bypass_shell' => true],
+                );
+                fclose($procPipes[0]);
+                // Run event loop until Python exits or timeout
+                $deadline = microtime(true) + 4.0;
+                $poll = $loop->addPeriodicTimer(0.02, static function () use ($proc, &$procPipes, &$pyOk, &$pyErr, $deadline, $loop): void {
+                    $status = proc_get_status($proc);
+                    if (!$status['running'] || microtime(true) > $deadline) {
+                        $pyOk = trim((string) stream_get_contents($procPipes[1]));
+                        $pyErr = trim((string) stream_get_contents($procPipes[2]));
+                        fclose($procPipes[1]);
+                        fclose($procPipes[2]);
+                        proc_close($proc);
+                        $loop->stop();
+                    }
+                });
+                $loop->run();
+                $loop->cancelTimer($poll);
+                @unlink($tmpPy);
+            } else {
+                $loop->addTimer(0.3, static fn () => $loop->stop());
+                $loop->run();
+            }
+
+            self::assertStringContainsString('unauthorized', $badErr);
+            self::assertStringNotContainsString('wrong-token-xyz', $badErr);
+            self::assertStringNotContainsString($workerToken, $badErr);
+
+            if ($py !== null) {
+                $decoded = json_decode((string) $pyOk, true);
+                self::assertIsArray($decoded, "Python 4-hop failed: stdout='{$pyOk}' stderr='{$pyErr}'");
+                self::assertSame('SAO1:porc:1HAS', $decoded['out'] ?? null);
+                self::assertSame('rigmesh:CPU', $decoded['where'] ?? null);
+            }
+        } finally {
+            $workerServer->close();
+            $nodeA->stop();
+            $nodeB->stop();
+        }
+    }
+
     private static function findPython(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows'
