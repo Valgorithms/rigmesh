@@ -90,7 +90,23 @@ final class IpcOpsTest extends TestCase
         $bad = self::request($loop, $port, new Frame(['op' => 'bad-reply', 'token' => self::TOKEN]));
         self::assertSame(['error' => 'invalid handler reply'], $bad?->header);
 
-        self::assertTrue((bool) (self::request($loop, $port, new Frame(['op' => 'status', 'token' => self::TOKEN]))?->header['ok'] ?? false));
+        $statusReply = self::request($loop, $port, new Frame(['op' => 'status', 'token' => self::TOKEN]));
+        self::assertTrue((bool) ($statusReply?->header['ok'] ?? false));
+        self::assertIsArray($statusReply?->header['host_metrics'] ?? null);
+        self::assertSame('rigmesh.host.metrics.v1', $statusReply->header['host_metrics']['schema'] ?? null);
+
+        $invReply = self::request($loop, $port, new Frame(['op' => 'inventory', 'token' => self::TOKEN]));
+        self::assertTrue((bool) ($invReply?->header['ok'] ?? false));
+        self::assertIsArray($invReply?->header['host_metrics'] ?? null);
+
+        $metricsReply = self::request($loop, $port, new Frame(['op' => 'metrics', 'token' => self::TOKEN]));
+        self::assertTrue((bool) ($metricsReply?->header['ok'] ?? false));
+        self::assertSame('rigmesh.host.metrics.v1', $metricsReply?->header['schema'] ?? null);
+        self::assertArrayHasKey('logical_cores', $metricsReply->header);
+        self::assertArrayHasKey('free_memory_mb', $metricsReply->header);
+        self::assertArrayHasKey('total_memory_mb', $metricsReply->header);
+        self::assertArrayHasKey('free_disk_mb', $metricsReply->header);
+        self::assertContains($metricsReply->header['provenance'] ?? null, ['measured', 'simulated', 'untested']);
 
         $node->stop();
     }
@@ -177,7 +193,7 @@ final class IpcOpsTest extends TestCase
         $reply = null;
         $timer = $loop->addTimer($timeout, static fn () => $loop->stop());
 
-        (new Connector(['timeout' => $timeout], $loop))->connect("127.0.0.1:{$port}")->then(
+        (new Connector(['dns' => false, 'timeout' => $timeout], $loop))->connect("127.0.0.1:{$port}")->then(
             static function (ConnectionInterface $conn) use ($codec, $frame, $loop, &$reply): void {
                 $buf = '';
                 $conn->on('data', static function (string $chunk) use (&$buf, $codec, $loop, &$reply, $conn): void {

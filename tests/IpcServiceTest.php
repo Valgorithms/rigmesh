@@ -150,6 +150,8 @@ final class IpcServiceTest extends TestCase
 
             $status = self::blockingRequest($ipc['port'], new Frame(['op' => 'status', 'token' => $token]));
             self::assertTrue($status->header['ok']);
+            self::assertIsArray($status->header['host_metrics'] ?? null);
+            self::assertSame('rigmesh.host.metrics.v1', $status->header['host_metrics']['schema'] ?? null);
             $ack = self::blockingRequest($ipc['port'], new Frame(['op' => 'shutdown', 'token' => $token]));
             self::assertTrue($ack->header['stopping']);
 

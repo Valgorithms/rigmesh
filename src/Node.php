@@ -71,6 +71,7 @@ use Valgorithms\Rigmesh\Stream\Capture\CaptureEncoderInterface;
 use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\StreamServer;
+use Valgorithms\Rigmesh\System\HostMetrics;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
@@ -90,7 +91,7 @@ use function React\Promise\resolve;
 final class Node
 {
     public const array BUILTIN_IPC_OPS = [
-        'status', 'inventory', 'doctor', 'explain', 'run', 'pool', 'vgpu-switch', 'update-check',
+        'status', 'inventory', 'metrics', 'doctor', 'explain', 'run', 'pool', 'vgpu-switch', 'update-check',
         'storage-shares', 'storage-list', 'storage-stat', 'storage-read', 'storage-write', 'storage-delete',
         'storage-pool', 'storage-pool-put', 'storage-pool-get',
         'ram-pool', 'ram-region-create', 'ram-write', 'ram-read', 'ram-region-destroy',
@@ -99,7 +100,7 @@ final class Node
         'stream-status', 'stream-open', 'stream-feedback', 'stream-request-idr', 'stream-close',
         'capabilities', 'delegate', 'shutdown',
     ];
-    public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'run'];
+    public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
     private const string IPC_OP_PATTERN = '/^[a-z][a-z0-9_.-]{0,63}$/D';
 
     public readonly LoopInterface $loop;
@@ -177,6 +178,7 @@ final class Node
         ?PeerCapabilityDirectory $peerDirectory = null,
         ?CapabilityDelegationPlanner $delegationPlanner = null,
         ?array $localFeatures = null,
+        private readonly ?string $metricsDiskPath = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -327,6 +329,8 @@ final class Node
                     $this->inventory()->then(static function (array $inv) use ($conn, $codec): void {
                         $conn->end($codec->encode(new Frame(['ok' => true, ...$inv])));
                     });
+                } elseif ($op === 'metrics') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->hostMetrics()])));
                 } elseif ($op === 'doctor') {
                     $conn->end($codec->encode(new Frame(['ok' => true, ...$this->doctorReport()])));
                 } elseif ($op === 'explain') {
@@ -1056,6 +1060,7 @@ final class Node
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
             'stream_attached' => $this->streamServer !== null,
             'stream_listening' => $this->streamServer !== null && $this->streamServer->isListening(),
+            'host_metrics' => $this->hostMetrics(),
         ]);
     }
 
@@ -1064,7 +1069,32 @@ final class Node
      */
     public function inventory(): PromiseInterface
     {
-        return $this->hardware->inventoryReport($this->osEnv, $this->provenance);
+        return $this->hardware->inventoryReport($this->osEnv, $this->provenance)->then(
+            function (array $report): array {
+                $report['host_metrics'] = $this->hostMetrics();
+
+                return $report;
+            }
+        );
+    }
+
+    /**
+     * @return array{
+     *   schema: string,
+     *   logical_cores: ?int,
+     *   free_memory_mb: ?float,
+     *   total_memory_mb: ?float,
+     *   free_disk_mb: ?float,
+     *   os_env: string,
+     *   provenance: string
+     * }
+     */
+    public function hostMetrics(): array
+    {
+        return HostMetrics::collect(
+            diskPath: $this->metricsDiskPath,
+            osEnv: $this->osEnv,
+        );
     }
 
     /**
@@ -1734,7 +1764,7 @@ final class Node
         }
 
         $op = (string) ($frame->header['op'] ?? '');
-        if (in_array($op, ['capabilities', 'pool_status', 'ping'], true)) {
+        if (in_array($op, ['capabilities', 'pool_status', 'ping', 'metrics'], true)) {
             $effectiveScope = CapabilityScope::Observe;
         } elseif (isset($this->networkOps[$op])) {
             $spec = $this->networkOps[$op]['scope'];
@@ -1774,8 +1804,16 @@ final class Node
 
         if ($op === 'capabilities') {
             return $this->localCapabilityProfile()->then(
-                static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
+                fn (NodeCapabilityProfile $profile): Frame => new Frame([
+                    'ok' => true,
+                    'profile' => $profile->toArray(),
+                    'host_metrics' => $this->hostMetrics(),
+                ])
             );
+        }
+
+        if ($op === 'metrics') {
+            return new Frame(['ok' => true, ...$this->hostMetrics()]);
         }
 
         if ($op === 'run' && isset($frame->header['capability_requirement']) && is_array($frame->header['capability_requirement'])) {

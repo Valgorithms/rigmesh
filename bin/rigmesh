@@ -295,6 +295,7 @@ $node = new Node(
     componentVersions: $componentVersions,
     storageStore: $storageStore,
     localFeatures: $verifiedFeatures,
+    metricsDiskPath: $stateDirOverride ?? $root,
 );
 
 if ($cmd === 'identity') {
@@ -732,6 +733,7 @@ if ($cmd === 'serve') {
         streamEncoder: $streamEncoder,
         streamServer: $streamServer,
         localFeatures: $verifiedFeatures,
+        metricsDiskPath: ($ipcState !== null && $ipcState !== '') ? $ipcState : ($stateDirOverride ?? $root),
     );
 
     $loop = Loop::get();

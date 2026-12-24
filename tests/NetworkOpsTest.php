@@ -56,43 +56,65 @@ final class NetworkOpsTest extends TestCase
         $obsClient = new TcpTransportClient($addr, $observeId, $clientTrust, 3.0, $loop);
         $ctlClient = new TcpTransportClient($addr, $controlId, $clientTrust, 3.0, $loop);
 
-        $send = static function (TcpTransportClient $client, Frame $frame) use ($loop): ?Frame {
+        $send = static function (TcpTransportClient $client, Frame $frame) use ($loop): array {
             $out = null;
+            $err = null;
             $timer = $loop->addTimer(3.0, static fn () => $loop->stop());
             $client->sendFrame($frame)->then(
                 static function (Frame $r) use (&$out, $loop): void {
                     $out = $r;
                     $loop->stop();
                 },
-                static function () use ($loop): void {
+                static function (\Throwable $e) use (&$err, $loop): void {
+                    $err = $e->getMessage();
                     $loop->stop();
                 },
             );
             $loop->run();
             $loop->cancelTimer($timer);
 
-            return $out;
+            return ['frame' => $out, 'error' => $err];
         };
 
         $readReply = $send($obsClient, new Frame(['op' => 'app.read']));
-        self::assertTrue($readReply?->header['ok'] ?? false);
-        self::assertSame($observeId->peerId, $readReply?->header['from'] ?? null);
+        self::assertNull($readReply['error']);
+        self::assertTrue($readReply['frame']?->header['ok'] ?? false);
+        self::assertSame($observeId->peerId, $readReply['frame']?->header['from'] ?? null);
+
+        $metricsReply = $send($obsClient, new Frame(['op' => 'metrics']));
+        self::assertNull($metricsReply['error']);
+        self::assertTrue($metricsReply['frame']?->header['ok'] ?? false);
+        self::assertSame('rigmesh.host.metrics.v1', $metricsReply['frame']?->header['schema'] ?? null);
+        self::assertArrayHasKey('logical_cores', $metricsReply['frame']?->header ?? []);
+        self::assertArrayHasKey('free_memory_mb', $metricsReply['frame']?->header ?? []);
+        self::assertArrayHasKey('total_memory_mb', $metricsReply['frame']?->header ?? []);
+        self::assertArrayHasKey('free_disk_mb', $metricsReply['frame']?->header ?? []);
+        self::assertContains($metricsReply['frame']?->header['provenance'] ?? null, ['measured', 'simulated', 'untested']);
+
+        $capsReply = $send($obsClient, new Frame(['op' => 'capabilities']));
+        self::assertNull($capsReply['error']);
+        self::assertIsArray($capsReply['frame']?->header['host_metrics'] ?? null);
 
         $lifeDenied = $send($obsClient, new Frame(['op' => 'app.lifecycle']));
-        self::assertArrayHasKey('error', $lifeDenied?->header ?? []);
+        self::assertNotNull($lifeDenied['error']);
+        self::assertStringContainsString("not granted scope 'lifecycle'", $lifeDenied['error']);
 
         $dynRead = $send($obsClient, new Frame(['op' => 'app.dynamic', 'mode' => 'read']));
-        self::assertTrue($dynRead?->header['ok'] ?? false);
+        self::assertNull($dynRead['error']);
+        self::assertTrue($dynRead['frame']?->header['ok'] ?? false);
 
         $dynWriteDenied = $send($obsClient, new Frame(['op' => 'app.dynamic', 'mode' => 'write']));
-        self::assertArrayHasKey('error', $dynWriteDenied?->header ?? []);
+        self::assertNotNull($dynWriteDenied['error']);
+        self::assertStringContainsString("not granted scope 'control'", $dynWriteDenied['error']);
 
         $dynWriteOk = $send($ctlClient, new Frame(['op' => 'app.dynamic', 'mode' => 'write']));
-        self::assertTrue($dynWriteOk?->header['ok'] ?? false);
+        self::assertNull($dynWriteOk['error']);
+        self::assertTrue($dynWriteOk['frame']?->header['ok'] ?? false);
 
         $serverTrust->revoke($observeId->peerId);
         $revoked = $send($obsClient, new Frame(['op' => 'app.read']));
-        self::assertTrue($revoked === null || isset($revoked->header['error']));
+        self::assertNotNull($revoked['error']);
+        self::assertNull($revoked['frame']);
 
         $server->stop();
         self::assertNull($server->networkAddress());
