@@ -25,6 +25,9 @@ use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
+use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
+use Valgorithms\Rigmesh\Storage\ShareConfig;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
@@ -58,7 +61,7 @@ function detectRepoVersion(string $dir, string $fallback): string
 
 $root = dirname(__DIR__);
 $componentVersions = [
-    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.1.1'),
+    'Valgorithms/rigmesh' => detectRepoVersion($root, '0.2.0'),
 ];
 foreach ([
     'rigmesh-protocol',
@@ -71,6 +74,7 @@ foreach ([
     'rigmesh-bench',
     'rigmesh-vgpu',
     'rigmesh-android',
+    'rigmesh-storage',
 ] as $component) {
     $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
 }
@@ -98,6 +102,13 @@ $pool = new VirtualGpuPool(
     provenance: Provenance::Measured,
 );
 
+$storageStore = new JailedFilesystemStore();
+$storageRoot = getenv('RIGMESH_STORAGE_ROOT');
+if (is_string($storageRoot) && $storageRoot !== '' && is_dir($storageRoot)) {
+    $storageShareId = (string) (getenv('RIGMESH_STORAGE_SHARE_ID') ?: 'default');
+    $storageStore->registerShare(new ShareConfig($storageShareId, $storageRoot, 'Configured Share', StorageShareMode::ReadOnly));
+}
+
 $updater = new AutoUpdater(new GitHubReleaseFetcher());
 $node = new Node(
     doctor: $doctor,
@@ -106,6 +117,7 @@ $node = new Node(
     vgpuPool: $pool,
     updater: $updater,
     componentVersions: $componentVersions,
+    storageStore: $storageStore,
 );
 
 $cmd = $argv[1] ?? 'status';
@@ -134,6 +146,10 @@ $promise = match ($cmd) {
     'inventory' => $node->inventory(),
     'doctor' => React\Promise\resolve($node->doctorReport()),
     'pool' => React\Promise\resolve($node->poolDescriptor()?->toArray() ?? []),
+    'storage-shares' => React\Promise\resolve([
+        'shares' => array_map(static fn ($d): array => $d->toArray(), $node->storageShares()),
+    ]),
+    'storage-pool' => React\Promise\resolve($node->storagePoolDescriptor()?->toArray() ?? ['available' => false]),
     'vgpu-switch' => (static function () use ($pool, $node, $argv): React\Promise\PromiseInterface {
         $target = $argv[2] ?? 'local:cpu.0';
         $reason = $argv[3] ?? 'cli_switch';

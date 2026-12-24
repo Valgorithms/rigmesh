@@ -28,6 +28,8 @@ use Valgorithms\Rigmesh\Placement\PlacementEngine;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
 use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
 use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
+use Valgorithms\Rigmesh\Protocol\Dto\StoragePoolDescriptor;
+use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
@@ -40,6 +42,10 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
+use Valgorithms\Rigmesh\Storage\LocalChunkStore;
+use Valgorithms\Rigmesh\Storage\StorageServer;
+use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
@@ -69,6 +75,7 @@ final class Node
     private ?TcpTransportServer $networkServer = null;
     private ?SocketServer $ipcServer = null;
     private ?IcdBridgeServer $vgpuBridgeServer = null;
+    private ?StorageServer $storageServer = null;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
 
@@ -92,6 +99,8 @@ final class Node
         private readonly ?VirtualGpuPool $vgpuPool = null,
         private readonly ?AutoUpdater $updater = null,
         private readonly array $componentVersions = [],
+        private readonly ?JailedFilesystemStore $storageStore = null,
+        private readonly ?VirtualStoragePool $storagePool = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -255,6 +264,141 @@ final class Node
                     }
                 } elseif ($op === 'update-check') {
                     $conn->end($codec->encode(new Frame(['ok' => true, ...$this->checkForUpdates()])));
+                } elseif ($op === 'storage-shares') {
+                    $shares = array_map(static fn (StorageShareDescriptor $d): array => $d->toArray(), $this->storageShares());
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'shares' => $shares])));
+                } elseif ($op === 'storage-list') {
+                    if ($this->storageStore === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+
+                        return;
+                    }
+                    try {
+                        $entries = $this->storageStore->list((string) ($req->header['share_id'] ?? ''), (string) ($req->header['path'] ?? ''));
+                        $conn->end($codec->encode(new Frame([
+                            'ok' => true,
+                            'entries' => array_map(static fn ($e): array => $e->toArray(), $entries),
+                        ])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-stat') {
+                    if ($this->storageStore === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+
+                        return;
+                    }
+                    try {
+                        $entry = $this->storageStore->stat(
+                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['path'] ?? ''),
+                            (bool) ($req->header['include_hash'] ?? false),
+                        );
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-read') {
+                    if ($this->storageStore === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+
+                        return;
+                    }
+                    try {
+                        $range = $this->storageStore->readRange(
+                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['path'] ?? ''),
+                            max(0, (int) ($req->header['offset'] ?? 0)),
+                            max(0, (int) ($req->header['length'] ?? 1_048_576)),
+                        );
+                        $conn->end($codec->encode(new Frame([
+                            'ok' => true,
+                            'offset' => $range['offset'],
+                            'length' => $range['length'],
+                            'total_size' => $range['total_size'],
+                            'eof' => $range['eof'],
+                            'chunk_sha256' => $range['chunk_sha256'],
+                        ], $range['data'])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-write') {
+                    if ($this->storageStore === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+
+                        return;
+                    }
+                    try {
+                        $shareId = (string) ($req->header['share_id'] ?? '');
+                        $path = (string) ($req->header['path'] ?? '');
+                        $payload = $req->payload;
+                        $begin = $this->storageStore->beginUpload($shareId, $path, strlen($payload), hash('sha256', $payload));
+                        $chunkSize = \Valgorithms\Rigmesh\Storage\JailedFilesystemStore::MAX_CHUNK_BYTES;
+                        for ($pos = 0; $pos < strlen($payload); $pos += $chunkSize) {
+                            $this->storageStore->writeUploadChunk($begin['upload_id'], $pos, substr($payload, $pos, $chunkSize));
+                        }
+                        $entry = $this->storageStore->commitUpload($begin['upload_id']);
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-delete') {
+                    if ($this->storageStore === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+
+                        return;
+                    }
+                    try {
+                        $deleted = $this->storageStore->delete(
+                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['path'] ?? ''),
+                            (bool) ($req->header['recursive'] ?? false),
+                        );
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'deleted' => $deleted])));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-pool') {
+                    $desc = $this->storagePoolDescriptor();
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                } elseif ($op === 'storage-pool-put') {
+                    if ($this->storagePool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $key = (string) ($req->header['key'] ?? '');
+                        $this->storagePool->putObject($key, $req->payload)->then(
+                            static function (array $meta) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['ok' => true, 'object' => $meta])));
+                            },
+                            static function (Throwable $e) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            }
+                        );
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'storage-pool-get') {
+                    if ($this->storagePool === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no storage pool configured'])));
+
+                        return;
+                    }
+                    try {
+                        $key = (string) ($req->header['key'] ?? '');
+                        $this->storagePool->getObject($key)->then(
+                            static function (string $bytes) use ($conn, $codec, $key): void {
+                                $conn->end($codec->encode(new Frame(['ok' => true, 'key' => $key, 'length' => strlen($bytes)], $bytes)));
+                            },
+                            static function (Throwable $e) use ($conn, $codec): void {
+                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            }
+                        );
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
@@ -366,6 +510,8 @@ final class Node
             'php_version' => PHP_VERSION,
             'vgpu_pool_attached' => $this->vgpuPool !== null,
             'auto_updater_attached' => $this->updater !== null,
+            'storage_attached' => $this->storageStore !== null,
+            'storage_pool_attached' => $this->storagePool !== null,
         ]);
     }
 
@@ -411,6 +557,55 @@ final class Node
         $server = new IcdBridgeServer($this->vgpuPool, $authToken, $this->loop);
         $address = $server->listen($uri);
         $this->vgpuBridgeServer = $server;
+
+        return $address;
+    }
+
+    /**
+     * @return list<StorageShareDescriptor>
+     */
+    public function storageShares(): array
+    {
+        if ($this->storageStore === null) {
+            return [];
+        }
+
+        return $this->storageStore->listShareDescriptors(
+            peerId: $this->identity->peerId,
+            provenance: $this->provenance,
+            osEnv: $this->osEnv,
+            allowedShareIds: $this->policy->allowedStorageShares,
+        );
+    }
+
+    public function storagePoolDescriptor(): ?StoragePoolDescriptor
+    {
+        return $this->storagePool?->descriptor();
+    }
+
+    public function createStorageServer(?LocalChunkStore $chunkStore = null): StorageServer
+    {
+        if ($this->storageStore === null) {
+            throw new RuntimeException('No JailedFilesystemStore is attached to this node.');
+        }
+
+        return new StorageServer(
+            store: $this->storageStore,
+            policy: $this->policy,
+            trustStore: $this->trustStore,
+            chunkStore: $chunkStore,
+            localPeerId: $this->identity->peerId,
+        );
+    }
+
+    public function startStorageNetworkListener(string $uri = '127.0.0.1:0', ?LocalChunkStore $chunkStore = null): string
+    {
+        if (!$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start storage network listener: SharePolicy disables network sharing.');
+        }
+        $server = $this->createStorageServer($chunkStore);
+        $address = $server->listen($this->identity, $uri, $this->loop);
+        $this->storageServer = $server;
 
         return $address;
     }
@@ -511,6 +706,11 @@ final class Node
             $this->vgpuBridgeServer->close();
             $this->vgpuBridgeServer = null;
         }
+        if ($this->storageServer !== null) {
+            $this->storageServer->close();
+            $this->storageServer = null;
+        }
+        $this->storageStore?->abortAllUploads();
         $this->logger->info('Node graceful stop triggered.');
     }
 

@@ -30,10 +30,16 @@ use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
+use Valgorithms\Rigmesh\Storage\LocalChunkStore;
+use Valgorithms\Rigmesh\Storage\ShareConfig;
+use Valgorithms\Rigmesh\Storage\StorageClient;
+use Valgorithms\Rigmesh\Storage\VirtualStoragePool;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Vgpu\PoolMember;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
@@ -42,7 +48,7 @@ use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllTenComponentSubmodulesAreMountedWithPhp86(): void
+    public function testAllElevenComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
         $expectedPhp = [
@@ -55,6 +61,7 @@ final class NodeIntegrationTest extends TestCase
             'rigmesh-discord',
             'rigmesh-bench',
             'rigmesh-vgpu',
+            'rigmesh-storage',
         ];
 
         foreach ($expectedPhp as $component) {
@@ -657,6 +664,173 @@ PY;
                 @unlink($f);
             }
             @rmdir($tmpDir);
+        }
+    }
+
+    public function testNodeIntegratesRemoteStorageServerPoolAndPythonIpc(): void
+    {
+        $python = self::findPython();
+        if ($python === null) {
+            self::markTestSkipped('No working Python 3 interpreter found for cross-language storage IPC test.');
+        }
+
+        $baseDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-node-storage-' . bin2hex(random_bytes(4));
+        $shareDir = $baseDir . DIRECTORY_SEPARATOR . 'share';
+        $chunkDir = $baseDir . DIRECTORY_SEPARATOR . 'chunks';
+        mkdir($shareDir, 0750, true);
+        mkdir($chunkDir, 0750, true);
+
+        $loop = new StreamSelectLoop();
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'remote-peer', [
+            CapabilityScope::StorageRead,
+            CapabilityScope::StorageWrite,
+            CapabilityScope::StorageDelete,
+        ]);
+
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'storage-node', [CapabilityScope::StorageRead]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StorageRead, CapabilityScope::StorageWrite, CapabilityScope::StorageDelete],
+            allowedStorageShares: ['models'],
+        );
+
+        $store = new JailedFilesystemStore([
+            new ShareConfig('models', $shareDir, 'Models', StorageShareMode::ReadWrite, quotaBytes: 1_048_576),
+        ]);
+        $chunkStore = new LocalChunkStore($serverId->peerId, $chunkDir, 1_048_576);
+        $pool = new VirtualStoragePool('pool-node', 'Node Storage Pool', [$chunkStore], chunkSizeBytes: 4_096, replicationFactor: 1);
+
+        $node = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+            loop: $loop,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            identity: $serverId,
+            trustStore: $serverTrust,
+            policy: $policy,
+            storageStore: $store,
+            storagePool: $pool,
+        );
+
+        try {
+            // 1. Encrypted two-node StorageClient -> Node::startStorageNetworkListener()
+            $storageAddr = $node->startStorageNetworkListener('127.0.0.1:0', $chunkStore);
+            $transport = new TcpTransportClient($storageAddr, $clientId, $clientTrust, 5.0, $loop);
+            $storageClient = new StorageClient($transport, chunkSizeBytes: 4_096);
+
+            $remoteOut = null;
+            $storageClient->uploadBytes('models', 'hello.txt', 'rigmesh-storage-v0.1')
+                ->then(static fn () => $storageClient->downloadBytes('models', 'hello.txt'))
+                ->then(static function (string $bytes) use (&$remoteOut, $loop): void {
+                    $remoteOut = $bytes;
+                    $loop->stop();
+                });
+
+            $loop->addTimer(4.0, static function () use ($loop): void {
+                $loop->stop();
+            });
+            $loop->run();
+
+            self::assertSame('rigmesh-storage-v0.1', $remoteOut);
+
+            // 2. Python RigmeshClient -> Node::startLocalIpcServer() storage + pool ops
+            $token = bin2hex(random_bytes(16));
+            $ipcAddr = $node->startLocalIpcServer($token, '127.0.0.1:0');
+            $port = (int) parse_url($ipcAddr, PHP_URL_PORT);
+            $clientPy = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'src';
+
+            $pyCode = <<<'PY'
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from rigmesh_client import RigmeshClient
+c = RigmeshClient("127.0.0.1", int(sys.argv[2]), sys.argv[3], timeout=3.0)
+st = c.status()
+shares = c.storage_shares()
+w = c.storage_write("models", "py.bin", b"from-python")
+r = c.storage_read("models", "py.bin")
+pp = c.storage_pool_put("obj/py.bin", b"pooled-from-python")
+pg = c.storage_pool_get("obj/py.bin")
+p = c.storage_pool()
+d = c.storage_delete("models", "py.bin")
+print(json.dumps({
+    "storage_attached": st["storage_attached"],
+    "storage_pool_attached": st["storage_pool_attached"],
+    "share_id": shares["shares"][0]["share_id"],
+    "written": w["entry"]["size_bytes"],
+    "read": r.payload.decode("utf-8"),
+    "pool_put": pp["object"]["size_bytes"],
+    "pool_get": pg.payload.decode("utf-8"),
+    "pool_objs": p["pool"]["object_count"],
+    "deleted": d["deleted"],
+}))
+PY;
+
+            $proc = proc_open(
+                [$python, '-c', $pyCode, $clientPy, (string) $port, $token],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            $loop->addTimer(1.0, static function () use ($node, $loop): void {
+                $node->stop();
+                $loop->stop();
+            });
+            $loop->run();
+
+            $pyOut = trim((string) stream_get_contents($pipes[1]));
+            $pyErr = trim((string) stream_get_contents($pipes[2]));
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            self::assertSame(0, $exit, "Python storage IPC failed: {$pyErr}");
+            $decoded = json_decode($pyOut, true);
+            self::assertTrue($decoded['storage_attached'] ?? false);
+            self::assertTrue($decoded['storage_pool_attached'] ?? false);
+            self::assertSame('models', $decoded['share_id'] ?? null);
+            self::assertSame(11, $decoded['written'] ?? null);
+            self::assertSame('from-python', $decoded['read'] ?? null);
+            self::assertSame(18, $decoded['pool_put'] ?? null);
+            self::assertSame('pooled-from-python', $decoded['pool_get'] ?? null);
+            self::assertSame(1, $decoded['pool_objs'] ?? null);
+            self::assertTrue($decoded['deleted'] ?? false);
+            self::assertTrue($node->isStopped());
+        } finally {
+            $node->stop();
+            if (is_dir($baseDir)) {
+                $it = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($baseDir, \RecursiveDirectoryIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($it as $item) {
+                    if ($item->isDir() && !$item->isLink()) {
+                        @rmdir($item->getPathname());
+                    } else {
+                        @unlink($item->getPathname());
+                    }
+                }
+                @rmdir($baseDir);
+            }
         }
     }
 
