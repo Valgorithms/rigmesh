@@ -71,7 +71,7 @@ final class ViewerWebBridgeTest extends TestCase
         $bridge = new ViewerWebBridge($id, $trust, $state, $loop, OsEnvironment::LinuxNative, sessionToken: 'secret-token-123');
         $info = $bridge->start(0);
 
-        $connector = new Connector([], $loop);
+        $connector = new Connector(['dns' => false], $loop);
         $responses = [];
 
         $fetch = static function (string $rawReq) use ($connector, $info, &$responses, $loop): \React\Promise\PromiseInterface {
@@ -202,7 +202,7 @@ final class ViewerWebBridgeTest extends TestCase
         $sentHid = false;
         $disconnectSent = false;
 
-        $connector = new Connector([], $loop);
+        $connector = new Connector(['dns' => false], $loop);
         $loop->addTimer(4.0, static function () use ($loop): void {
             $loop->stop();
         });
@@ -348,48 +348,49 @@ final class ViewerWebBridgeTest extends TestCase
     {
         $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-cli-view-' . bin2hex(random_bytes(4));
         mkdir($stateDir, 0700, true);
+        $stderrFile = $stateDir . DIRECTORY_SEPARATOR . 'stderr.log';
         $bin = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
         $pipes = [];
-        $proc = proc_open(
-            [PHP_BINARY, $bin, '--state-dir', $stateDir, 'view', '--port', '0'],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes,
-            dirname(__DIR__),
-        );
-        self::assertIsResource($proc);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-
-        $stdout = '';
-        $stderr = '';
+        $proc = null;
         $readyLine = null;
-        $deadline = microtime(true) + 5.0;
-        while (microtime(true) < $deadline) {
-            $stdout .= (string) stream_get_contents($pipes[1]);
-            $stderr .= (string) stream_get_contents($pipes[2]);
-            foreach (preg_split('/\r?\n/', $stdout) ?: [] as $line) {
+        $stderr = '';
+
+        try {
+            $proc = proc_open(
+                [PHP_BINARY, $bin, '--state-dir', $stateDir, 'view', '--port', '0'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', $stderrFile, 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            while (($line = fgets($pipes[1])) !== false) {
                 if (str_contains($line, 'rigmesh.viewer.ready.v1')) {
-                    $readyLine = $line;
-                    break 2;
+                    $readyLine = trim($line);
+                    break;
                 }
             }
-            $status = proc_get_status($proc);
-            if (!$status['running']) {
-                break;
+
+            proc_terminate($proc);
+            @fclose($pipes[1]);
+            proc_close($proc);
+            $proc = null;
+            $stderr = is_file($stderrFile) ? (string) file_get_contents($stderrFile) : '';
+        } finally {
+            if (is_resource($proc)) {
+                @proc_terminate($proc);
+                if (isset($pipes[1]) && is_resource($pipes[1])) {
+                    @fclose($pipes[1]);
+                }
+                @proc_close($proc);
             }
-            usleep(50_000);
+            $this->removeDir($stateDir);
         }
 
-        proc_terminate($proc);
-        usleep(100_000);
-        $stderr .= (string) stream_get_contents($pipes[2]);
-        foreach ($pipes as $p) {
-            @fclose($p);
-        }
-        proc_close($proc);
-        $this->removeDir($stateDir);
-
-        self::assertNotNull($readyLine, "Expected rigmesh.viewer.ready.v1 JSON. stdout={$stdout} stderr={$stderr}");
+        self::assertNotNull($readyLine, "Expected rigmesh.viewer.ready.v1 JSON. stderr={$stderr}");
         $decoded = json_decode($readyLine, true);
         self::assertIsArray($decoded);
         self::assertSame('rigmesh.viewer.ready.v1', $decoded['schema'] ?? null);
