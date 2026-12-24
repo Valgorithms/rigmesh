@@ -59,6 +59,13 @@
             "options": {
                 "symlink": false
             }
+        },
+        {
+            "type": "path",
+            "url": "components/rigmesh-vgpu",
+            "options": {
+                "symlink": false
+            }
         }
     ],
     "require": {
@@ -75,7 +82,8 @@
         "valgorithms/rigmesh-placement": "@dev",
         "valgorithms/rigmesh-protocol": "@dev",
         "valgorithms/rigmesh-security": "@dev",
-        "valgorithms/rigmesh-transport": "@dev"
+        "valgorithms/rigmesh-transport": "@dev",
+        "valgorithms/rigmesh-vgpu": "@dev"
     },
     "require-dev": {
         "phpunit/phpunit": "^12.0 || ^11.5"

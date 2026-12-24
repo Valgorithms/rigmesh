@@ -12,26 +12,75 @@ foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php
 
 use React\EventLoop\Loop;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
+use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Toolchain\ComposerToolchainProvider;
 use Valgorithms\Rigmesh\Env\Toolchain\PhpToolchainProvider;
 use Valgorithms\Rigmesh\Env\Toolchain\ProcOpenCommandRunner;
 use Valgorithms\Rigmesh\Env\Toolchain\PythonToolchainProvider;
+use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
+use Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher;
+use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
+use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
+use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Vgpu\PoolMember;
+use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
 $runner = new ProcOpenCommandRunner();
 $pythonCmd = PHP_OS_FAMILY === 'Windows' ? ['py', '-3', '--version'] : ['python3', '--version'];
+$osEnv = HostOsDetector::detect();
 $doctor = new EnvDoctor([
     new PhpToolchainProvider(),
     new ComposerToolchainProvider($runner),
     new PythonToolchainProvider($runner, $pythonCmd),
 ]);
 
-$node = Node::localOnly($doctor);
+$pool = new VirtualGpuPool(
+    poolId: 'pool-local',
+    displayName: 'Rigmesh Virtual Pooled GPU',
+    members: [
+        new PoolMember(
+            backendKey: 'local:cpu.0',
+            device: new DeviceInfo('cpu.0', DeviceKind::Cpu, 'Local CPU Fallback', 'php-cpu', 'host', PHP_VERSION, null, Provenance::Measured, $osEnv),
+            isLocal: true,
+        ),
+    ],
+    osEnv: $osEnv,
+    provenance: Provenance::Measured,
+);
+
+$updater = new AutoUpdater(new GitHubReleaseFetcher());
+$node = new Node(
+    doctor: $doctor,
+    hardware: new HardwareRegistry([new PhpCpuBackend($osEnv)]),
+    osEnv: $osEnv,
+    vgpuPool: $pool,
+    updater: $updater,
+    componentVersions: [
+        'Valgorithms/rigmesh' => '0.1.0',
+        'Valgorithms/rigmesh-protocol' => '0.1.0',
+        'Valgorithms/rigmesh-env' => '0.1.0',
+        'Valgorithms/rigmesh-vgpu' => '0.1.0',
+        'Valgorithms/rigmesh-android' => '0.1.0',
+    ],
+);
+
 $cmd = $argv[1] ?? 'status';
 
 $promise = match ($cmd) {
     'inventory' => $node->inventory(),
     'doctor' => React\Promise\resolve($node->doctorReport()),
+    'pool' => React\Promise\resolve($node->poolDescriptor()?->toArray() ?? []),
+    'vgpu-switch' => (static function () use ($pool, $node, $argv): React\Promise\PromiseInterface {
+        $target = $argv[2] ?? 'local:cpu.0';
+        $reason = $argv[3] ?? 'cli_switch';
+        $sess = $pool->openSession('cli-session');
+
+        return React\Promise\resolve($node->switchVirtualGpu($sess->sessionId, $target, $reason)->toArray());
+    })(),
+    'update-check' => React\Promise\resolve($node->checkForUpdates()),
     default => $node->status(),
 };
 

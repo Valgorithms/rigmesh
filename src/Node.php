@@ -19,13 +19,16 @@ use Valgorithms\Rigmesh\Discord\DiscordLogSink;
 use Valgorithms\Rigmesh\Discord\MessagePublisherInterface;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
+use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
 use Valgorithms\Rigmesh\Placement\MigrationPlanner;
 use Valgorithms\Rigmesh\Placement\PlacementEngine;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
+use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
 use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
+use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
@@ -40,6 +43,7 @@ use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
+use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
 use function React\Promise\resolve;
 
@@ -66,6 +70,9 @@ final class Node
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
 
+    /**
+     * @param array<string, string> $componentVersions map of owner/repo => installed SemVer
+     */
     public function __construct(
         private readonly EnvDoctor $doctor,
         private readonly HardwareRegistry $hardware,
@@ -80,6 +87,9 @@ final class Node
         ?SharePolicy $policy = null,
         ?PlacementEngine $placement = null,
         ?MigrationPlanner $migration = null,
+        private readonly ?VirtualGpuPool $vgpuPool = null,
+        private readonly ?AutoUpdater $updater = null,
+        private readonly array $componentVersions = [],
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -332,6 +342,8 @@ final class Node
             'network_exposed' => $this->isNetworkListening(),
             'stopped' => $this->stopped,
             'php_version' => PHP_VERSION,
+            'vgpu_pool_attached' => $this->vgpuPool !== null,
+            'auto_updater_attached' => $this->updater !== null,
         ]);
     }
 
@@ -349,6 +361,38 @@ final class Node
     public function doctorReport(): array
     {
         return $this->doctor->run();
+    }
+
+    public function poolDescriptor(): ?VirtualGpuPoolDescriptor
+    {
+        return $this->vgpuPool?->descriptor();
+    }
+
+    public function switchVirtualGpu(string $sessionId, string $targetBackendKey, string $reason): FrameMigrationEvent
+    {
+        if ($this->vgpuPool === null) {
+            throw new RuntimeException('No VirtualGpuPool is attached to this node.');
+        }
+
+        return $this->vgpuPool->switchBackendLive($sessionId, $targetBackendKey, $reason);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function checkForUpdates(): array
+    {
+        if ($this->updater === null) {
+            return [
+                'schema' => 'rigmesh.update.report.v1',
+                'updates_available' => 0,
+                'repositories' => [],
+                'message' => 'No AutoUpdater is configured on this node.',
+                'provenance' => $this->provenance->value,
+            ];
+        }
+
+        return $this->updater->checkMany($this->componentVersions);
     }
 
     public function stop(): void
@@ -375,6 +419,29 @@ final class Node
         $this->commands->registerHandler('node.inventory', fn (ControlAction $a): PromiseInterface => $this->inventory());
         $this->commands->registerHandler('node.doctor', fn (ControlAction $a): PromiseInterface => resolve($this->doctorReport()));
         $this->commands->registerHandler('node.policy', fn (ControlAction $a): PromiseInterface => resolve($this->policySummary()));
+        $this->commands->registerHandler('node.pool', function (ControlAction $a): PromiseInterface {
+            $desc = $this->poolDescriptor();
+
+            return resolve($desc !== null ? $desc->toArray() : ['available' => false]);
+        });
+        $this->commands->registerHandler('node.vgpu-switch', function (ControlAction $a): PromiseInterface {
+            $sessionId = (string) ($a->params['session_id'] ?? '');
+            $target = (string) ($a->params['target_backend_key'] ?? '');
+            $reason = (string) ($a->params['reason'] ?? 'control_plane_switch');
+
+            return resolve($this->switchVirtualGpu($sessionId, $target, $reason)->toArray());
+        });
+        $this->commands->registerHandler('node.update-check', fn (ControlAction $a): PromiseInterface => resolve($this->checkForUpdates()));
+        $this->commands->registerHandler('node.update-apply', function (ControlAction $a): PromiseInterface {
+            $report = $this->checkForUpdates();
+
+            return resolve([
+                'applied' => false,
+                'dry_run' => true,
+                'updates_available' => $report['updates_available'] ?? 0,
+                'message' => 'Verified artifact staging requires explicit release asset selection and target path.',
+            ]);
+        });
         $this->commands->registerHandler('node.stop', function (ControlAction $a): PromiseInterface {
             $this->stop();
 

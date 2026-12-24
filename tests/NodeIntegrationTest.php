@@ -16,13 +16,18 @@ use Valgorithms\Rigmesh\Env\Toolchain\CommandResult;
 use Valgorithms\Rigmesh\Env\Toolchain\CommandRunnerInterface;
 use Valgorithms\Rigmesh\Env\Toolchain\ComposerToolchainProvider;
 use Valgorithms\Rigmesh\Env\Toolchain\PhpToolchainProvider;
+use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
+use Valgorithms\Rigmesh\Env\Updater\ReleaseFetcherInterface;
 use Valgorithms\Rigmesh\Hardware\Backend\LoopbackWorkerClient;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Placement\CandidateMetrics;
+use Valgorithms\Rigmesh\Protocol\Dto\DeviceInfo;
+use Valgorithms\Rigmesh\Protocol\Dto\ReleaseInfo;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
@@ -30,15 +35,17 @@ use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
+use Valgorithms\Rigmesh\Vgpu\PoolMember;
+use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
 
 use function React\Promise\resolve;
 
 final class NodeIntegrationTest extends TestCase
 {
-    public function testAllEightComponentSubmodulesAreMountedWithPhp86(): void
+    public function testAllTenComponentSubmodulesAreMountedWithPhp86(): void
     {
         $root = dirname(__DIR__);
-        $expected = [
+        $expectedPhp = [
             'rigmesh-protocol',
             'rigmesh-env',
             'rigmesh-security',
@@ -47,9 +54,10 @@ final class NodeIntegrationTest extends TestCase
             'rigmesh-transport',
             'rigmesh-discord',
             'rigmesh-bench',
+            'rigmesh-vgpu',
         ];
 
-        foreach ($expected as $component) {
+        foreach ($expectedPhp as $component) {
             $dir = $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component;
             self::assertDirectoryExists($dir);
             self::assertFileExists($dir . DIRECTORY_SEPARATOR . 'LICENSE');
@@ -58,6 +66,12 @@ final class NodeIntegrationTest extends TestCase
             self::assertIsArray($composer);
             self::assertSame('^8.6', $composer['require']['php'] ?? null, "{$component} must target PHP ^8.6");
         }
+
+        $androidDir = $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-android';
+        self::assertDirectoryExists($androidDir);
+        self::assertFileExists($androidDir . DIRECTORY_SEPARATOR . 'LICENSE');
+        self::assertFileExists($androidDir . DIRECTORY_SEPARATOR . 'settings.gradle.kts');
+        self::assertFileExists($androidDir . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'build.gradle.kts');
     }
 
     public function testNodeComposesEnvHardwareDiscordAndDefaultClosedPolicy(): void
@@ -153,6 +167,103 @@ final class NodeIntegrationTest extends TestCase
         self::assertTrue($node->policySummary()['emergency_stopped']);
         self::assertCount(1, $logs);
         self::assertStringContainsString('graceful stop', $logs[0]);
+    }
+
+    public function testNodeIntegratesVirtualGpuPoolLiveSwitchingAndAutoUpdater(): void
+    {
+        $doctor = new EnvDoctor([
+            new PhpToolchainProvider(
+                policy: new PhpVersionPolicy('8.6.1'),
+                versionOverride: '8.6.1',
+                loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+            ),
+        ], OsEnvironment::LinuxNative, Provenance::Simulated);
+
+        $pool = new VirtualGpuPool(
+            poolId: 'pool-umbrella',
+            displayName: 'Rigmesh Virtual Pooled GPU',
+            members: [
+                new PoolMember(
+                    backendKey: 'local:dgpu.0',
+                    device: new DeviceInfo('dgpu.0', DeviceKind::Dgpu, 'Local dGPU', 'vulkan', 'Generic', null, 8_589_934_592, Provenance::Simulated, OsEnvironment::LinuxNative),
+                    isLocal: true,
+                ),
+                new PoolMember(
+                    backendKey: 'peer-phone:adreno.0',
+                    device: new DeviceInfo('adreno.0', DeviceKind::Dgpu, 'Android Adreno', 'android-vulkan', 'Qualcomm', null, 4_294_967_296, Provenance::Simulated, OsEnvironment::Android),
+                    peerId: 'peer-phone',
+                    isLocal: false,
+                ),
+            ],
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+        );
+        $session = $pool->openSession('demo-vk', false, 'sess-umbrella');
+        $pool->allocateResource($session->sessionId, 'buf-0', 'buffer', 'state');
+
+        $fetcher = new class implements ReleaseFetcherInterface {
+            public function fetchLatest(string $repository, bool $allowPrerelease = false, ?string $assetPattern = null): ?ReleaseInfo
+            {
+                return new ReleaseInfo($repository, 'v0.2.0', '0.2.0', 'pkg.tar.gz', 'https://example.invalid/pkg.tar.gz', str_repeat('a', 64));
+            }
+
+            public function downloadToFile(string $url, string $destinationPath): void
+            {
+            }
+        };
+
+        $gate = new AuthorizationGate(['owner-1'], [CapabilityScope::Observe, CapabilityScope::Control]);
+        $node = new Node(
+            doctor: $doctor,
+            hardware: new HardwareRegistry([$pool]),
+            gate: $gate,
+            osEnv: OsEnvironment::LinuxNative,
+            provenance: Provenance::Simulated,
+            vgpuPool: $pool,
+            updater: new AutoUpdater($fetcher),
+            componentVersions: ['Valgorithms/rigmesh' => '0.1.0'],
+        );
+
+        $st = null;
+        $node->commands->dispatch('owner-1', 'status')->then(static function (array $r) use (&$st): void {
+            $st = $r;
+        });
+        self::assertTrue($st['ok']);
+        self::assertTrue($st['data']['vgpu_pool_attached']);
+        self::assertTrue($st['data']['auto_updater_attached']);
+
+        $poolRes = null;
+        $node->commands->dispatch('owner-1', 'pool')->then(static function (array $r) use (&$poolRes): void {
+            $poolRes = $r;
+        });
+        self::assertTrue($poolRes['ok']);
+        self::assertSame(12_884_901_888, $poolRes['data']['aggregated_memory_bytes']);
+
+        $swRes = null;
+        $node->commands->dispatch('owner-1', 'vgpu-switch', [
+            'session_id' => 'sess-umbrella',
+            'target_backend_key' => 'peer-phone:adreno.0',
+            'reason' => 'integration_live_switch',
+        ])->then(static function (array $r) use (&$swRes): void {
+            $swRes = $r;
+        });
+        self::assertTrue($swRes['ok']);
+        self::assertTrue($swRes['data']['switched_without_restart']);
+        self::assertSame('peer-phone:adreno.0', $swRes['data']['to_backend_key']);
+
+        $updCheck = null;
+        $node->commands->dispatch('owner-1', 'update-check')->then(static function (array $r) use (&$updCheck): void {
+            $updCheck = $r;
+        });
+        self::assertTrue($updCheck['ok']);
+        self::assertSame(1, $updCheck['data']['updates_available']);
+
+        $updApplyDenied = null;
+        $node->commands->dispatch('owner-1', 'update-apply')->then(static function (array $r) use (&$updApplyDenied): void {
+            $updApplyDenied = $r;
+        });
+        self::assertFalse($updApplyDenied['ok']);
+        self::assertStringContainsString('env_manage', $updApplyDenied['error']);
     }
 
     public function testEncryptedTwoNodeWorkloadOffloadAndLocalFallback(): void
