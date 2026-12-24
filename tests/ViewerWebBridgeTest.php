@@ -1,0 +1,386 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Tests;
+
+use PHPUnit\Framework\TestCase;
+use React\EventLoop\Factory as LoopFactory;
+use React\Socket\ConnectionInterface;
+use React\Socket\Connector;
+use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
+use Valgorithms\Rigmesh\Peripherals\Model\InputEventKind;
+use Valgorithms\Rigmesh\Peripherals\PeripheralServer;
+use Valgorithms\Rigmesh\PersistentNodeState;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+use Valgorithms\Rigmesh\Stream\Packet\MediaPacketCodec;
+use Valgorithms\Rigmesh\Stream\StreamServer;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
+use Valgorithms\Rigmesh\ViewerWebBridge;
+
+final class ViewerWebBridgeTest extends TestCase
+{
+    public function testWsFrameEncodeDecodeHandlesMaskedAndFragmentedFrames(): void
+    {
+        $short = ViewerWebBridge::encodeWsFrame('hello', 0x1);
+        $buf = $short;
+        $decoded = ViewerWebBridge::decodeWsFrames($buf);
+        self::assertCount(1, $decoded);
+        self::assertSame(0x1, $decoded[0]['opcode']);
+        self::assertSame('hello', $decoded[0]['payload']);
+        self::assertSame('', $buf);
+
+        $mediumPayload = str_repeat('A', 300);
+        $mediumWire = ViewerWebBridge::encodeWsFrame($mediumPayload, 0x2);
+        $part1 = substr($mediumWire, 0, 100);
+        $part2 = substr($mediumWire, 100);
+        $chunkBuf = $part1;
+        self::assertSame([], ViewerWebBridge::decodeWsFrames($chunkBuf));
+        $chunkBuf .= $part2;
+        $medDecoded = ViewerWebBridge::decodeWsFrames($chunkBuf);
+        self::assertCount(1, $medDecoded);
+        self::assertSame(0x2, $medDecoded[0]['opcode']);
+        self::assertSame($mediumPayload, $medDecoded[0]['payload']);
+
+        $clientPayload = '{"type":"release_all"}';
+        $maskedWire = self::encodeMaskedWsClientFrame($clientPayload, 0x1);
+        $mBuf = $maskedWire;
+        $mDecoded = ViewerWebBridge::decodeWsFrames($mBuf);
+        self::assertCount(1, $mDecoded);
+        self::assertSame($clientPayload, $mDecoded[0]['payload']);
+    }
+
+    public function testHttpTokenAuthAndCrossOriginRejection(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-viewer-auth-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        $loop = LoopFactory::create();
+        $state = new PersistentNodeState($stateDir);
+        $id = $state->loadOrCreateIdentity();
+        $trust = new TrustStore();
+        $bridge = new ViewerWebBridge($id, $trust, $state, $loop, OsEnvironment::LinuxNative, sessionToken: 'secret-token-123');
+        $info = $bridge->start(0);
+
+        $connector = new Connector([], $loop);
+        $responses = [];
+
+        $fetch = static function (string $rawReq) use ($connector, $info, &$responses, $loop): \React\Promise\PromiseInterface {
+            return $connector->connect("127.0.0.1:{$info['port']}")->then(static function (ConnectionInterface $conn) use ($rawReq): \React\Promise\PromiseInterface {
+                $deferred = new \React\Promise\Deferred();
+                $data = '';
+                $conn->on('data', static function (string $chunk) use (&$data): void {
+                    $data .= $chunk;
+                });
+                $conn->on('close', static function () use (&$data, $deferred): void {
+                    $deferred->resolve($data);
+                });
+                $conn->write($rawReq);
+
+                return $deferred->promise();
+            });
+        };
+
+        $done = false;
+        $loop->addTimer(3.0, static function () use ($loop): void {
+            $loop->stop();
+        });
+
+        $fetch("GET / HTTP/1.1\r\nHost: 127.0.0.1:{$info['port']}\r\nConnection: close\r\n\r\n")
+            ->then(static function (string $r) use (&$responses, $fetch, $info) {
+                $responses['no_token'] = $r;
+
+                return $fetch("GET /?token=wrong HTTP/1.1\r\nHost: 127.0.0.1:{$info['port']}\r\nConnection: close\r\n\r\n");
+            })
+            ->then(static function (string $r) use (&$responses, $fetch, $info) {
+                $responses['bad_token'] = $r;
+
+                return $fetch("GET /ws?token=secret-token-123 HTTP/1.1\r\nHost: 127.0.0.1:{$info['port']}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            })
+            ->then(static function (string $r) use (&$responses, $fetch, $info) {
+                $responses['bad_origin'] = $r;
+
+                return $fetch("GET /?token=secret-token-123 HTTP/1.1\r\nHost: 127.0.0.1:{$info['port']}\r\nConnection: close\r\n\r\n");
+            })
+            ->then(static function (string $r) use (&$responses, &$done, $loop): void {
+                $responses['valid_html'] = $r;
+                $done = true;
+                $loop->stop();
+            });
+
+        $loop->run();
+        $bridge->close();
+        $this->removeDir($stateDir);
+
+        self::assertTrue($done, 'HTTP auth test timed out.');
+        self::assertStringStartsWith('HTTP/1.1 403 Forbidden', $responses['no_token']);
+        self::assertStringStartsWith('HTTP/1.1 403 Forbidden', $responses['bad_token']);
+        self::assertStringStartsWith('HTTP/1.1 403 Forbidden', $responses['bad_origin']);
+        self::assertStringStartsWith('HTTP/1.1 200 OK', $responses['valid_html']);
+        self::assertStringContainsString('Rigmesh Remote Viewer', $responses['valid_html']);
+    }
+
+    public function testEndToEndLoopbackStreamAndHidViaViewerWebBridge(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-viewer-e2e-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        $loop = LoopFactory::create();
+
+        $viewerState = new PersistentNodeState($stateDir);
+        $viewerId = $viewerState->loadOrCreateIdentity();
+        $hostId = DeviceIdentity::generate();
+
+        $allScopes = [
+            CapabilityScope::Observe,
+            CapabilityScope::Compute,
+            CapabilityScope::StreamView,
+            CapabilityScope::InputPointer,
+            CapabilityScope::InputKeyboard,
+            CapabilityScope::InputGamepad,
+        ];
+
+        $hostTrust = new TrustStore();
+        $hostTrust->trust($viewerId->publicKey, 'viewer-pc', $allScopes);
+        $viewerTrust = new TrustStore();
+        $viewerTrust->trust($hostId->publicKey, 'host-pc', $allScopes);
+        $viewerState->saveTrustStore($viewerTrust);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: $allScopes,
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 2,
+            maxWanBitrateKbps: 12_000,
+        );
+        $injector = new VirtualInputInjector();
+        $peripheralServer = new PeripheralServer($injector, $policy, $hostTrust, localPeerId: $hostId->peerId);
+        $streamServer = new StreamServer(new SyntheticCaptureEncoder(), $policy, $hostTrust, OsEnvironment::LinuxNative);
+
+        $udpServer = new UdpTransportServer(
+            identity: $hostId,
+            trustStore: $hostTrust,
+            handler: static function (Frame $frame, string $remotePeerId) use ($streamServer, $peripheralServer): Frame {
+                $op = (string) ($frame->header['op'] ?? '');
+                if (str_starts_with($op, 'stream_')) {
+                    return $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                }
+                if (str_starts_with($op, 'peripheral_')) {
+                    return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                }
+
+                return new Frame(['ok' => false, 'error' => 'unsupported']);
+            },
+            loop: $loop,
+            datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer): void {
+                $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
+            },
+            enableStunResponder: false,
+        );
+        $udpAddr = $udpServer->listen('127.0.0.1:0');
+        [, $udpPort] = StunCodec::splitHostPort($udpAddr);
+        $hostEndpoint = "127.0.0.1:{$udpPort}";
+        $viewerState->savePeerEndpoint($hostId->peerId, $hostEndpoint);
+
+        $bridge = new ViewerWebBridge($viewerId, $viewerTrust, $viewerState, $loop, OsEnvironment::LinuxNative, sessionToken: 'e2e-token');
+        $info = $bridge->start(0);
+
+        $videoPayload = "\x00\x00\x00\x01\x67\x42\xC0\x1E\x00\x00\x00\x01\x68\xCE\x3C\x80\x00\x00\x00\x01\x65\x88\x84" . str_repeat("\xAB", 1400);
+        $connectedStatus = null;
+        $receivedBinary = null;
+        $disconnectedStatus = null;
+        $videoPushed = false;
+        $sentHid = false;
+        $disconnectSent = false;
+
+        $connector = new Connector([], $loop);
+        $loop->addTimer(4.0, static function () use ($loop): void {
+            $loop->stop();
+        });
+
+        $connector->connect("127.0.0.1:{$info['port']}")->then(function (ConnectionInterface $conn) use (
+            $info,
+            $loop,
+            $udpServer,
+            $videoPayload,
+            &$connectedStatus,
+            &$receivedBinary,
+            &$disconnectedStatus,
+            &$videoPushed,
+            &$sentHid,
+            &$disconnectSent,
+        ): void {
+            $rawBuf = '';
+            $upgraded = false;
+
+            $conn->on('data', function (string $chunk) use (
+                $conn,
+                $loop,
+                $udpServer,
+                $videoPayload,
+                &$rawBuf,
+                &$upgraded,
+                &$connectedStatus,
+                &$receivedBinary,
+                &$disconnectedStatus,
+                &$videoPushed,
+                &$sentHid,
+                &$disconnectSent,
+            ): void {
+                $rawBuf .= $chunk;
+                if (!$upgraded) {
+                    $hdrEnd = strpos($rawBuf, "\r\n\r\n");
+                    if ($hdrEnd === false) {
+                        return;
+                    }
+                    $hdr = substr($rawBuf, 0, $hdrEnd);
+                    self::assertStringStartsWith('HTTP/1.1 101 Switching Protocols', $hdr);
+                    $rawBuf = substr($rawBuf, $hdrEnd + 4);
+                    $upgraded = true;
+                    $conn->write(self::encodeMaskedWsClientFrame(json_encode(['type' => 'connect', 'target' => 'host-pc'], JSON_THROW_ON_ERROR)));
+                }
+
+                $frames = ViewerWebBridge::decodeWsFrames($rawBuf);
+                foreach ($frames as $frame) {
+                    if ($frame['opcode'] === 0x2) {
+                        $receivedBinary = $frame['payload'];
+                        if (!$sentHid) {
+                            $sentHid = true;
+                            foreach ([
+                                ['type' => 'mouse_rel', 'dx' => 15, 'dy' => -8],
+                                ['type' => 'mouse_abs', 'x' => 32000, 'y' => 16000],
+                                ['type' => 'mouse_btn', 'code' => 0, 'pressed' => true],
+                                ['type' => 'mouse_btn', 'code' => 0, 'pressed' => false],
+                                ['type' => 'key', 'code' => 0x04, 'pressed' => true],
+                                ['type' => 'key', 'code' => 0x04, 'pressed' => false],
+                                ['type' => 'key', 'code' => 0x05, 'pressed' => true],
+                                ['type' => 'android_nav', 'action' => 'back'],
+                            ] as $msg) {
+                                $conn->write(self::encodeMaskedWsClientFrame(json_encode($msg, JSON_THROW_ON_ERROR)));
+                            }
+                            $loop->addTimer(0.15, static function () use ($conn, &$disconnectSent): void {
+                                $disconnectSent = true;
+                                $conn->write(self::encodeMaskedWsClientFrame(json_encode(['type' => 'disconnect'], JSON_THROW_ON_ERROR)));
+                            });
+                        }
+                        continue;
+                    }
+                    if ($frame['opcode'] === 0x1) {
+                        $msg = json_decode($frame['payload'], true);
+                        if (!is_array($msg) || ($msg['type'] ?? '') !== 'status') {
+                            continue;
+                        }
+                        if (($msg['connected'] ?? false) === true && !$videoPushed) {
+                            $connectedStatus = $msg;
+                            $videoPushed = true;
+                            $loop->addTimer(0.05, static function () use ($udpServer, $videoPayload): void {
+                                $tokens = $udpServer->activeSessionTokens();
+                                $encoded = new EncodedFrame(MediaTrack::Video, 1, 1000, true, 'h264', $videoPayload, 1280, 720);
+                                foreach (MediaPacketCodec::fragment($encoded, 1170) as $frag) {
+                                    foreach ($tokens as $tok) {
+                                        $udpServer->sendDatagram($tok, $frag);
+                                    }
+                                }
+                            });
+                        } elseif ($disconnectSent && ($msg['connected'] ?? true) === false) {
+                            $disconnectedStatus = $msg;
+                            $loop->stop();
+                        }
+                    }
+                }
+            });
+
+            $conn->write(
+                "GET /ws?token=e2e-token HTTP/1.1\r\n"
+                . "Host: 127.0.0.1:{$info['port']}\r\n"
+                . "Origin: http://127.0.0.1:{$info['port']}\r\n"
+                . "Upgrade: websocket\r\n"
+                . "Connection: Upgrade\r\n"
+                . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                . "Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+        });
+
+        $loop->run();
+        $bridge->close();
+        $udpServer->close();
+        $this->removeDir($stateDir);
+
+        self::assertIsArray($connectedStatus);
+        self::assertTrue($connectedStatus['connected']);
+        self::assertSame('virtual-memory', $connectedStatus['hid_driver']);
+        self::assertIsString($receivedBinary);
+        self::assertSame(1, ord($receivedBinary[0]));
+        self::assertSame(1, ord($receivedBinary[1]));
+        self::assertSame($videoPayload, substr($receivedBinary, 18));
+
+        $events = $injector->injectedEvents();
+        $kinds = array_map(static fn ($e): InputEventKind => $e->kind, $events);
+        self::assertContains(InputEventKind::PointerMoveRel, $kinds);
+        self::assertContains(InputEventKind::PointerMoveAbs, $kinds);
+        self::assertContains(InputEventKind::PointerButton, $kinds);
+        self::assertContains(InputEventKind::KeyDown, $kinds);
+        self::assertContains(InputEventKind::KeyUp, $kinds);
+        $releasedHeldKey = array_filter(
+            $events,
+            static fn ($e): bool => $e->kind === InputEventKind::KeyUp && $e->code === 0x05 && !$e->pressed
+        );
+        self::assertNotEmpty($releasedHeldKey, 'Expected held key 0x05 to be released on disconnect.');
+        $backDown = array_filter(
+            $events,
+            static fn ($e): bool => $e->kind === InputEventKind::KeyDown && $e->code === 0x29 && $e->pressed
+        );
+        self::assertNotEmpty($backDown, 'Expected android_nav back to emit KeyDown 0x29.');
+        self::assertIsArray($disconnectedStatus);
+        self::assertFalse($disconnectedStatus['connected']);
+    }
+
+    private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
+    {
+        $mask = "\x12\x34\x56\x78";
+        $len = strlen($payload);
+        $hdr = chr(0x80 | ($opcode & 0x0F));
+        if ($len <= 125) {
+            $hdr .= chr(0x80 | $len);
+        } else {
+            $hdr .= chr(0x80 | 126) . pack('n', $len);
+        }
+        $masked = $payload;
+        for ($i = 0; $i < $len; $i++) {
+            $masked[$i] = $masked[$i] ^ $mask[$i & 3];
+        }
+
+        return $hdr . $mask . $masked;
+    }
+
+    private function removeDir(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $items = scandir($dir);
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $p = $dir . DIRECTORY_SEPARATOR . $item;
+                if (is_dir($p)) {
+                    $this->removeDir($p);
+                } else {
+                    @unlink($p);
+                }
+            }
+        }
+        @rmdir($dir);
+    }
+}
