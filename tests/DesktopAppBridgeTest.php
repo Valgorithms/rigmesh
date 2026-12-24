@@ -244,7 +244,7 @@ final class DesktopAppBridgeTest extends TestCase
         $desktop = new DesktopAppBridge($localId, $localTrust, $localState, $viewer, $loop, '0.17.0', 'test-pc', OsEnvironment::LinuxNative, $callbacks, 'desk-token');
         $info = $desktop->start(0);
 
-        $connector = new Connector([], $loop);
+        $connector = new Connector(['dns' => false], $loop);
         $httpResponses = [];
         $fetch = static function (string $rawReq) use ($connector, $info) {
             return $connector->connect("127.0.0.1:{$info['port']}")->then(static function (ConnectionInterface $conn) use ($rawReq) {
@@ -419,62 +419,63 @@ final class DesktopAppBridgeTest extends TestCase
     {
         $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-cli-desk-' . bin2hex(random_bytes(4));
         mkdir($stateDir, 0700, true);
+        $stderrFile = $stateDir . DIRECTORY_SEPARATOR . 'stderr.log';
         $bin = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
         $pipes = [];
-        $proc = proc_open(
-            [PHP_BINARY, $bin, '--state-dir', $stateDir, 'desktop', '--no-host', '--ui-port', '0', '--no-auto-update'],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes,
-            dirname(__DIR__),
-        );
-        self::assertIsResource($proc);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-
-        $stdout = '';
-        $stderr = '';
+        $proc = null;
         $ready = null;
-        $deadline = microtime(true) + 5.0;
-        while (microtime(true) < $deadline) {
-            $stdout .= (string) stream_get_contents($pipes[1]);
-            $stderr .= (string) stream_get_contents($pipes[2]);
-            foreach (preg_split('/\r?\n/', $stdout) ?: [] as $line) {
+        $stderr = '';
+
+        try {
+            $proc = proc_open(
+                [PHP_BINARY, $bin, '--state-dir', $stateDir, 'desktop', '--no-host', '--ui-port', '0', '--no-auto-update'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', $stderrFile, 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+
+            while (($line = fgets($pipes[1])) !== false) {
                 if (str_contains($line, 'rigmesh.desktop.ready.v1')) {
-                    $ready = json_decode($line, true);
-                    break 2;
+                    $ready = json_decode(trim($line), true);
+                    break;
                 }
             }
-            $status = proc_get_status($proc);
-            if (!$status['running']) {
-                break;
+
+            self::assertIsArray($ready, 'Expected rigmesh.desktop.ready.v1 JSON.');
+            $port = (int) ($ready['port'] ?? 0);
+            $token = (string) ($ready['token'] ?? '');
+            self::assertGreaterThan(0, $port);
+            self::assertNotSame('', $token);
+
+            $pingRaw = @file_get_contents("http://127.0.0.1:{$port}/api/ping?token=" . rawurlencode($token));
+            self::assertIsString($pingRaw);
+            $ping = json_decode($pingRaw, true);
+            self::assertIsArray($ping);
+            self::assertTrue($ping['ok'] ?? false);
+            self::assertSame('rigmesh.desktop.ping.v1', $ping['schema'] ?? null);
+
+            $sessionFile = $stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json';
+            self::assertFileExists($sessionFile);
+
+            proc_terminate($proc);
+            @fclose($pipes[1]);
+            proc_close($proc);
+            $proc = null;
+            $stderr = is_file($stderrFile) ? (string) file_get_contents($stderrFile) : '';
+        } finally {
+            if (is_resource($proc)) {
+                @proc_terminate($proc);
+                if (isset($pipes[1]) && is_resource($pipes[1])) {
+                    @fclose($pipes[1]);
+                }
+                @proc_close($proc);
             }
-            usleep(50_000);
+            $this->removeDir($stateDir);
         }
-
-        self::assertIsArray($ready, "Expected rigmesh.desktop.ready.v1. stdout={$stdout} stderr={$stderr}");
-        $port = (int) ($ready['port'] ?? 0);
-        $token = (string) ($ready['token'] ?? '');
-        self::assertGreaterThan(0, $port);
-        self::assertNotSame('', $token);
-
-        $pingRaw = @file_get_contents("http://127.0.0.1:{$port}/api/ping?token=" . rawurlencode($token));
-        self::assertIsString($pingRaw);
-        $ping = json_decode($pingRaw, true);
-        self::assertIsArray($ping);
-        self::assertTrue($ping['ok'] ?? false);
-        self::assertSame('rigmesh.desktop.ping.v1', $ping['schema'] ?? null);
-
-        $sessionFile = $stateDir . DIRECTORY_SEPARATOR . 'desktop-session.json';
-        self::assertFileExists($sessionFile);
-
-        proc_terminate($proc);
-        usleep(100_000);
-        $stderr .= (string) stream_get_contents($pipes[2]);
-        foreach ($pipes as $p) {
-            @fclose($p);
-        }
-        proc_close($proc);
-        $this->removeDir($stateDir);
 
         self::assertStringNotContainsString('Undefined variable', $stderr);
         self::assertStringNotContainsString('Fatal error', $stderr);
