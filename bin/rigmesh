@@ -23,6 +23,7 @@ use Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\LanPairingService;
+use Valgorithms\Rigmesh\LiveVideoStreamer;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Peripherals\Driver\NativeBridgeInjector;
 use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
@@ -43,7 +44,12 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Storage\JailedFilesystemStore;
 use Valgorithms\Rigmesh\Storage\ShareConfig;
+use Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe;
 use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
+use Valgorithms\Rigmesh\Stream\Packet\MediaPacketCodec;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
@@ -560,7 +566,18 @@ if ($cmd === 'pair-lan') {
 }
 
 if ($cmd === 'serve') {
-    $opts = parseCliArgs($cmdArgs, ['listen', 'label', 'pair-ttl', 'discovery-port']);
+    $opts = parseCliArgs($cmdArgs, [
+        'listen',
+        'label',
+        'pair-ttl',
+        'discovery-port',
+        'capture-source',
+        'stream-encoder',
+        'stream-fps',
+        'stream-bitrate',
+        'stream-width',
+        'stream-height',
+    ]);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
     $verifyEncoders = isset($opts['flags']['verify-encoders']);
@@ -570,6 +587,12 @@ if ($cmd === 'serve') {
     $openPair = isset($opts['flags']['pair']);
     $pairTtl = max(15, (int) ($opts['values']['pair-ttl'] ?? LanPairingService::DEFAULT_WINDOW_SECONDS));
     $discoveryPortOpt = isset($opts['values']['discovery-port']) ? (int) $opts['values']['discovery-port'] : null;
+    $captureSourceArg = strtolower(trim($opts['values']['capture-source'] ?? 'auto'));
+    $requestedEncoder = strtolower(trim($opts['values']['stream-encoder'] ?? 'auto'));
+    $streamFps = max(5, min(120, (int) ($opts['values']['stream-fps'] ?? 30)));
+    $streamBitrate = max(500, min(25_000, (int) ($opts['values']['stream-bitrate'] ?? 4_000)));
+    $streamWidth = max(160, (int) ($opts['values']['stream-width'] ?? 1280));
+    $streamHeight = max(120, (int) ($opts['values']['stream-height'] ?? 720));
 
     if ($verifyEncoders) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -583,6 +606,14 @@ if ($cmd === 'serve') {
         $verifiedFeatures = $verified;
         $state->saveVerifiedFeatures($verifiedFeatures);
     }
+
+    if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
+        $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+        $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+    } else {
+        $captureSource = $captureSourceArg;
+    }
+    $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
 
     $hidBin = findHidBridgeBinary($root);
     if ($hidBin !== null) {
@@ -636,9 +667,60 @@ if ($cmd === 'serve') {
     $loop = Loop::get();
     /** @var LanPairingService|null $lanPairing */
     $lanPairing = null;
-    $loop->addPeriodicTimer(1.0, static function () use ($state, $trustStore, &$lanPairing): void {
+    /** @var UdpTransportServer|null $udpServer */
+    $udpServer = null;
+    /** @var array<string, array{peer_id: string, last_seen_unix: int}> $activeStreamSessions */
+    $activeStreamSessions = [];
+    /** @var LiveVideoStreamer|null $liveVideoStreamer */
+    $liveVideoStreamer = null;
+
+    if ($captureSource !== 'synthetic') {
+        $liveVideoStreamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: $osEnv,
+            encoder: $streamEncoderName,
+            captureSource: $captureSource,
+            onFrame: static function (EncodedFrame $frame) use (&$udpServer, $servePolicy, &$activeStreamSessions, &$liveVideoStreamer): void {
+                if ($udpServer === null || $servePolicy->isEmergencyStopped() || $activeStreamSessions === []) {
+                    $liveVideoStreamer?->stop();
+
+                    return;
+                }
+                $tokens = $udpServer->activeSessionTokens();
+                if ($tokens === []) {
+                    return;
+                }
+                $fragments = MediaPacketCodec::fragment($frame, 1170);
+                foreach ($tokens as $token) {
+                    foreach ($fragments as $frag) {
+                        $udpServer->sendDatagram($token, $frag);
+                    }
+                }
+            },
+        );
+    }
+
+    $loop->addPeriodicTimer(1.0, static function () use ($state, $trustStore, $servePolicy, &$lanPairing, &$activeStreamSessions, &$liveVideoStreamer): void {
         $state->syncTrustStoreInto($trustStore);
         $lanPairing?->syncPairingWindowFromDisk();
+
+        if ($activeStreamSessions !== []) {
+            $now = time();
+            foreach ($activeStreamSessions as $sid => $meta) {
+                $peer = $trustStore->get($meta['peer_id']);
+                $invalid = $servePolicy->isEmergencyStopped()
+                    || $peer === null
+                    || $peer->revoked
+                    || $peer->isExpired($now)
+                    || ($now - $meta['last_seen_unix']) > 30;
+                if ($invalid) {
+                    unset($activeStreamSessions[$sid]);
+                }
+            }
+            if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
+                $liveVideoStreamer->stop();
+            }
+        }
     });
 
     $rpcHandler = static function (Frame $frame, string $remotePeerId) use ($osEnv, $identity, $label, $pool): Frame {
@@ -696,17 +778,24 @@ if ($cmd === 'serve') {
         }
     }
 
-    $udpServer = null;
     $udpAddr = null;
     if (!$noUdp) {
         $matcher = new CapabilityMatcher();
         $udpHandler = static function (Frame $frame, string $remotePeerId) use (
             $trustStore,
+            $servePolicy,
             $streamServer,
             $peripheralServer,
             $serveNode,
             $rpcHandler,
             $matcher,
+            $captureSource,
+            $streamWidth,
+            $streamHeight,
+            $streamFps,
+            $streamBitrate,
+            &$activeStreamSessions,
+            &$liveVideoStreamer,
         ): Frame|\React\Promise\PromiseInterface {
             $peer = $trustStore->get($remotePeerId);
             if ($peer === null || $peer->revoked || $peer->isExpired()) {
@@ -714,7 +803,57 @@ if ($cmd === 'serve') {
             }
             $op = (string) ($frame->header['op'] ?? '');
             if (str_starts_with($op, 'stream_')) {
-                return $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                if ($op === 'stream_open' && $captureSource !== 'synthetic') {
+                    $reqProf = is_array($frame->header['profile'] ?? null) ? $frame->header['profile'] : [];
+                    $effWidth = max(160, (int) ($reqProf['width'] ?? $streamWidth));
+                    $effHeight = max(120, (int) ($reqProf['height'] ?? $streamHeight));
+                    $effFps = isset($reqProf['fps']) ? max(5, min($streamFps, (int) $reqProf['fps'])) : $streamFps;
+                    $effBitrate = min($servePolicy->maxWanBitrateKbps, max(500, (int) ($reqProf['bitrate_kbps'] ?? $streamBitrate)));
+                    $effectiveProfile = new StreamProfile(
+                        width: $effWidth,
+                        height: $effHeight,
+                        fps: $effFps,
+                        bitrateKbps: $effBitrate,
+                        videoCodec: VideoCodec::H264,
+                    );
+                    $adjustedHeader = $frame->header;
+                    $adjustedHeader['profile'] = $effectiveProfile->toArray();
+                    $reply = $streamServer->handleFrame(new Frame($adjustedHeader, $frame->payload), $remotePeerId, NetworkScope::WanDirect);
+                    if (($reply->header['ok'] ?? false) === true) {
+                        $sid = (string) ($reply->header['session']['session_id'] ?? '');
+                        if ($sid !== '') {
+                            $activeStreamSessions[$sid] = ['peer_id' => $remotePeerId, 'last_seen_unix' => time()];
+                        }
+                        if ($liveVideoStreamer !== null && !$liveVideoStreamer->isRunning()) {
+                            $liveVideoStreamer->start($effectiveProfile);
+                        }
+                    }
+
+                    return $reply;
+                }
+
+                $reply = $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                if ($op === 'stream_feedback' && is_array($frame->header['feedback'] ?? null)) {
+                    $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
+                    if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                        $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                    }
+                } elseif ($op === 'stream_request_idr') {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                        $activeStreamSessions[$sid]['last_seen_unix'] = time();
+                    }
+                } elseif ($op === 'stream_close') {
+                    $sid = (string) ($frame->header['session_id'] ?? '');
+                    if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
+                        unset($activeStreamSessions[$sid]);
+                    }
+                    if ($activeStreamSessions === [] && $liveVideoStreamer !== null && $liveVideoStreamer->isRunning()) {
+                        $liveVideoStreamer->stop();
+                    }
+                }
+
+                return $reply;
             }
             if (str_starts_with($op, 'peripheral_')) {
                 return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
@@ -761,7 +900,8 @@ if ($cmd === 'serve') {
         $udpAddr = $udpServer->listen($udpListen);
     }
 
-    $serveNode->signals->onShutdown(static function () use (&$udpServer, &$discoverySocket, $loop): void {
+    $serveNode->signals->onShutdown(static function () use (&$liveVideoStreamer, &$udpServer, &$discoverySocket, $loop): void {
+        $liveVideoStreamer?->stop();
         $discoverySocket?->close();
         $discoverySocket = null;
         $udpServer?->close();
@@ -781,6 +921,7 @@ if ($cmd === 'serve') {
         'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),
         'verified_features' => $verifiedFeatures,
         'hid_mode' => $hidMode,
+        'stream_video_mode' => $captureSource === 'synthetic' ? 'synthetic' : "live-ffmpeg:{$streamEncoderName}:{$captureSource}",
     ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
     fflush(STDOUT);
     $loop->run();

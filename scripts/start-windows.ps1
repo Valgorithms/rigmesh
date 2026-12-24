@@ -5,7 +5,11 @@ param(
     [switch]$Pair,
     [switch]$VerifyEncoders,
     [switch]$LiveHid,
-    [switch]$SkipFirewall
+    [switch]$SkipFirewall,
+    [switch]$KeepExisting,
+    [string]$CaptureSource = 'auto',
+    [int]$StreamFps = 30,
+    [int]$StreamBitrate = 4000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,6 +62,20 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $phpExe = Resolve-Php86
 $effectiveLabel = if ($Label -and $Label.Trim() -ne '') { $Label.Trim() } else { $env:COMPUTERNAME }
 
+if (-not $KeepExisting) {
+    try {
+        $existingServes = Get-CimInstance Win32_Process -Filter "Name='php.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            $_.CommandLine -and ($_.CommandLine -match 'rigmesh') -and ($_.CommandLine -match '\bserve\b')
+        }
+        foreach ($proc in $existingServes) {
+            Write-Host "Stopping existing rigmesh serve process (PID $($proc.ProcessId))..."
+            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Host "Note: could not inspect existing rigmesh serve processes: $($_.Exception.Message)"
+    }
+}
+
 if (-not $SkipFirewall) {
     $meshPort = 45120
     if ($Listen -match ':(\d+)$') {
@@ -87,7 +105,10 @@ $cliArgs = @(
     'serve',
     '--listen', $Listen,
     '--discovery-port', "$DiscoveryPort",
-    '--label', $effectiveLabel
+    '--label', $effectiveLabel,
+    '--capture-source', $CaptureSource,
+    '--stream-fps', "$StreamFps",
+    '--stream-bitrate', "$StreamBitrate"
 )
 if ($Pair) {
     $cliArgs += '--pair'
