@@ -1,0 +1,75 @@
+{
+  "schema": "rigmesh.bench.ml_worker.v1",
+  "provenance": "measured",
+  "os_env": "windows",
+  "python_version": "3.13.1",
+  "openvino_version": "2026.5.1-23908-ab249a03430-releases/2026/5.1",
+  "workload": "synthetic_mlp_dim512_2layer",
+  "iterations": 25,
+  "unavailable_subsystems": [],
+  "devices": [
+    {
+      "id": "CPU.py",
+      "kind": "cpu",
+      "name": "Python CPU baseline (AMD64, 32 logical cores)",
+      "backend": "python-stdlib",
+      "provenance": "measured",
+      "os_env": "windows",
+      "cold_start_ms": 0.0,
+      "latency": {
+        "count": 20,
+        "mean_ms": 1.456,
+        "p50_ms": 1.454,
+        "p95_ms": 1.5,
+        "p99_ms": 1.5,
+        "jitter_ms": 0.046
+      },
+      "accuracy_vs_cpu": {
+        "passed": true,
+        "max_abs_error": 0.0
+      }
+    },
+    {
+      "id": "CPU",
+      "kind": "cpu",
+      "name": "13th Gen Intel(R) Core(TM) i9-13900KF",
+      "backend": "openvino",
+      "provenance": "measured",
+      "os_env": "windows",
+      "cold_start_ms": 19.49,
+      "latency": {
+        "count": 25,
+        "mean_ms": 0.054,
+        "p50_ms": 0.051,
+        "p95_ms": 0.063,
+        "p99_ms": 0.072,
+        "jitter_ms": 0.012
+      },
+      "accuracy_vs_cpu": {
+        "passed": true,
+        "max_abs_error": 0.0
+      }
+    },
+    {
+      "id": "GPU",
+      "kind": "dgpu",
+      "name": "NVIDIA GeForce RTX 3080 Ti (dGPU)",
+      "backend": "openvino",
+      "provenance": "measured",
+      "os_env": "windows",
+      "cold_start_ms": 448.54,
+      "latency": {
+        "count": 25,
+        "mean_ms": 0.133,
+        "p50_ms": 0.129,
+        "p95_ms": 0.14,
+        "p99_ms": 0.172,
+        "jitter_ms": 0.011
+      },
+      "accuracy_vs_cpu": {
+        "passed": true,
+        "max_abs_error": 1e-06
+      }
+    }
+  ]
+}

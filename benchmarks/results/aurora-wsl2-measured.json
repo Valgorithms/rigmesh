@@ -1,0 +1,37 @@
+{
+  "schema": "rigmesh.bench.ml_worker.v1",
+  "provenance": "measured",
+  "os_env": "wsl2",
+  "python_version": "3.12.3",
+  "openvino_version": null,
+  "workload": "synthetic_mlp_dim512_2layer",
+  "iterations": 25,
+  "unavailable_subsystems": [
+    "npu (/dev/accel absent in WSL2)",
+    "wifi (/sys/class/ieee80211 absent in WSL2)",
+    "bluetooth (/sys/class/bluetooth absent in WSL2)"
+  ],
+  "devices": [
+    {
+      "id": "CPU.py",
+      "kind": "cpu",
+      "name": "Python CPU baseline (x86_64, 32 logical cores)",
+      "backend": "python-stdlib",
+      "provenance": "measured",
+      "os_env": "wsl2",
+      "cold_start_ms": 0.0,
+      "latency": {
+        "count": 20,
+        "mean_ms": 1.187,
+        "p50_ms": 1.122,
+        "p95_ms": 1.561,
+        "p99_ms": 1.561,
+        "jitter_ms": 0.438
+      },
+      "accuracy_vs_cpu": {
+        "passed": true,
+        "max_abs_error": 0.0
+      }
+    }
+  ]
+}

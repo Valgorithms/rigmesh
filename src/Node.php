@@ -9,6 +9,10 @@ use Monolog\Logger;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\Promise\PromiseInterface;
+use React\Socket\ConnectionInterface;
+use React\Socket\SocketServer;
+use RuntimeException;
+use Throwable;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\CommandRouter;
 use Valgorithms\Rigmesh\Discord\DiscordLogSink;
@@ -17,15 +21,31 @@ use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\Placement\CandidateMetrics;
+use Valgorithms\Rigmesh\Placement\MigrationPlanner;
+use Valgorithms\Rigmesh\Placement\PlacementEngine;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
+use Valgorithms\Rigmesh\Protocol\Dto\PlacementVerdict;
+use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
+use Valgorithms\Rigmesh\Transport\TcpTransportServer;
+use Valgorithms\Rigmesh\Transport\TransportInterface;
 
 use function React\Promise\resolve;
 
 /**
- * Top-level local-first rigmesh Node facade composing protocol, env, hardware, and DiscordPHP management
- * on a single shared ReactPHP EventLoop. Nothing is exposed to the network by default.
+ * Top-level local-first rigmesh Node composing all modular components on a single shared ReactPHP EventLoop.
+ * Nothing is exposed to the network by default (SharePolicy::localOnly()).
  */
 final class Node
 {
@@ -33,7 +53,18 @@ final class Node
     public readonly OsEnvironment $osEnv;
     public readonly Logger $logger;
     public readonly CommandRouter $commands;
+    public readonly DeviceIdentity $identity;
+    public readonly TrustStore $trustStore;
+    public readonly SharePolicy $policy;
+    public readonly PlacementEngine $placement;
+    public readonly MigrationPlanner $migration;
+    public readonly SignalController $signals;
+
     private bool $stopped = false;
+    private ?TcpTransportServer $networkServer = null;
+    private ?SocketServer $ipcServer = null;
+    /** @var array<string, PlacementVerdict> */
+    private array $lastVerdicts = [];
 
     public function __construct(
         private readonly EnvDoctor $doctor,
@@ -44,11 +75,26 @@ final class Node
         ?LoopInterface $loop = null,
         ?OsEnvironment $osEnv = null,
         private readonly Provenance $provenance = Provenance::Measured,
+        ?DeviceIdentity $identity = null,
+        ?TrustStore $trustStore = null,
+        ?SharePolicy $policy = null,
+        ?PlacementEngine $placement = null,
+        ?MigrationPlanner $migration = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
-        $this->logger = new Logger('rigmesh');
+        $this->identity = $identity ?? DeviceIdentity::generate();
+        $this->trustStore = $trustStore ?? new TrustStore();
+        $this->policy = $policy ?? SharePolicy::localOnly();
+        $this->placement = $placement ?? new PlacementEngine();
+        $this->migration = $migration ?? new MigrationPlanner();
+        $this->signals = new SignalController();
+        $this->signals->onShutdown(function (string $reason): void {
+            $this->logger->info("Shutdown triggered ({$reason}).");
+            $this->stop();
+        });
 
+        $this->logger = new Logger('rigmesh');
         if ($logPublisher !== null && $logChannelId !== null && $logChannelId !== '') {
             $this->logger->pushHandler(new DiscordLogSink($logPublisher, $logChannelId, Level::Info));
         }
@@ -67,12 +113,210 @@ final class Node
             gate: new AuthorizationGate(),
             loop: $loop,
             osEnv: $osEnv,
+            policy: SharePolicy::localOnly(),
         );
     }
 
     public function isStopped(): bool
     {
         return $this->stopped;
+    }
+
+    public function isNetworkListening(): bool
+    {
+        return $this->networkServer !== null && $this->networkServer->address() !== null;
+    }
+
+    /**
+     * Start the encrypted peer TCP listener ONLY when SharePolicy explicitly enables networking.
+     *
+     * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $workloadHandler
+     */
+    public function startNetworkListener(callable $workloadHandler, string $uri = '127.0.0.1:0'): string
+    {
+        if (!$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start network listener: SharePolicy disables network sharing.');
+        }
+
+        $guarded = function (Frame $frame, string $remotePeerId) use ($workloadHandler): Frame|PromiseInterface {
+            $peer = $this->trustStore->get($remotePeerId);
+            if ($peer === null) {
+                return new Frame(['error' => 'untrusted peer']);
+            }
+            $decision = $this->policy->authorize($peer, CapabilityScope::Compute, [
+                'workload_id' => (string) ($frame->header['workload_id'] ?? ''),
+            ]);
+            if (!$decision->allowed) {
+                return new Frame(['error' => $decision->reason]);
+            }
+
+            return $workloadHandler($frame, $remotePeerId);
+        };
+
+        $server = new TcpTransportServer($this->identity, $this->trustStore, $guarded, $this->loop);
+        $addr = $server->listen($uri);
+        $this->networkServer = $server;
+
+        return $addr;
+    }
+
+    /**
+     * Start the local RM01 loopback IPC server (127.0.0.1 only) for non-PHP consumers (e.g., stream-avatar Python client).
+     *
+     * @param (callable(string, string): string)|null $runHandler receives ($workloadId, $payload) and returns result bytes
+     */
+    public function startLocalIpcServer(string $authToken, string $uri = '127.0.0.1:0', ?callable $runHandler = null): string
+    {
+        if ($authToken === '') {
+            throw new RuntimeException('Local IPC auth token must not be empty.');
+        }
+
+        $codec = new FrameCodec();
+        $server = new SocketServer($uri, [], $this->loop);
+        $server->on('connection', function (ConnectionInterface $conn) use ($codec, $authToken, $runHandler): void {
+            $buffer = '';
+            $conn->on('data', function (string $chunk) use ($conn, &$buffer, $codec, $authToken, $runHandler): void {
+                $buffer .= $chunk;
+                try {
+                    $frames = $codec->drain($buffer);
+                } catch (Throwable) {
+                    $conn->close();
+
+                    return;
+                }
+                if ($frames === []) {
+                    return;
+                }
+                $req = $frames[0];
+                $provided = (string) ($req->header['token'] ?? '');
+                if (!hash_equals($authToken, $provided)) {
+                    $conn->end($codec->encode(new Frame(['error' => 'unauthorized'])));
+
+                    return;
+                }
+
+                $op = (string) ($req->header['op'] ?? '');
+                if ($op === 'status') {
+                    $this->status()->then(static function (array $s) use ($conn, $codec): void {
+                        $conn->end($codec->encode(new Frame(['ok' => true, ...$s])));
+                    });
+                } elseif ($op === 'inventory') {
+                    $this->inventory()->then(static function (array $inv) use ($conn, $codec): void {
+                        $conn->end($codec->encode(new Frame(['ok' => true, ...$inv])));
+                    });
+                } elseif ($op === 'doctor') {
+                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->doctorReport()])));
+                } elseif ($op === 'explain') {
+                    $wid = (string) ($req->header['workload_id'] ?? '');
+                    $v = $this->explain($wid);
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'verdict' => $v?->toArray()])));
+                } elseif ($op === 'run') {
+                    $wid = (string) ($req->header['workload_id'] ?? '');
+                    if ($runHandler === null) {
+                        $conn->end($codec->encode(new Frame(['error' => 'no run handler configured'])));
+
+                        return;
+                    }
+                    try {
+                        $out = $runHandler($wid, $req->payload);
+                        $conn->end($codec->encode(new Frame(['ok' => true, 'executed_on' => 'rigmesh'], $out)));
+                    } catch (Throwable $e) {
+                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                    }
+                } elseif ($op === 'shutdown') {
+                    $this->stop();
+                    $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
+                } else {
+                    $conn->end($codec->encode(new Frame(['error' => "unknown op: {$op}"])));
+                }
+            });
+        });
+
+        $this->ipcServer = $server;
+
+        return (string) $server->getAddress();
+    }
+
+    /**
+     * Evaluate placement and run a workload remotely ONLY when verdict is `benefits`,
+     * automatically falling back to `$localRunner` on unknown verdict, error, timeout, or disconnect.
+     *
+     * @param callable(string): string $localRunner
+     * @return PromiseInterface<array{result: string, executed_on: string, verdict: array<string, mixed>}>
+     */
+    public function runWorkload(
+        WorkloadSpec $spec,
+        string $payload,
+        callable $localRunner,
+        ?TransportInterface $remoteTransport = null,
+        ?CandidateMetrics $localBaseline = null,
+        ?CandidateMetrics $remoteBaseline = null,
+    ): PromiseInterface {
+        if ($remoteTransport === null || $localBaseline === null || $remoteBaseline === null) {
+            $verdict = new PlacementVerdict(
+                verdict: VerdictKind::Unknown,
+                reason: 'No remote baseline/transport provided; staying local.',
+                provenance: Provenance::Untested,
+            );
+            $this->lastVerdicts[$spec->id] = $verdict;
+
+            return resolve([
+                'result' => $localRunner($payload),
+                'executed_on' => 'local',
+                'verdict' => $verdict->toArray(),
+            ]);
+        }
+
+        $verdict = $this->placement->evaluate($spec, $localBaseline, $remoteBaseline);
+        $this->lastVerdicts[$spec->id] = $verdict;
+
+        if ($verdict->stayLocal || $verdict->verdict !== VerdictKind::Benefits) {
+            return resolve([
+                'result' => $localRunner($payload),
+                'executed_on' => 'local',
+                'verdict' => $verdict->toArray(),
+            ]);
+        }
+
+        return $remoteTransport->sendFrame(new Frame(['op' => 'run', 'workload_id' => $spec->id], $payload))->then(
+            static fn (Frame $reply): array => [
+                'result' => $reply->payload,
+                'executed_on' => 'remote',
+                'verdict' => $verdict->toArray(),
+            ],
+            function (Throwable $e) use ($localRunner, $payload, $verdict): array {
+                $this->migration->recordFailure(disconnected: true, nowSeconds: microtime(true));
+                $this->logger->warning('Remote workload failed; fell back locally.', [
+                    'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ]);
+
+                return [
+                    'result' => $localRunner($payload),
+                    'executed_on' => 'local-fallback',
+                    'verdict' => $verdict->toArray(),
+                ];
+            }
+        );
+    }
+
+    public function explain(string $workloadId): ?PlacementVerdict
+    {
+        return $this->lastVerdicts[$workloadId] ?? null;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function policySummary(): array
+    {
+        return [
+            'network_enabled' => $this->policy->networkEnabled,
+            'emergency_stopped' => $this->policy->isEmergencyStopped(),
+            'max_duty_cycle_percent' => $this->policy->maxDutyCyclePercent,
+            'allow_on_battery' => $this->policy->allowOnBattery,
+            'min_battery_percent' => $this->policy->minBatteryPercent,
+            'enabled_scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $this->policy->enabledScopes),
+        ];
     }
 
     /**
@@ -82,9 +326,10 @@ final class Node
     {
         return resolve([
             'schema' => 'rigmesh.node.status.v1',
+            'peer_id' => $this->identity->peerId,
             'os_env' => $this->osEnv->value,
             'provenance' => $this->provenance->value,
-            'network_exposed' => false,
+            'network_exposed' => $this->isNetworkListening(),
             'stopped' => $this->stopped,
             'php_version' => PHP_VERSION,
         ]);
@@ -108,7 +353,19 @@ final class Node
 
     public function stop(): void
     {
+        if ($this->stopped) {
+            return;
+        }
         $this->stopped = true;
+        $this->policy->triggerEmergencyStop();
+        if ($this->networkServer !== null) {
+            $this->networkServer->close();
+            $this->networkServer = null;
+        }
+        if ($this->ipcServer !== null) {
+            $this->ipcServer->close();
+            $this->ipcServer = null;
+        }
         $this->logger->info('Node graceful stop triggered.');
     }
 
@@ -117,6 +374,7 @@ final class Node
         $this->commands->registerHandler('node.status', fn (ControlAction $a): PromiseInterface => $this->status());
         $this->commands->registerHandler('node.inventory', fn (ControlAction $a): PromiseInterface => $this->inventory());
         $this->commands->registerHandler('node.doctor', fn (ControlAction $a): PromiseInterface => resolve($this->doctorReport()));
+        $this->commands->registerHandler('node.policy', fn (ControlAction $a): PromiseInterface => resolve($this->policySummary()));
         $this->commands->registerHandler('node.stop', function (ControlAction $a): PromiseInterface {
             $this->stop();
 
