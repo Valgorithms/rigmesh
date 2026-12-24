@@ -202,13 +202,15 @@
   let waitingForKeyframe = true;
   let lastDecodedCount = 0;
 
-  function showBanner(text) {
+  function showBanner(text, isWarning = false) {
     if (!text) {
       banner.classList.add('hidden');
       banner.textContent = '';
+      banner.style.borderColor = '';
     } else {
       banner.classList.remove('hidden');
       banner.textContent = text;
+      banner.style.borderColor = isWarning ? '#fbbf24' : '';
     }
   }
 
@@ -222,7 +224,11 @@
     inputMode = mode === 'touch' ? 'touch' : 'pc';
     modePcBtn.classList.toggle('active', inputMode === 'pc');
     modeTouchBtn.classList.toggle('active', inputMode === 'touch');
-    if (inputMode === 'touch' && document.pointerLockElement === canvas) {
+    const isTouch = inputMode === 'touch';
+    navBackBtn.style.display = isTouch ? '' : 'none';
+    navHomeBtn.style.display = isTouch ? '' : 'none';
+    navRecentsBtn.style.display = isTouch ? '' : 'none';
+    if (isTouch && document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
   }
@@ -431,10 +437,18 @@
       const hidLabel = st.hid_live ? `HID: ${st.hid_driver}` : `HID: ${st.hid_driver} (dry/observe)`;
       statsEl.innerHTML = `<span class="live">LIVE</span> ${st.width}x${st.height} • ${st.fps} fps • ${st.rtt_ms} ms • ${hidLabel} • drop=${st.dropped}`;
       if (lastDecodedCount === 0) {
-        const hint = inputMode === 'pc'
-          ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
-          : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.';
-        showBanner(hint);
+        if (st.video_warning) {
+          let warnText = st.video_warning;
+          if (!st.hid_live && st.hid_driver && String(st.hid_driver).includes('dry-run')) {
+            warnText += ' Also click OFF (Dry-Run) in that remote PC\'s bottom-left This PC Host panel to enable live mouse/keyboard.';
+          }
+          showBanner(warnText, true);
+        } else {
+          const hint = inputMode === 'pc'
+            ? 'Waiting for H.264 keyframe... Click video to lock mouse/keyboard (Esc to unlock).'
+            : 'Waiting for phone H.264 keyframe... Tap/drag directly to touch, right-click for Back.';
+          showBanner(hint, false);
+        }
       }
     }
     if (Array.isArray(st.peers)) {
@@ -624,6 +638,7 @@
     }
   });
 
+  setInputMode(inputMode);
   connectWs();
 })();
 </script>

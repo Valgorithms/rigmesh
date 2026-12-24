@@ -400,6 +400,89 @@ final class ViewerWebBridgeTest extends TestCase
         self::assertStringNotContainsString('PHP Warning', $stderr);
     }
 
+    public function testViewerWebBridgeSurfacesRemoteMissingFfmpegWarning(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-viewer-nofm-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        $loop = LoopFactory::create();
+
+        try {
+            $viewerState = new PersistentNodeState($stateDir);
+            $viewerId = $viewerState->loadOrCreateIdentity();
+            $hostId = DeviceIdentity::generate();
+
+            $allScopes = [
+                CapabilityScope::Observe,
+                CapabilityScope::Compute,
+                CapabilityScope::StreamView,
+                CapabilityScope::InputPointer,
+            ];
+            $hostTrust = new TrustStore();
+            $hostTrust->trust($viewerId->publicKey, 'viewer-pc', $allScopes);
+            $viewerTrust = new TrustStore();
+            $viewerTrust->trust($hostId->publicKey, 'remote-pc', $allScopes);
+            $viewerState->saveTrustStore($viewerTrust);
+
+            $policy = new SharePolicy(
+                networkEnabled: true,
+                enabledScopes: $allScopes,
+                wanEnabled: true,
+                allowGuestSharing: true,
+                maxConcurrentGuests: 2,
+                maxWanBitrateKbps: 12_000,
+            );
+            $streamServer = new StreamServer(new SyntheticCaptureEncoder(), $policy, $hostTrust, OsEnvironment::Windows);
+
+            $udpServer = new UdpTransportServer(
+                identity: $hostId,
+                trustStore: $hostTrust,
+                handler: static function (Frame $frame, string $remotePeerId) use ($streamServer): Frame {
+                    $op = (string) ($frame->header['op'] ?? '');
+                    if ($op === 'stream_status') {
+                        $reply = $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+
+                        return new Frame([
+                            ...$reply->header,
+                            'capture_source' => 'synthetic',
+                            'ffmpeg_available' => false,
+                            'stream_video_mode' => 'synthetic',
+                        ], $reply->payload);
+                    }
+                    if (str_starts_with($op, 'stream_')) {
+                        return $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                    }
+
+                    return new Frame(['ok' => false, 'error' => 'unsupported']);
+                },
+                loop: $loop,
+                enableStunResponder: false,
+            );
+            $udpAddr = $udpServer->listen('127.0.0.1:0');
+            [, $udpPort] = StunCodec::splitHostPort($udpAddr);
+            $viewerState->savePeerEndpoint($hostId->peerId, "127.0.0.1:{$udpPort}");
+
+            $bridge = new ViewerWebBridge($viewerId, $viewerTrust, $viewerState, $loop, OsEnvironment::LinuxNative);
+            $result = null;
+            $loop->addTimer(4.0, static function () use ($loop): void {
+                $loop->stop();
+            });
+            $bridge->connect('remote-pc')->then(static function (array $status) use (&$result, $loop): void {
+                $result = $status;
+                $loop->stop();
+            });
+            $loop->run();
+            $bridge->close();
+            $udpServer->close();
+
+            self::assertIsArray($result);
+            self::assertTrue($result['connected'] ?? false);
+            self::assertSame('synthetic', $result['video_mode'] ?? null);
+            self::assertStringContainsString('ffmpeg', strtolower((string) ($result['video_warning'] ?? '')));
+        } finally {
+            $this->removeDir($stateDir);
+        }
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";
