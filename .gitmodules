@@ -1,0 +1,32 @@
+[submodule "components/rigmesh-protocol"]
+	path = components/rigmesh-protocol
+	url = https://github.com/Valgorithms/rigmesh-protocol.git
+	branch = master
+[submodule "components/rigmesh-env"]
+	path = components/rigmesh-env
+	url = https://github.com/Valgorithms/rigmesh-env.git
+	branch = master
+[submodule "components/rigmesh-security"]
+	path = components/rigmesh-security
+	url = https://github.com/Valgorithms/rigmesh-security.git
+	branch = master
+[submodule "components/rigmesh-placement"]
+	path = components/rigmesh-placement
+	url = https://github.com/Valgorithms/rigmesh-placement.git
+	branch = master
+[submodule "components/rigmesh-hardware"]
+	path = components/rigmesh-hardware
+	url = https://github.com/Valgorithms/rigmesh-hardware.git
+	branch = master
+[submodule "components/rigmesh-transport"]
+	path = components/rigmesh-transport
+	url = https://github.com/Valgorithms/rigmesh-transport.git
+	branch = master
+[submodule "components/rigmesh-discord"]
+	path = components/rigmesh-discord
+	url = https://github.com/Valgorithms/rigmesh-discord.git
+	branch = master
+[submodule "components/rigmesh-bench"]
+	path = components/rigmesh-bench
+	url = https://github.com/Valgorithms/rigmesh-bench.git
+	branch = master

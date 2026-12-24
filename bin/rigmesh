@@ -1,0 +1,42 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use React\EventLoop\Loop;
+use Valgorithms\Rigmesh\Env\EnvDoctor;
+use Valgorithms\Rigmesh\Env\Toolchain\ComposerToolchainProvider;
+use Valgorithms\Rigmesh\Env\Toolchain\PhpToolchainProvider;
+use Valgorithms\Rigmesh\Env\Toolchain\ProcOpenCommandRunner;
+use Valgorithms\Rigmesh\Env\Toolchain\PythonToolchainProvider;
+use Valgorithms\Rigmesh\Node;
+
+$runner = new ProcOpenCommandRunner();
+$pythonCmd = PHP_OS_FAMILY === 'Windows' ? ['py', '-3', '--version'] : ['python3', '--version'];
+$doctor = new EnvDoctor([
+    new PhpToolchainProvider(),
+    new ComposerToolchainProvider($runner),
+    new PythonToolchainProvider($runner, $pythonCmd),
+]);
+
+$node = Node::localOnly($doctor);
+$cmd = $argv[1] ?? 'status';
+
+$promise = match ($cmd) {
+    'inventory' => $node->inventory(),
+    'doctor' => React\Promise\resolve($node->doctorReport()),
+    default => $node->status(),
+};
+
+$promise->then(static function (array $payload): void {
+    echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+});
+
+Loop::run();
