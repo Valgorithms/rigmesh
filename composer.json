@@ -163,6 +163,26 @@
                                                               "valgorithms/rigmesh-client-php":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-capture",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-capture":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-byond",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-byond":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -174,6 +194,8 @@
                     "react/socket":  "^1.16",
                     "valgorithms/rigmesh-audio":  "@dev",
                     "valgorithms/rigmesh-bench":  "@dev",
+                    "valgorithms/rigmesh-byond":  "@dev",
+                    "valgorithms/rigmesh-capture":  "@dev",
                     "valgorithms/rigmesh-client-php":  "@dev",
                     "valgorithms/rigmesh-discord":  "@dev",
                     "valgorithms/rigmesh-env":  "@dev",
