@@ -6,7 +6,7 @@ import struct
 import threading
 import unittest
 
-from rigmesh_client import MAGIC, RigmeshClient
+from rigmesh_client import Frame, IpcFrame, MAGIC, PREFIX_BYTES, RigmeshClient
 
 
 def _start_mock_server(expected_token: str) -> tuple[socket.socket, int, threading.Thread]:
@@ -518,6 +518,20 @@ class RigmeshClientTest(unittest.TestCase):
             self.assertTrue(c.audio_panic_mute()["master_muted"])
         finally:
             srv.close()
+
+    def test_shim_reexports_canonical_rigmesh_sdk(self) -> None:
+        from rigmesh_sdk import (
+            Frame as SdkFrame,
+            MAGIC as SdkMagic,
+            PREFIX_BYTES as SdkPrefixBytes,
+            RigmeshClient as SdkRigmeshClient,
+        )
+
+        self.assertIs(RigmeshClient, SdkRigmeshClient)
+        self.assertIs(Frame, SdkFrame)
+        self.assertIs(IpcFrame, SdkFrame)
+        self.assertEqual(MAGIC, SdkMagic)
+        self.assertEqual(PREFIX_BYTES, SdkPrefixBytes)
 
 
 if __name__ == "__main__":
