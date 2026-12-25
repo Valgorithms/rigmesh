@@ -43,6 +43,10 @@ use Valgorithms\Rigmesh\Jobs\TcpRemoteJobForwarder;
 use Valgorithms\Rigmesh\LanPairingService;
 use Valgorithms\Rigmesh\LiveVideoStreamer;
 use Valgorithms\Rigmesh\LocalRm01WorkerClient;
+use Valgorithms\Rigmesh\Network\NetworkServer;
+use Valgorithms\Rigmesh\Network\Vpn\NativeTunBridgeAdapter;
+use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
+use Valgorithms\Rigmesh\Network\Vpn\VpnPacketCodec;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Peripherals\Driver\NativeBridgeInjector;
 use Valgorithms\Rigmesh\Peripherals\Driver\VirtualInputInjector;
@@ -54,10 +58,13 @@ use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Enum\StorageShareMode;
+use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\SharePolicy;
@@ -331,6 +338,7 @@ foreach ([
     'rigmesh-ram',
     'rigmesh-peripherals',
     'rigmesh-stream',
+    'rigmesh-network',
 ] as $component) {
     $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
 }
@@ -3367,6 +3375,375 @@ if ($cmd === 'audio-selftest') {
         'checks' => $checks,
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
     exit($allOk ? 0 : 1);
+}
+
+if ($cmd === 'serve-network') {
+    $opts = parseCliArgs(
+        $cmdArgs,
+        valueOptions: [
+            'listen',
+            'tls-listen',
+            'profile',
+            'allow-proxy-ports',
+            'tun-bridge',
+            'max-streams',
+            'max-bitrate-kbps',
+            'status-interval',
+        ],
+        multiValueOptions: [
+            'grant-peer',
+            'allow-tunnel-port',
+            'allow-lan',
+        ],
+    );
+
+    if (isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] serve-network [options]\n");
+        fwrite(STDOUT, "Options:\n");
+        fwrite(STDOUT, "  --listen=<host:port|off>        Plaintext TCP listener (default: 0.0.0.0:45130)\n");
+        fwrite(STDOUT, "  --tls-listen=<host:port|off>    Outer TLS 1.3 listener (default: 0.0.0.0:45131)\n");
+        fwrite(STDOUT, "  --profile=<name>                Traffic profile: auto|direct_lan|public_wifi|strict_firewall|cellular_metered (default: public_wifi)\n");
+        fwrite(STDOUT, "  --with-echo / --no-echo         Enable/disable loopback echo route 'echo' (default: enabled)\n");
+        fwrite(STDOUT, "  --allow-tunnel-port=<port>      Repeatable allowlisted loopback tunnel port (1..65535)\n");
+        fwrite(STDOUT, "  --allow-lan=<cidr:port>         Repeatable allowlisted LAN peripheral target\n");
+        fwrite(STDOUT, "  --allow-proxy                   Enable internet exit proxy (default: disabled)\n");
+        fwrite(STDOUT, "  --allow-proxy-ports=<csv|all>   Allowed proxy ports (default: 80,443; 'all' for unrestricted public ports)\n");
+        fwrite(STDOUT, "  --allow-vpn                     Enable L3 VPN exit routing (default: disabled)\n");
+        fwrite(STDOUT, "  --tun-bridge=<path>             Optional native rigmesh_tun_bridge binary for --allow-vpn\n");
+        fwrite(STDOUT, "  --grant-peer=<label_or_id>      Repeatable paired owner peer granted matching net_* scopes\n");
+        fwrite(STDOUT, "  --persist-grants                Persist --grant-peer scope grants to trust.json\n");
+        fwrite(STDOUT, "  --max-streams=<n>               Max concurrent net streams (default: 64)\n");
+        fwrite(STDOUT, "  --max-bitrate-kbps=<n>          Max proxy bitrate cap in kbps (default: 25000)\n");
+        fwrite(STDOUT, "  --status-interval=<sec>         Periodic sanitized delta log interval; 0 disables (default: 15)\n");
+        exit(0);
+    }
+
+    $tcpListen = trim((string) ($opts['values']['listen'] ?? '0.0.0.0:45130'));
+    $tlsListen = trim((string) ($opts['values']['tls-listen'] ?? '0.0.0.0:45131'));
+    $profileRaw = strtolower(trim((string) ($opts['values']['profile'] ?? 'public_wifi')));
+    $trafficProfile = TrafficProfile::tryFrom($profileRaw);
+    if ($trafficProfile === null) {
+        fwrite(STDERR, 'Invalid --profile value: ' . PrivacySanitizer::sanitizeString($profileRaw) . PHP_EOL);
+        exit(1);
+    }
+
+    $withEcho = !isset($opts['flags']['no-echo']);
+    $allowProxy = isset($opts['flags']['allow-proxy']);
+    $allowVpn = isset($opts['flags']['allow-vpn']);
+    $persistGrants = isset($opts['flags']['persist-grants']);
+    $tunBridgePath = isset($opts['values']['tun-bridge']) && trim($opts['values']['tun-bridge']) !== ''
+        ? trim($opts['values']['tun-bridge'])
+        : null;
+
+    $maxStreams = max(1, (int) ($opts['values']['max-streams'] ?? 64));
+    $maxBitrateKbps = max(1, (int) ($opts['values']['max-bitrate-kbps'] ?? 25_000));
+    $statusInterval = max(0, (int) ($opts['values']['status-interval'] ?? 15));
+
+    $allowedTunnelPorts = [];
+    foreach ($opts['multi']['allow-tunnel-port'] ?? [] as $rawPort) {
+        $trimmed = trim($rawPort);
+        if (!ctype_digit($trimmed)) {
+            fwrite(STDERR, 'Invalid --allow-tunnel-port value.' . PHP_EOL);
+            exit(1);
+        }
+        $p = (int) $trimmed;
+        if ($p < 1 || $p > 65_535) {
+            fwrite(STDERR, 'Invalid --allow-tunnel-port range (must be 1..65535).' . PHP_EOL);
+            exit(1);
+        }
+        if (!in_array($p, $allowedTunnelPorts, true)) {
+            $allowedTunnelPorts[] = $p;
+        }
+    }
+
+    $allowedLanTargets = [];
+    foreach ($opts['multi']['allow-lan'] ?? [] as $rawLan) {
+        $trimmed = trim($rawLan);
+        if ($trimmed !== '' && !in_array($trimmed, $allowedLanTargets, true)) {
+            $allowedLanTargets[] = $trimmed;
+        }
+    }
+
+    $rawProxyPorts = strtolower(trim((string) ($opts['values']['allow-proxy-ports'] ?? '80,443')));
+    $allowedProxyPorts = [];
+    if ($rawProxyPorts !== 'all') {
+        foreach (splitCsv($rawProxyPorts) as $entry) {
+            if (!ctype_digit($entry)) {
+                fwrite(STDERR, 'Invalid --allow-proxy-ports entry.' . PHP_EOL);
+                exit(1);
+            }
+            $p = (int) $entry;
+            if ($p < 1 || $p > 65_535) {
+                fwrite(STDERR, 'Invalid --allow-proxy-ports range (must be 1..65535).' . PHP_EOL);
+                exit(1);
+            }
+            if (!in_array($p, $allowedProxyPorts, true)) {
+                $allowedProxyPorts[] = $p;
+            }
+        }
+    }
+
+    $loop = Loop::get();
+    $echoServer = null;
+    $echoPort = null;
+    if ($withEcho) {
+        try {
+            $echoServer = new \React\Socket\SocketServer('127.0.0.1:0', [], $loop);
+            $echoPort = (int) parse_url((string) $echoServer->getAddress(), PHP_URL_PORT);
+            $echoServer->on('connection', static function (\React\Socket\ConnectionInterface $conn): void {
+                $conn->on('data', static function (string $chunk) use ($conn): void {
+                    $conn->write($chunk);
+                });
+            });
+            if (!in_array($echoPort, $allowedTunnelPorts, true)) {
+                $allowedTunnelPorts[] = $echoPort;
+            }
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Failed to start loopback echo server: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+    }
+
+    $enabledScopes = [CapabilityScope::NetObserve];
+    if ($allowedTunnelPorts !== []) {
+        $enabledScopes[] = CapabilityScope::NetTunnelLoopback;
+    }
+    if ($allowedLanTargets !== []) {
+        $enabledScopes[] = CapabilityScope::NetLanForward;
+    }
+    if ($allowProxy) {
+        $enabledScopes[] = CapabilityScope::NetInternetProxy;
+    }
+    if ($allowVpn) {
+        $enabledScopes[] = CapabilityScope::NetVpnExit;
+    }
+
+    $grantTargets = $opts['multi']['grant-peer'] ?? [];
+    $grantedPeerCount = 0;
+    if ($grantTargets !== []) {
+        $allPeers = $trustStore->all();
+        foreach ($grantTargets as $rawTarget) {
+            $needle = trim($rawTarget);
+            if ($needle === '') {
+                continue;
+            }
+            $matched = null;
+            foreach ($allPeers as $candidate) {
+                if ($candidate->revoked || $candidate->isExpired()) {
+                    continue;
+                }
+                if ($candidate->trustTier !== PeerTrustTier::OwnerDevice) {
+                    continue;
+                }
+                if ($candidate->peerId === $needle || strcasecmp($candidate->label, $needle) === 0) {
+                    $matched = $candidate;
+                    break;
+                }
+            }
+            if ($matched === null) {
+                $echoServer?->close();
+                fwrite(STDERR, 'No trusted non-revoked owner peer matched --grant-peer=' . PrivacySanitizer::sanitizeString($needle) . PHP_EOL);
+                exit(1);
+            }
+            $mergedScopes = $matched->grantedScopes;
+            foreach ($enabledScopes as $netScope) {
+                if (!in_array($netScope, $mergedScopes, true)) {
+                    $mergedScopes[] = $netScope;
+                }
+            }
+            $trustStore->trust(
+                $matched->publicKey,
+                $matched->label,
+                $mergedScopes,
+                $matched->trustTier,
+                $matched->expiresAtUnix,
+                $matched->allowedApplications,
+            );
+            $grantedPeerCount++;
+        }
+        if ($persistGrants && $grantedPeerCount > 0) {
+            $state->saveTrustStore($trustStore);
+        }
+    }
+
+    $netPolicy = new SharePolicy(
+        networkEnabled: true,
+        enabledScopes: $enabledScopes,
+        allowedTunnelPorts: $allowedTunnelPorts,
+        allowedLanTargets: $allowedLanTargets,
+        allowInternetProxy: $allowProxy,
+        allowProxyOnBattery: false,
+        allowProxyOnMetered: false,
+        maxProxyBitrateKbps: $maxBitrateKbps,
+        maxConcurrentNetStreams: $maxStreams,
+        allowedProxyPorts: $allowedProxyPorts,
+        allowVpnExit: $allowVpn,
+    );
+
+    $netServer = new NetworkServer(
+        identity: $identity,
+        trustStore: $trustStore,
+        policy: $netPolicy,
+        loop: $loop,
+        defaultProfile: $trafficProfile,
+        incomingScope: NetworkScope::Lan,
+        osEnv: $osEnv,
+    );
+
+    if ($withEcho && $echoPort !== null) {
+        $netServer->registerRoute(
+            'echo',
+            'Loopback Echo Self-Test',
+            NetworkRouteKind::Loopback,
+            '127.0.0.1',
+            $echoPort,
+        );
+    }
+
+    $tunAdapter = null;
+    $tunMode = 'none';
+    if ($allowVpn) {
+        try {
+            if ($tunBridgePath !== null) {
+                $tunAdapter = new NativeTunBridgeAdapter($tunBridgePath, $loop);
+                $tunAdapter->open('rigmesh0', VpnPacketCodec::DEFAULT_MTU);
+                $tunMode = 'native_bridge';
+            } else {
+                $tunAdapter = new class ($loop) implements TunAdapterInterface {
+                    private int $mtu = VpnPacketCodec::DEFAULT_MTU;
+                    private bool $open = false;
+                    /** @var list<callable(string): void> */
+                    private array $listeners = [];
+
+                    public function __construct(private readonly \React\EventLoop\LoopInterface $loop)
+                    {
+                    }
+
+                    public function open(string $interfaceName, int $mtu = VpnPacketCodec::DEFAULT_MTU): void
+                    {
+                        VpnPacketCodec::assertValidMtu($mtu);
+                        $this->mtu = $mtu;
+                        $this->open = true;
+                    }
+
+                    public function onPacket(callable $onPacket): void
+                    {
+                        $this->listeners[] = $onPacket;
+                    }
+
+                    public function writePacket(string $rawIpPacket): void
+                    {
+                        if (!$this->open) {
+                            return;
+                        }
+                        $listeners = $this->listeners;
+                        $this->loop->futureTick(static function () use ($listeners, $rawIpPacket): void {
+                            foreach ($listeners as $listener) {
+                                $listener($rawIpPacket);
+                            }
+                        });
+                    }
+
+                    public function mtu(): int
+                    {
+                        return $this->mtu;
+                    }
+
+                    public function close(): void
+                    {
+                        $this->open = false;
+                        $this->listeners = [];
+                    }
+                };
+                $tunAdapter->open('rigmesh-echo0', VpnPacketCodec::DEFAULT_MTU);
+                $tunMode = 'async_echo';
+            }
+            $netServer->attachTunAdapter($tunAdapter);
+        } catch (Throwable $e) {
+            $netServer->close();
+            $echoServer?->close();
+            fwrite(STDERR, 'Failed to attach VPN TUN adapter: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+    }
+
+    $tcpPort = null;
+    $tlsPort = null;
+    try {
+        if (strtolower($tcpListen) !== 'off') {
+            $tcpAddr = $netServer->listen($tcpListen);
+            $parsedPort = parse_url($tcpAddr, PHP_URL_PORT);
+            $tcpPort = is_int($parsedPort) ? $parsedPort : null;
+        }
+        if (strtolower($tlsListen) !== 'off') {
+            $tlsAddr = $netServer->listenTls($tlsListen);
+            $parsedTlsPort = parse_url($tlsAddr, PHP_URL_PORT);
+            $tlsPort = is_int($parsedTlsPort) ? $parsedTlsPort : null;
+        }
+    } catch (Throwable $e) {
+        $tunAdapter?->close();
+        $netServer->close();
+        $echoServer?->close();
+        fwrite(STDERR, 'Failed to start network listeners: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+
+    if ($tcpPort === null && $tlsPort === null) {
+        $tunAdapter?->close();
+        $netServer->close();
+        $echoServer?->close();
+        fwrite(STDERR, 'Both --listen and --tls-listen are disabled; nothing to serve.' . PHP_EOL);
+        exit(1);
+    }
+
+    $routeIds = array_map(static fn ($r): string => $r->routeId, $netServer->routes());
+    fwrite(STDOUT, json_encode([
+        'schema' => 'rigmesh.serve_network.v1',
+        'tcp_port' => $tcpPort,
+        'tls_port' => $tlsPort,
+        'profile' => $trafficProfile->value,
+        'allow_proxy' => $allowProxy,
+        'allow_proxy_ports' => $allowedProxyPorts,
+        'allow_vpn' => $allowVpn,
+        'routes' => $routeIds,
+        'granted_peer_count' => $grantedPeerCount,
+        'grants_persisted' => $persistGrants && $grantedPeerCount > 0,
+        'tun_mode' => $tunMode,
+        'provenance' => Provenance::Measured->value,
+        'os_env' => $osEnv->value,
+    ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+    fflush(STDOUT);
+
+    if ($statusInterval > 0) {
+        $lastSnap = null;
+        $loop->addPeriodicTimer((float) $statusInterval, static function () use ($netServer, &$lastSnap, $osEnv): void {
+            $st = $netServer->status();
+            $snap = [
+                'active_peers' => (int) ($st['active_peers'] ?? 0),
+                'active_streams' => (int) ($st['active_streams'] ?? 0),
+                'bytes_tx' => (int) ($st['bytes_tx'] ?? 0),
+                'bytes_rx' => (int) ($st['bytes_rx'] ?? 0),
+                'vpn_dropped_packets' => (int) ($st['vpn_dropped_packets'] ?? 0),
+            ];
+            if ($snap !== $lastSnap) {
+                $lastSnap = $snap;
+                fwrite(STDOUT, json_encode([
+                    'schema' => 'rigmesh.serve_network.stats.v1',
+                    'unix' => time(),
+                    'provenance' => Provenance::Measured->value,
+                    'os_env' => $osEnv->value,
+                    ...$snap,
+                ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+                fflush(STDOUT);
+            }
+        });
+    }
+
+    $loop->run();
+    $tunAdapter?->close();
+    $netServer->close();
+    $echoServer?->close();
+    exit(0);
 }
 
 $promise = match ($cmd) {
