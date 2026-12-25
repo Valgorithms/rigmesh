@@ -320,4 +320,40 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         $hostNode->stop();
         $echo->close();
     }
+
+    public function testCliServeNetworkHelpAndInvalidProfileGuard(): void
+    {
+        $bin = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
+
+        $runCli = static function (array $args) use ($bin): array {
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, $bin, ...$args],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+            $stdout = (string) stream_get_contents($pipes[1]);
+            $stderr = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+
+            return ['code' => proc_close($proc), 'stdout' => $stdout, 'stderr' => $stderr];
+        };
+
+        $help = $runCli(['serve-network', '--help']);
+        self::assertSame(0, $help['code']);
+        self::assertStringContainsString('--tls-listen', $help['stdout']);
+        self::assertStringContainsString('--grant-peer', $help['stdout']);
+        self::assertStringContainsString('--allow-proxy', $help['stdout']);
+        self::assertStringContainsString('--allow-vpn', $help['stdout']);
+
+        $badProfile = $runCli(['serve-network', '--profile=bogus']);
+        self::assertNotSame(0, $badProfile['code']);
+        self::assertStringContainsString('Invalid --profile', $badProfile['stderr']);
+    }
 }
