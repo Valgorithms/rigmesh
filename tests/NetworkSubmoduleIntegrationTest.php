@@ -202,6 +202,11 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         $loop->cancelTimer($timer);
         self::assertSame('NODE-NET:ping-over-tls', $echoed);
 
+        // Verify SharePolicy::NetLanForward fails closed when lan_target_matched is omitted.
+        $peer = $hostNode->trustStore->get($clientNode->identity->peerId);
+        self::assertNotNull($peer);
+        self::assertFalse($hostPolicy->authorize($peer, CapabilityScope::NetLanForward)->allowed);
+
         // Start & stop a SOCKS5 proxy via IPC.
         $proxyResp = $sendIpc($ipcAddr, $ipcToken, [
             'op' => 'net-proxy-start',
