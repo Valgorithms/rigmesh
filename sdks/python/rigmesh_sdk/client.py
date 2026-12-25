@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import socket
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -62,9 +63,10 @@ class RigmeshClient:
             except OSError:
                 pass
 
-    def _open_socket_locked(self) -> socket.socket:
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        sock.settimeout(self.timeout)
+    def _open_socket_locked(self, timeout: float | None = None) -> socket.socket:
+        effective = self.timeout if timeout is None else timeout
+        sock = socket.create_connection((self.host, self.port), timeout=effective)
+        sock.settimeout(effective)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -121,13 +123,20 @@ class RigmeshClient:
             raise PermissionError("rigmesh IPC auth token is required.")
 
         header: dict[str, Any] = {"op": op, "token": self.token}
+        if self.persistent and op != "shutdown":
+            header["keep_alive"] = True
         if params:
             header.update(params)
 
         wire = encode_frame(header, payload)
-
-        with self._lock:
-            reply = self._exchange_locked(wire)
+        deadline = time.monotonic() + max(0.0, float(self.timeout))
+        remaining = max(0.0, deadline - time.monotonic())
+        if not self._lock.acquire(timeout=remaining):
+            raise TimeoutError(f"rigmesh IPC lock timed out after {self.timeout:.3f}s waiting for op '{op}'.")
+        try:
+            reply = self._exchange_locked(wire, deadline=deadline)
+        finally:
+            self._lock.release()
 
         if not isinstance(reply.header, dict):
             raise FramingError("RM01 reply header must be a JSON object.")
@@ -139,12 +148,21 @@ class RigmeshClient:
         """Alias for send_request() returning the decoded RM01 Frame."""
         return self.send_request(op, params, payload)
 
-    def _exchange_locked(self, wire: bytes) -> Frame:
+    def _exchange_locked(self, wire: bytes, deadline: float | None = None) -> Frame:
+        def _remaining() -> float:
+            if deadline is None:
+                return self.timeout
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("rigmesh IPC request timed out.")
+            return left
+
         if not self.persistent:
             self._close_socket_locked()
-            sock = self._open_socket_locked()
+            rem = _remaining()
+            sock = self._open_socket_locked(timeout=_remaining())
             try:
-                return self._round_trip(sock, wire)
+                return self._round_trip(sock, wire, deadline=deadline)
             finally:
                 try:
                     sock.close()
@@ -155,11 +173,11 @@ class RigmeshClient:
             reused = self._sock is not None
             sock = self._sock
             if sock is None:
-                sock = self._open_socket_locked()
+                sock = self._open_socket_locked(timeout=_remaining())
                 self._sock = sock
 
             try:
-                return self._round_trip(sock, wire)
+                return self._round_trip(sock, wire, deadline=deadline)
             except FramingError:
                 self._close_socket_locked()
                 raise
@@ -174,9 +192,14 @@ class RigmeshClient:
 
         raise ConnectionError("rigmesh IPC request failed after reconnect attempt.")
 
-    def _round_trip(self, sock: socket.socket, wire: bytes) -> Frame:
+    def _round_trip(self, sock: socket.socket, wire: bytes, deadline: float | None = None) -> Frame:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("rigmesh IPC request timed out.")
+            sock.settimeout(left)
         sock.sendall(wire)
-        prefix = self._recv_exact(sock, PREFIX_BYTES)
+        prefix = self._recv_exact(sock, PREFIX_BYTES, deadline=deadline)
         if len(prefix) != PREFIX_BYTES:
             raise FramingError("Expected exactly one complete frame.")
         if prefix[:4] != MAGIC:
@@ -187,7 +210,7 @@ class RigmeshClient:
             raise FramingError(f"Frame header length out of bounds: {header_len}.")
         if payload_len > DEFAULT_MAX_PAYLOAD_BYTES:
             raise FramingError(f"Frame payload length out of bounds: {payload_len}.")
-        body = self._recv_exact(sock, header_len + payload_len)
+        body = self._recv_exact(sock, header_len + payload_len, deadline=deadline)
         return decode_single(prefix + body)
 
     # Core helpers
@@ -502,15 +525,23 @@ class RigmeshClient:
     def audio_read(
         self,
         device_id: str,
-        frames: int = 480,
+        frame_count: int | None = None,
         sample_rate_hz: int = 48_000,
         channels: int = 2,
+        *,
+        frames: int | None = None,
     ) -> Frame:
+        if frame_count is not None and frames is not None and frame_count != frames:
+            raise ValueError("Pass either frame_count or frames, not conflicting values.")
+        raw_count = frame_count if frame_count is not None else (frames if frames is not None else 480)
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            raise ValueError("frame_count must be an integer.")
+        clamped = max(1, min(16_384, raw_count))
         return self.send_request(
             "audio-read",
             {
                 "device_id": device_id,
-                "frames": frames,
+                "frame_count": clamped,
                 "sample_rate_hz": sample_rate_hz,
                 "channels": channels,
             },
@@ -543,9 +574,14 @@ class RigmeshClient:
         return validate_ipc_token(token)
 
     @staticmethod
-    def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    def _recv_exact(sock: socket.socket, count: int, deadline: float | None = None) -> bytes:
         buf = bytearray()
         while len(buf) < count:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("rigmesh IPC request timed out.")
+                sock.settimeout(left)
             chunk = sock.recv(count - len(buf))
             if not chunk:
                 raise ConnectionError("rigmesh IPC server closed connection early.")

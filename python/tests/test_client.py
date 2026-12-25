@@ -78,7 +78,7 @@ class RigmeshClientTest(unittest.TestCase):
             client = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
             reply = client.request("custom.op", {"value": 7}, b"abc")
             self.assertTrue(reply.header["ok"])
-            self.assertEqual(reply.header["seen"], {"op": "custom.op", "value": 7})
+            self.assertEqual(reply.header["seen"], {"op": "custom.op", "keep_alive": True, "value": 7})
             self.assertEqual(reply.payload, b"cba")
 
             with self.assertRaises(RuntimeError) as ctx:
@@ -481,7 +481,7 @@ class RigmeshClientTest(unittest.TestCase):
                         out_h = {
                             "ok": True,
                             "device_id": hdr["device_id"],
-                            "frames": hdr["frames"],
+                            "frame_count": hdr["frame_count"],
                             "channels": hdr["channels"],
                         }
                     elif op == "audio-panic-mute":
@@ -514,7 +514,7 @@ class RigmeshClientTest(unittest.TestCase):
             self.assertEqual(c.audio_write("virt-chat", b"\x01\x02\x03\x04", sample_rate_hz=48_000, channels=2)["written_bytes"], 4)
             read_frame = c.audio_read("virt-chat", frames=2, sample_rate_hz=48_000, channels=2)
             self.assertEqual(read_frame.payload, b"\x01\x02\x03\x04")
-            self.assertEqual(read_frame.header["frames"], 2)
+            self.assertEqual(read_frame.header["frame_count"], 2)
             self.assertTrue(c.audio_panic_mute()["master_muted"])
         finally:
             srv.close()
