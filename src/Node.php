@@ -155,6 +155,8 @@ final class Node
     private ?BlindRelayServer $relayServer = null;
     private ?RelayPeerEndpoint $relayEndpoint = null;
     private ?SocketServer $ipcServer = null;
+    /** @var array<int, ConnectionInterface> */
+    private array $ipcConnections = [];
     private ?TunnelServer $tunnelServer = null;
     /** @var array<string, callable(Frame): (Frame|PromiseInterface<Frame>)> */
     private array $ipcOps = [];
@@ -378,21 +380,54 @@ final class Node
         $codec = new FrameCodec();
         $server = new SocketServer($uri, [], $this->loop);
         $server->on('connection', function (ConnectionInterface $conn) use ($codec, $authToken, $runHandler): void {
+            if ($this->stopped) {
+                $conn->close();
+
+                return;
+            }
+            $connId = spl_object_id($conn);
+            $this->ipcConnections[$connId] = $conn;
+            $conn->on('close', function () use ($connId): void {
+                unset($this->ipcConnections[$connId]);
+            });
+
             $buffer = '';
-            $handleFrame = function (Frame $req) use ($conn, $codec, $authToken, $runHandler): void {
+            $queue = [];
+            $inFlight = false;
+            $ending = false;
+            $pump = null;
+
+            $handleFrame = function (Frame $req) use ($conn, $codec, $authToken, $runHandler, &$inFlight, &$ending, &$queue, &$pump): void {
+                if ($ending || $this->stopped) {
+                    $conn->close();
+
+                    return;
+                }
                 $provided = (string) ($req->header['token'] ?? '');
                 $op = (string) ($req->header['op'] ?? '');
                 if (!hash_equals($authToken, $provided)) {
+                    $ending = true;
+                    $queue = [];
                     $this->emitAudit('ipc', $op, 'unauthorized', false, 'unauthorized');
                     $conn->end($codec->encode(new Frame(['error' => 'unauthorized'])));
 
                     return;
                 }
                 $keepAlive = (($req->header['keep_alive'] ?? false) === true) && $op !== 'shutdown';
-                $send = static function (string $bytes) use ($conn, $keepAlive): void {
+                if (!$keepAlive) {
+                    $ending = true;
+                    $queue = [];
+                }
+                $inFlight = true;
+                $send = static function (string $bytes) use ($conn, $keepAlive, &$inFlight, &$pump): void {
                     if ($keepAlive) {
                         $conn->write($bytes);
+                        $inFlight = false;
+                        if ($pump !== null) {
+                            $pump();
+                        }
                     } else {
+                        $inFlight = false;
                         $conn->end($bytes);
                     }
                 };
@@ -923,27 +958,51 @@ final class Node
                         }
                     );
                 } elseif ($op === 'shutdown') {
-                    $this->stop();
+                    $ending = true;
+                    $queue = [];
+                    $inFlight = false;
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
+                    $this->stop();
                 } elseif (isset($this->ipcOps[$op])) {
-                    $this->dispatchIpcOp($this->ipcOps[$op], $req, $conn, $codec, $keepAlive);
+                    $this->dispatchIpcOp($this->ipcOps[$op], $req, $conn, $codec, $keepAlive, static function () use (&$inFlight, &$pump): void {
+                        $inFlight = false;
+                        if ($pump !== null) {
+                            $pump();
+                        }
+                    });
                 } else {
                     $send($codec->encode(new Frame(['error' => "unknown op: {$op}"])));
                 }
             };
 
-            $conn->on('data', static function (string $chunk) use ($conn, &$buffer, $codec, $handleFrame): void {
+            $pump = static function () use (&$queue, &$inFlight, &$ending, $handleFrame): void {
+                if ($inFlight || $ending || $queue === []) {
+                    return;
+                }
+                $next = array_shift($queue);
+                if ($next instanceof Frame) {
+                    $handleFrame($next);
+                }
+            };
+
+            $conn->on('data', static function (string $chunk) use ($conn, &$buffer, $codec, &$queue, &$ending, &$pump): void {
+                if ($ending) {
+                    return;
+                }
                 $buffer .= $chunk;
                 try {
                     $frames = $codec->drain($buffer);
                 } catch (Throwable) {
+                    $ending = true;
+                    $queue = [];
                     $conn->close();
 
                     return;
                 }
                 foreach ($frames as $req) {
-                    $handleFrame($req);
+                    $queue[] = $req;
                 }
+                $pump();
             });
         });
 
@@ -1042,12 +1101,16 @@ final class Node
 
     /**
      * @param callable(Frame): (Frame|PromiseInterface<Frame>) $handler
+     * @param (callable(): void)|null $onComplete
      */
-    private function dispatchIpcOp(callable $handler, Frame $req, ConnectionInterface $conn, FrameCodec $codec, bool $keepAlive = false): void
+    private function dispatchIpcOp(callable $handler, Frame $req, ConnectionInterface $conn, FrameCodec $codec, bool $keepAlive = false, ?callable $onComplete = null): void
     {
-        $send = static function (string $bytes) use ($conn, $keepAlive): void {
+        $send = static function (string $bytes) use ($conn, $keepAlive, $onComplete): void {
             if ($keepAlive) {
                 $conn->write($bytes);
+                if ($onComplete !== null) {
+                    $onComplete();
+                }
             } else {
                 $conn->end($bytes);
             }
@@ -1349,6 +1412,9 @@ final class Node
      */
     public function configureStreamAvatarBridge(StreamAvatarBridge $bridge): void
     {
+        if ($this->streamAvatarBridge !== null && $this->streamAvatarBridge !== $bridge) {
+            $this->streamAvatarBridge->close();
+        }
         $this->streamAvatarBridge = $bridge;
         $bridge->registerOnRouter($this->commands);
 
@@ -3160,6 +3226,11 @@ final class Node
         if ($this->ipcServer !== null) {
             $this->ipcServer->close();
             $this->ipcServer = null;
+        }
+        $ipcConns = $this->ipcConnections;
+        $this->ipcConnections = [];
+        foreach ($ipcConns as $ipcConn) {
+            $ipcConn->end();
         }
         if ($this->tunnelServer !== null) {
             $this->tunnelServer->close();

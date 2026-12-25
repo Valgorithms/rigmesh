@@ -449,6 +449,10 @@ final class RigmeshMcpServer
             }
             $loop->cancelTimer($timer);
 
+            if (!$settled) {
+                $settled = true;
+                throw new RuntimeException('Stream Avatar bridge wait was interrupted before completion.');
+            }
             if ($error !== null) {
                 throw $error;
             }

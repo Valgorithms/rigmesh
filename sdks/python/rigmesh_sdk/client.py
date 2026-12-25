@@ -160,9 +160,9 @@ class RigmeshClient:
         if not self.persistent:
             self._close_socket_locked()
             rem = _remaining()
-            sock = self._open_socket_locked(timeout=rem)
+            sock = self._open_socket_locked(timeout=_remaining())
             try:
-                return self._round_trip(sock, wire, timeout=_remaining())
+                return self._round_trip(sock, wire, deadline=deadline)
             finally:
                 try:
                     sock.close()
@@ -177,7 +177,7 @@ class RigmeshClient:
                 self._sock = sock
 
             try:
-                return self._round_trip(sock, wire, timeout=_remaining())
+                return self._round_trip(sock, wire, deadline=deadline)
             except FramingError:
                 self._close_socket_locked()
                 raise
@@ -192,11 +192,14 @@ class RigmeshClient:
 
         raise ConnectionError("rigmesh IPC request failed after reconnect attempt.")
 
-    def _round_trip(self, sock: socket.socket, wire: bytes, timeout: float | None = None) -> Frame:
-        if timeout is not None:
-            sock.settimeout(timeout)
+    def _round_trip(self, sock: socket.socket, wire: bytes, deadline: float | None = None) -> Frame:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("rigmesh IPC request timed out.")
+            sock.settimeout(left)
         sock.sendall(wire)
-        prefix = self._recv_exact(sock, PREFIX_BYTES)
+        prefix = self._recv_exact(sock, PREFIX_BYTES, deadline=deadline)
         if len(prefix) != PREFIX_BYTES:
             raise FramingError("Expected exactly one complete frame.")
         if prefix[:4] != MAGIC:
@@ -207,7 +210,7 @@ class RigmeshClient:
             raise FramingError(f"Frame header length out of bounds: {header_len}.")
         if payload_len > DEFAULT_MAX_PAYLOAD_BYTES:
             raise FramingError(f"Frame payload length out of bounds: {payload_len}.")
-        body = self._recv_exact(sock, header_len + payload_len)
+        body = self._recv_exact(sock, header_len + payload_len, deadline=deadline)
         return decode_single(prefix + body)
 
     # Core helpers
@@ -571,9 +574,14 @@ class RigmeshClient:
         return validate_ipc_token(token)
 
     @staticmethod
-    def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    def _recv_exact(sock: socket.socket, count: int, deadline: float | None = None) -> bytes:
         buf = bytearray()
         while len(buf) < count:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("rigmesh IPC request timed out.")
+                sock.settimeout(left)
             chunk = sock.recv(count - len(buf))
             if not chunk:
                 raise ConnectionError("rigmesh IPC server closed connection early.")
