@@ -226,6 +226,50 @@ $cmd = $filteredArgv[0] ?? 'status';
 $cmdArgs = array_slice($filteredArgv, 1);
 
 $root = dirname(__DIR__);
+
+if ($cmd === 'mcp') {
+    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file']);
+    if (isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        $toolNames = implode(', ', array_keys(\Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::TOOL_DEFINITIONS));
+        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] mcp [--jobs-file <path>] [--audit-file <path>]\n");
+        fwrite(STDOUT, "Runs the line-delimited JSON-RPC 2.0 Rigmesh MCP server over stdio.\n");
+        fwrite(STDOUT, "Allowlisted tools: {$toolNames}\n");
+        exit(0);
+    }
+
+    $jobsFile = isset($opts['values']['jobs-file']) && trim($opts['values']['jobs-file']) !== ''
+        ? trim($opts['values']['jobs-file'])
+        : null;
+    $auditFile = isset($opts['values']['audit-file']) && trim($opts['values']['audit-file']) !== ''
+        ? trim($opts['values']['audit-file'])
+        : null;
+
+    $osEnv = HostOsDetector::detect();
+    $state = new PersistentNodeState($stateDirOverride);
+    $identity = $state->loadOrCreateIdentity();
+    $trustStore = $state->loadTrustStore();
+    $verifiedFeatures = $state->loadVerifiedFeatures();
+    $doctor = new EnvDoctor([new PhpToolchainProvider()]);
+    $jobManager = new \Valgorithms\Rigmesh\Jobs\JobManager($jobsFile);
+    $mcpNode = new Node(
+        doctor: $doctor,
+        hardware: new HardwareRegistry([new PhpCpuBackend($osEnv)]),
+        osEnv: $osEnv,
+        identity: $identity,
+        trustStore: $trustStore,
+        localFeatures: $verifiedFeatures,
+        metricsDiskPath: $stateDirOverride ?? $root,
+        jobManager: $jobManager,
+    );
+    $mcpServer = \Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::fromNode(
+        node: $mcpNode,
+        jobManager: $jobManager,
+        state: $state,
+        auditFile: $auditFile,
+    );
+    exit($mcpServer->runStdio(STDIN, STDOUT));
+}
+
 $componentVersions = [
     'Valgorithms/rigmesh' => detectRepoVersion($root, '0.11.1'),
 ];

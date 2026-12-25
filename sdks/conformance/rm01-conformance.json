@@ -1,0 +1,261 @@
+{
+    "schema": "rigmesh.conformance.rm01.v1",
+    "valid_frames": [
+        {
+            "name": "empty_payload",
+            "header": {
+                "op": "ping",
+                "seq": 1
+            },
+            "payload_base64": "",
+            "wire_hex": "524d303100000015000000007b226f70223a2270696e67222c22736571223a317d"
+        },
+        {
+            "name": "utf8_header_binary_payload",
+            "header": {
+                "op": "infer",
+                "label": "node-α-café",
+                "unit": "μs"
+            },
+            "payload_base64": "AAECf4D+/w==",
+            "wire_hex": "524d30310000003f000000077b226f70223a22696e666572222c226c6162656c223a226e6f64652d5c75303362312d6361665c7530306539222c22756e6974223a225c753033626373227d0001027f80feff"
+        },
+        {
+            "name": "nested_json_header",
+            "header": {
+                "op": "job.submit",
+                "job": {
+                    "id": "job-001",
+                    "scopes": [
+                        "compute",
+                        "observe"
+                    ],
+                    "meta": {
+                        "priority": 2,
+                        "tags": [
+                            "fast",
+                            "local"
+                        ]
+                    }
+                }
+            },
+            "payload_base64": "cGF5bG9hZC1vaw==",
+            "wire_hex": "524d3031000000770000000a7b226f70223a226a6f622e7375626d6974222c226a6f62223a7b226964223a226a6f622d303031222c2273636f706573223a5b22636f6d70757465222c226f627365727665225d2c226d657461223a7b227072696f72697479223a322c2274616773223a5b2266617374222c226c6f63616c225d7d7d7d7061796c6f61642d6f6b"
+        },
+        {
+            "name": "numeric_boolean_header",
+            "header": {
+                "op": "telemetry",
+                "seq": 42,
+                "latency_ms": 12.5,
+                "ratio": 0.25,
+                "delta": -3,
+                "cached": true,
+                "degraded": false,
+                "note": null
+            },
+            "payload_base64": "3q2+7w==",
+            "wire_hex": "524d303100000070000000047b226f70223a2274656c656d65747279222c22736571223a34322c226c6174656e63795f6d73223a31322e352c22726174696f223a302e32352c2264656c7461223a2d332c22636163686564223a747275652c226465677261646564223a66616c73652c226e6f7465223a6e756c6c7ddeadbeef"
+        }
+    ],
+    "invalid_frames": [
+        {
+            "name": "bad_magic",
+            "wire_hex": "5858585800000002000000007b7d",
+            "expected_error": "Invalid frame magic."
+        },
+        {
+            "name": "truncated_prefix",
+            "wire_hex": "524d303100000002",
+            "expected_error": "Expected exactly one complete frame."
+        },
+        {
+            "name": "zero_header_length",
+            "wire_hex": "524d30310000000000000000",
+            "expected_error": "Frame header length out of bounds: 0."
+        },
+        {
+            "name": "truncated_header",
+            "wire_hex": "524d30310000000a000000007b2261223a",
+            "expected_error": "Expected exactly one complete frame."
+        },
+        {
+            "name": "truncated_payload",
+            "wire_hex": "524d303100000002000000057b7d6162",
+            "expected_error": "Expected exactly one complete frame."
+        },
+        {
+            "name": "non_json_header",
+            "wire_hex": "524d303100000008000000007b6e6f746a736f6e",
+            "expected_error": "Malformed JSON frame header."
+        },
+        {
+            "name": "non_object_json_header",
+            "wire_hex": "524d30310000000800000000227363616c617222",
+            "expected_error": "Frame header must decode to an object/array."
+        },
+        {
+            "name": "oversized_header_length",
+            "wire_hex": "524d30310004000100000000",
+            "expected_error": "Frame header length out of bounds: 262145."
+        }
+    ],
+    "ipc_info_valid": {
+        "schema": "rigmesh.ipc.v1",
+        "host": "127.0.0.1",
+        "port": 47821,
+        "pid": 12345,
+        "token_file": "ipc-token"
+    },
+    "ipc_info_invalid": [
+        {
+            "name": "bad_schema",
+            "info": {
+                "schema": "rigmesh.ipc.v99",
+                "host": "127.0.0.1",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "schema must equal rigmesh.ipc.v1"
+        },
+        {
+            "name": "non_loopback_localhost",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "localhost",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "host must be literal IPv4 loopback 127.0.0.1"
+        },
+        {
+            "name": "non_loopback_wildcard",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "0.0.0.0",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "host must be literal IPv4 loopback 127.0.0.1"
+        },
+        {
+            "name": "non_loopback_rfc5737",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "192.0.2.10",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "host must be literal IPv4 loopback 127.0.0.1"
+        },
+        {
+            "name": "port_zero",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 0,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "port must be an integer between 1 and 65535"
+        },
+        {
+            "name": "port_too_high",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 65536,
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "port must be an integer between 1 and 65535"
+        },
+        {
+            "name": "port_string",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": "4000",
+                "pid": 12345,
+                "token_file": "ipc-token"
+            },
+            "reason": "port must be an integer, not a string"
+        },
+        {
+            "name": "pid_zero",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 47821,
+                "pid": 0,
+                "token_file": "ipc-token"
+            },
+            "reason": "pid must be a positive integer"
+        },
+        {
+            "name": "token_file_parent_traversal",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "../ipc-token"
+            },
+            "reason": "token_file must be a bare filename without path traversal"
+        },
+        {
+            "name": "token_file_absolute_path",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "/etc/passwd"
+            },
+            "reason": "token_file must be a bare filename, not an absolute path"
+        },
+        {
+            "name": "token_file_subdirectory",
+            "info": {
+                "schema": "rigmesh.ipc.v1",
+                "host": "127.0.0.1",
+                "port": 47821,
+                "pid": 12345,
+                "token_file": "sub/ipc-token"
+            },
+            "reason": "token_file must not contain directory separators"
+        }
+    ],
+    "ipc_token_valid": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "ipc_token_invalid": [
+        {
+            "name": "empty",
+            "token": "",
+            "reason": "token must be exactly 64 lowercase hex characters"
+        },
+        {
+            "name": "short_hex",
+            "token": "0123456789abcdef0123456789abcdef",
+            "reason": "token length is 32, expected 64"
+        },
+        {
+            "name": "long_hex",
+            "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+            "reason": "token length is 65, expected 64"
+        },
+        {
+            "name": "uppercase_hex",
+            "token": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "reason": "token must use lowercase hex characters only"
+        },
+        {
+            "name": "non_hex",
+            "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag",
+            "reason": "token contains non-hex character"
+        }
+    ]
+}

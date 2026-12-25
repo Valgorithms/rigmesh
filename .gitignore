@@ -18,3 +18,5 @@ __pycache__/
 Thumbs.db
 /.rigmesh-update.lock
 /validation-*.json
+sdks/dotnet/**/bin/
+sdks/dotnet/**/obj/
