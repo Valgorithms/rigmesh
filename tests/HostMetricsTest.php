@@ -92,23 +92,24 @@ final class HostMetricsTest extends TestCase
 
     public function testParseMeminfoPrefersMemAvailableAndFallsBackToMemFree(): void
     {
-        $withAvail = <<<'TXT'
-        MemTotal:       16384000 kB
-        MemFree:         2048000 kB
-        MemAvailable:    8192000 kB
-        TXT;
+        $withAvail = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB";
         self::assertSame(
             ['total_mb' => 16000.0, 'free_mb' => 8000.0],
             HostMetrics::parseMeminfo($withAvail),
         );
+        self::assertSame(
+            ['total_mb' => 16000.0, 'free_mb' => 8000.0],
+            HostMetrics::parseMeminfo(str_replace("\n", "\r\n", $withAvail)),
+        );
 
-        $onlyFree = <<<'TXT'
-        MemTotal:       8192000 kB
-        MemFree:        1024000 kB
-        TXT;
+        $onlyFree = "MemTotal:       8192000 kB\nMemFree:        1024000 kB";
         self::assertSame(
             ['total_mb' => 8000.0, 'free_mb' => 1000.0],
             HostMetrics::parseMeminfo($onlyFree),
+        );
+        self::assertSame(
+            ['total_mb' => 8000.0, 'free_mb' => 1000.0],
+            HostMetrics::parseMeminfo(str_replace("\n", "\r\n", $onlyFree)),
         );
 
         self::assertSame(
