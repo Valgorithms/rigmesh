@@ -437,6 +437,160 @@ JS);
         }
     }
 
+    #[\PHPUnit\Framework\Attributes\DataProvider('viewerHtmlProvider')]
+    public function testViewerZoomPanAndZoomedPointerMapping(string $htmlPath): void
+    {
+        self::assertFileExists($htmlPath);
+        $html = (string) file_get_contents($htmlPath);
+
+        self::assertStringContainsString('id="zoomOutBtn"', $html);
+        self::assertStringContainsString('id="zoomResetBtn"', $html);
+        self::assertStringContainsString('id="zoomInBtn"', $html);
+        self::assertStringContainsString('id="panModeBtn"', $html);
+        self::assertStringContainsString('touch-action: none;', $html);
+        self::assertStringContainsString('transform-origin: center center;', $html);
+        self::assertStringContainsString('computeClampedViewport', $html);
+        self::assertStringContainsString('computeZoomAroundPoint', $html);
+        self::assertStringContainsString('computePinchViewportUpdate', $html);
+        self::assertStringContainsString('mapClientPointToAbs', $html);
+
+        $nodeBin = $this->findNodeBinary();
+        if ($nodeBin === null) {
+            self::markTestSkipped('node binary unavailable for zoom/pan math check (untested).');
+        }
+
+        $extractFn = static function (string $name) use ($html, $htmlPath): string {
+            $marker = "function {$name}(";
+            $pos = strpos($html, $marker);
+            self::assertNotFalse($pos, "Missing {$marker} in " . basename($htmlPath));
+            $chunk = substr($html, $pos, 4000);
+            $next = strpos($chunk, "\n  function ");
+            return $next !== false ? substr($chunk, 0, $next) : $chunk;
+        };
+
+        $fnBlock = implode("\n\n", [
+            'const MIN_VIEW_ZOOM = 1.0;',
+            'const MAX_VIEW_ZOOM = 6.0;',
+            $extractFn('computeClampedViewport'),
+            $extractFn('computeZoomAroundPoint'),
+            $extractFn('computePinchViewportUpdate'),
+            $extractFn('mapClientPointToAbs'),
+        ]);
+
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-zoom-check-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0700, true);
+        try {
+            $evalFile = $tmpDir . DIRECTORY_SEPARATOR . 'zoom_check.js';
+            file_put_contents($evalFile, $fnBlock . "\n" . <<<'JS'
+const assert = require('assert');
+const approx = (a, b, eps = 0.05) => assert.ok(Math.abs(a - b) <= eps, `expected ${a} ≈ ${b}`);
+
+// 1. zoom <= 1 resets pan to (0, 0).
+assert.deepStrictEqual(computeClampedViewport(1.0, 120, -80, 390, 750, 390, 219), { zoom: 1.0, panX: 0.0, panY: 0.0 });
+assert.deepStrictEqual(computeClampedViewport(0.5, 50, 50, 390, 750, 390, 219), { zoom: 1.0, panX: 0.0, panY: 0.0 });
+
+// 2. Portrait phone (390x750) displaying 16:9 desktop (390x219).
+const z2 = computeClampedViewport(2.0, 999, -999, 390, 750, 390, 219);
+approx(z2.zoom, 2.0);
+approx(z2.panX, 195.0);
+approx(z2.panY, 0.0);
+
+const z2neg = computeClampedViewport(2.0, -999, 999, 390, 750, 390, 219);
+approx(z2neg.panX, -195.0);
+approx(z2neg.panY, 0.0);
+
+const z4 = computeClampedViewport(4.0, 999, -999, 390, 750, 390, 219);
+approx(z4.panX, 585.0);
+approx(z4.panY, -63.0);
+
+// 3. computeZoomAroundPoint keeps cursor focal point stationary (within clamp bounds).
+const stageRect = { left: 0, top: 0, width: 1000, height: 600 };
+const focusX = 750, focusY = 200;
+const state0 = { zoom: 1.0, panX: 0.0, panY: 0.0 };
+const state1 = computeZoomAroundPoint(state0, 3.0, focusX, focusY, stageRect, 1000, 562.5);
+const cx = stageRect.left + stageRect.width / 2;
+const cy = stageRect.top + stageRect.height / 2;
+// Canvas-space coordinate under (focusX, focusY) before vs after zoom:
+const beforeX = (focusX - cx - state0.panX) / state0.zoom;
+const beforeY = (focusY - cy - state0.panY) / state0.zoom;
+const afterX = (focusX - cx - state1.panX) / state1.zoom;
+const afterY = (focusY - cy - state1.panY) / state1.zoom;
+approx(beforeX, afterX, 0.1);
+approx(beforeY, afterY, 0.1);
+
+// 4. Simultaneous pinch zoom + two-finger pan keeps pinned point under moving midpoint.
+const pStart = { zoom: 1.0, panX: 0.0, panY: 0.0 };
+const prevP1 = { x: 420, y: 280 }, prevP2 = { x: 580, y: 320 }; // dist ~164.9, mid (500,300)
+const currP1 = { x: 320, y: 230 }, currP2 = { x: 640, y: 310 }; // dist ~329.8 (2x), mid (480,270)
+const pNext = computePinchViewportUpdate(pStart, prevP1, prevP2, currP1, currP2, stageRect, 1000, 562.5);
+approx(pNext.zoom, 2.0, 0.01);
+const prevMidX = (prevP1.x + prevP2.x) / 2, prevMidY = (prevP1.y + prevP2.y) / 2;
+const currMidX = (currP1.x + currP2.x) / 2, currMidY = (currP1.y + currP2.y) / 2;
+approx((prevMidX - cx - pStart.panX) / pStart.zoom, (currMidX - cx - pNext.panX) / pNext.zoom, 0.1);
+approx((prevMidY - cy - pStart.panY) / pStart.zoom, (currMidY - cy - pNext.panY) / pNext.zoom, 0.1);
+
+// 5. mapClientPointToAbs accuracy across 1x, 2.5x zoomed+panned, and 4x corner-panned.
+// 1x center of 1280x720 fitted inside 1280x720 stage.
+assert.deepStrictEqual(mapClientPointToAbs(640, 360, { left: 0, top: 0, width: 1280, height: 720 }, 1280, 720, 'fit', false), { x: 32768, y: 32768 });
+
+// 2.5x zoomed + panned left by 100, up by 50 (transform-origin center).
+const rect25 = { left: (1280 - 1280 * 2.5) / 2 + 100, top: (720 - 720 * 2.5) / 2 + 50, width: 1280 * 2.5, height: 720 * 2.5 };
+const topLeftAbs = mapClientPointToAbs(rect25.left, rect25.top, rect25, 1280, 720, 'fit', false);
+assert.deepStrictEqual(topLeftAbs, { x: 0, y: 0 });
+const midTap = mapClientPointToAbs(rect25.left + rect25.width * 0.25, rect25.top + rect25.height * 0.75, rect25, 1280, 720, 'fit', false);
+assert.deepStrictEqual(midTap, { x: Math.round(0.25 * 65535), y: Math.round(0.75 * 65535) });
+
+// 4x corner-panned on 390x750 phone showing 1280x720 (draw=390x219.375 inside 390x750 canvas).
+const phoneStageW = 390, phoneStageH = 750, z = 4;
+const maxPx = (390 * z - phoneStageW) / 2;
+const maxPy = (219.375 * z - phoneStageH) / 2;
+// Panned to top-left corner (+maxPx, +maxPy): transformed canvas rect.
+const rectTL = {
+  left: (phoneStageW - phoneStageW * z) / 2 + maxPx,
+  top: (phoneStageH - phoneStageH * z) / 2 + maxPy,
+  width: phoneStageW * z,
+  height: phoneStageH * z,
+};
+// Drawn video inside transformed canvas starts at offsetY = (rectTL.height - drawH) / 2.
+const drawHTL = rectTL.width / (1280 / 720);
+const offYTL = (rectTL.height - drawHTL) / 2;
+assert.deepStrictEqual(mapClientPointToAbs(0, 0, rectTL, 1280, 720, 'fit', false), { x: 0, y: 0 });
+approx(rectTL.top + offYTL, 0, 0.1);
+
+// Panned to bottom-right corner (-maxPx, -maxPy): screen (390, 750) maps to (65535, 65535).
+const rectBR = {
+  left: (phoneStageW - phoneStageW * z) / 2 - maxPx,
+  top: (phoneStageH - phoneStageH * z) / 2 - maxPy,
+  width: phoneStageW * z,
+  height: phoneStageH * z,
+};
+assert.deepStrictEqual(mapClientPointToAbs(390, 750, rectBR, 1280, 720, 'fit', false), { x: 65535, y: 65535 });
+
+console.log('ZOOM_PAN_OK');
+JS);
+            $pipes = [];
+            $proc = proc_open(
+                [$nodeBin, $evalFile],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $tmpDir,
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+            $stdout = (string) stream_get_contents($pipes[1]);
+            $stderr = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $code = proc_close($proc);
+            self::assertSame(0, $code, "zoom/pan runtime check failed for " . basename($htmlPath) . ": {$stderr}");
+            self::assertStringContainsString('ZOOM_PAN_OK', $stdout);
+        } finally {
+            $this->removeDir($tmpDir);
+        }
+    }
+
     private function findNodeBinary(): ?string
     {
         $candidates = PHP_OS_FAMILY === 'Windows' ? ['node.exe', 'node'] : ['node'];

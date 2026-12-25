@@ -45,6 +45,7 @@
     justify-content: center;
     background: #000;
     overflow: hidden;
+    touch-action: none;
   }
   #videoCanvas {
     width: 100%;
@@ -54,6 +55,14 @@
     cursor: default;
     outline: none;
     touch-action: none;
+    transform-origin: center center;
+    will-change: transform;
+  }
+  #videoCanvas.pan-mode {
+    cursor: grab;
+  }
+  #videoCanvas.pan-mode.panning {
+    cursor: grabbing;
   }
   #videoCanvas:focus {
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
@@ -173,6 +182,10 @@
     <button id="navHomeBtn" title="Android Home">Home</button>
     <button id="navRecentsBtn" title="Android Recents">Recents</button>
     <button id="scaleBtn">Fit</button>
+    <button id="zoomOutBtn" title="Zoom out remote view">−</button>
+    <button id="zoomResetBtn" title="Reset zoom and pan to 100%">100%</button>
+    <button id="zoomInBtn" title="Zoom in remote view">+</button>
+    <button id="panModeBtn" title="Toggle single-finger pan mode (two-finger pinch and pan always work)">Pan</button>
     <button id="fullscreenBtn">Fullscreen</button>
     <button id="releaseBtn" class="danger">Release All</button>
     <button id="hideHudBtn" title="Hide toolbar (F9)">Hide</button>
@@ -251,6 +264,17 @@
   let targetFps = 30;
   let targetBitrate = 4000;
   let presetSyncedFromServer = false;
+  const MIN_VIEW_ZOOM = 1.0;
+  const MAX_VIEW_ZOOM = 6.0;
+  const VIEW_ZOOM_STEPS = [1.0, 1.5, 2.0, 3.0, 4.5, 6.0];
+  const TOUCH_GESTURE_GRACE_MS = 60;
+  const TWO_FINGER_TAP_MAX_MS = 260;
+  const TWO_FINGER_TAP_MAX_MOVE_PX = 14;
+  const TWO_FINGER_TAP_MAX_SCALE_DELTA = 0.12;
+  let viewZoom = 1.0;
+  let viewPanX = 0.0;
+  let viewPanY = 0.0;
+  let panMode = false;
 
   function esc(val) {
     return String(val ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -288,6 +312,174 @@
     };
   }
 
+  function computeClampedViewport(zoom, panX, panY, stageW, stageH, baseDrawW, baseDrawH) {
+    const z = Math.max(MIN_VIEW_ZOOM, Math.min(MAX_VIEW_ZOOM, Number.isFinite(zoom) ? zoom : 1.0));
+    if (z <= 1.001) {
+      return { zoom: 1.0, panX: 0.0, panY: 0.0 };
+    }
+    const maxPanX = Math.max(0, (baseDrawW * z - stageW) / 2);
+    const maxPanY = Math.max(0, (baseDrawH * z - stageH) / 2);
+    const cx = Number.isFinite(panX) ? Math.max(-maxPanX, Math.min(maxPanX, panX)) : 0.0;
+    const cy = Number.isFinite(panY) ? Math.max(-maxPanY, Math.min(maxPanY, panY)) : 0.0;
+    return { zoom: z, panX: cx, panY: cy };
+  }
+
+  function computeZoomAroundPoint(state, nextZoom, clientX, clientY, stageRect, baseDrawW, baseDrawH) {
+    const oldZoom = Math.max(MIN_VIEW_ZOOM, Number.isFinite(state.zoom) ? state.zoom : 1.0);
+    const targetZoom = Math.max(MIN_VIEW_ZOOM, Math.min(MAX_VIEW_ZOOM, Number.isFinite(nextZoom) ? nextZoom : 1.0));
+    const cx = stageRect.left + stageRect.width / 2;
+    const cy = stageRect.top + stageRect.height / 2;
+    const ax = clientX - cx;
+    const ay = clientY - cy;
+    const newPanX = ax - ((ax - state.panX) / oldZoom) * targetZoom;
+    const newPanY = ay - ((ay - state.panY) / oldZoom) * targetZoom;
+    return computeClampedViewport(targetZoom, newPanX, newPanY, stageRect.width, stageRect.height, baseDrawW, baseDrawH);
+  }
+
+  function computePinchViewportUpdate(state, prevP1, prevP2, currP1, currP2, stageRect, baseDrawW, baseDrawH) {
+    const oldZoom = Math.max(MIN_VIEW_ZOOM, Number.isFinite(state.zoom) ? state.zoom : 1.0);
+    const prevDist = Math.hypot(prevP2.x - prevP1.x, prevP2.y - prevP1.y);
+    const currDist = Math.hypot(currP2.x - currP1.x, currP2.y - currP1.y);
+    const scaleFactor = prevDist > 4 ? (currDist / prevDist) : 1.0;
+    const targetZoom = Math.max(MIN_VIEW_ZOOM, Math.min(MAX_VIEW_ZOOM, oldZoom * scaleFactor));
+    const prevMidX = (prevP1.x + prevP2.x) / 2;
+    const prevMidY = (prevP1.y + prevP2.y) / 2;
+    const currMidX = (currP1.x + currP2.x) / 2;
+    const currMidY = (currP1.y + currP2.y) / 2;
+    const cx = stageRect.left + stageRect.width / 2;
+    const cy = stageRect.top + stageRect.height / 2;
+    const ax = prevMidX - cx;
+    const ay = prevMidY - cy;
+    const newPanX = (currMidX - cx) - ((ax - state.panX) / oldZoom) * targetZoom;
+    const newPanY = (currMidY - cy) - ((ay - state.panY) / oldZoom) * targetZoom;
+    return computeClampedViewport(targetZoom, newPanX, newPanY, stageRect.width, stageRect.height, baseDrawW, baseDrawH);
+  }
+
+  function mapClientPointToAbs(clientX, clientY, rect, canvasW, canvasH, currentScaleMode, isIntegerScale) {
+    const cw = rect.width;
+    const ch = rect.height;
+    const vw = canvasW || 1280;
+    const vh = canvasH || 720;
+    let drawW = cw;
+    let drawH = ch;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (!isIntegerScale) {
+      const va = vw / vh;
+      const ca = cw / ch;
+      if (currentScaleMode === 'fit') {
+        if (ca > va) {
+          drawH = ch;
+          drawW = ch * va;
+          offsetX = (cw - drawW) / 2;
+        } else {
+          drawW = cw;
+          drawH = cw / va;
+          offsetY = (ch - drawH) / 2;
+        }
+      } else {
+        if (ca > va) {
+          drawW = cw;
+          drawH = cw / va;
+          offsetY = (ch - drawH) / 2;
+        } else {
+          drawH = ch;
+          drawW = ch * va;
+          offsetX = (cw - drawW) / 2;
+        }
+      }
+    }
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left - offsetX) / Math.max(1, drawW)));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top - offsetY) / Math.max(1, drawH)));
+    return {
+      x: Math.round(nx * 65535),
+      y: Math.round(ny * 65535),
+    };
+  }
+
+  function getBaseDrawDimensions() {
+    const stageRect = stageEl ? stageEl.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    const sw = Math.max(0, stageRect.width);
+    const sh = Math.max(0, stageRect.height);
+    const vw = canvas ? (canvas.width || 1280) : 1280;
+    const vh = canvas ? (canvas.height || 720) : 720;
+    if (integerScale && scaleMode === 'fit') {
+      const fit = computeIntegerFitRect(sw, sh, vw, vh, true);
+      return { stageRect, baseDrawW: fit.width, baseDrawH: fit.height };
+    }
+    const va = vw / Math.max(1, vh);
+    const sa = sw / Math.max(1, sh);
+    if (scaleMode === 'fit') {
+      if (sa > va) {
+        return { stageRect, baseDrawW: sh * va, baseDrawH: sh };
+      }
+      return { stageRect, baseDrawW: sw, baseDrawH: sw / va };
+    }
+    if (sa > va) {
+      return { stageRect, baseDrawW: sw, baseDrawH: sw / va };
+    }
+    return { stageRect, baseDrawW: sh * va, baseDrawH: sh };
+  }
+
+  function updateViewportControls() {
+    if (zoomResetBtn) {
+      zoomResetBtn.textContent = `${Math.round(viewZoom * 100)}%`;
+      zoomResetBtn.classList.toggle('active', viewZoom > 1.001);
+    }
+    if (zoomOutBtn) {
+      zoomOutBtn.disabled = viewZoom <= MIN_VIEW_ZOOM + 0.001;
+    }
+    if (zoomInBtn) {
+      zoomInBtn.disabled = viewZoom >= MAX_VIEW_ZOOM - 0.001;
+    }
+    if (panModeBtn) {
+      panModeBtn.classList.toggle('active', panMode);
+    }
+    if (canvas) {
+      canvas.classList.toggle('pan-mode', panMode);
+    }
+  }
+
+  function applyViewportTransform() {
+    if (!canvas) return;
+    const dims = getBaseDrawDimensions();
+    const clamped = computeClampedViewport(
+      viewZoom,
+      viewPanX,
+      viewPanY,
+      dims.stageRect.width,
+      dims.stageRect.height,
+      dims.baseDrawW,
+      dims.baseDrawH,
+    );
+    viewZoom = clamped.zoom;
+    viewPanX = clamped.panX;
+    viewPanY = clamped.panY;
+    canvas.style.transform = viewZoom <= 1.001
+      ? ''
+      : `translate3d(${viewPanX.toFixed(2)}px, ${viewPanY.toFixed(2)}px, 0) scale(${viewZoom.toFixed(4)})`;
+    refreshCanvasRect();
+    updateViewportControls();
+  }
+
+  function resetViewportTransform() {
+    viewZoom = 1.0;
+    viewPanX = 0.0;
+    viewPanY = 0.0;
+    applyViewportTransform();
+  }
+
+  function setPanMode(enabled) {
+    panMode = Boolean(enabled);
+    if (panMode && canvas && document.pointerLockElement === canvas) {
+      document.exitPointerLock();
+    }
+    if (canvas && !panMode) {
+      canvas.classList.remove('panning');
+    }
+    updateViewportControls();
+  }
+
   function refreshCanvasRect() {
     if (!canvas) return;
     const r = canvas.getBoundingClientRect();
@@ -307,7 +499,7 @@
       canvas.style.width = '';
       canvas.style.height = '';
     }
-    refreshCanvasRect();
+    applyViewportTransform();
   }
 
   function syncPixelatedElements(nearest) {
@@ -462,6 +654,10 @@
   const navHomeBtn = document.getElementById('navHomeBtn');
   const navRecentsBtn = document.getElementById('navRecentsBtn');
   const scaleBtn = document.getElementById('scaleBtn');
+  const zoomOutBtn = document.getElementById('zoomOutBtn');
+  const zoomResetBtn = document.getElementById('zoomResetBtn');
+  const zoomInBtn = document.getElementById('zoomInBtn');
+  const panModeBtn = document.getElementById('panModeBtn');
   const fullscreenBtn = document.getElementById('fullscreenBtn');
   const releaseBtn = document.getElementById('releaseBtn');
   const hideHudBtn = document.getElementById('hideHudBtn');
@@ -478,6 +674,15 @@
   let drawRemoteCursor = true;
   let autoModeSetForSession = false;
   let touchPointerDown = false;
+  const activeTouches = new Map();
+  let pinchState = null;
+  let pendingTouch = null;
+  let touchRemoteDown = false;
+  let touchRemotePointerId = null;
+  let touchCooldownUntilAllUp = false;
+  let panDragPointerId = null;
+  let panDragLastX = 0;
+  let panDragLastY = 0;
   let decoder = null;
   let currentCodecString = '';
   let waitingForKeyframe = true;
@@ -825,45 +1030,15 @@
   function mapCanvasToAbs(ev) {
     const rect = canvasRectCache || canvas.getBoundingClientRect();
     if (!canvasRectCache && rect.width > 0 && rect.height > 0) canvasRectCache = rect;
-    const cw = rect.width;
-    const ch = rect.height;
-    const vw = canvas.width || 1280;
-    const vh = canvas.height || 720;
-    let drawW = cw;
-    let drawH = ch;
-    let offsetX = 0;
-    let offsetY = 0;
-    if (!canvas.classList.contains('integer-scale')) {
-      const va = vw / vh;
-      const ca = cw / ch;
-      if (scaleMode === 'fit') {
-        if (ca > va) {
-          drawH = ch;
-          drawW = ch * va;
-          offsetX = (cw - drawW) / 2;
-        } else {
-          drawW = cw;
-          drawH = cw / va;
-          offsetY = (ch - drawH) / 2;
-        }
-      } else {
-        if (ca > va) {
-          drawW = cw;
-          drawH = cw / va;
-          offsetY = (ch - drawH) / 2;
-        } else {
-          drawH = ch;
-          drawW = ch * va;
-          offsetX = (cw - drawW) / 2;
-        }
-      }
-    }
-    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left - offsetX) / Math.max(1, drawW)));
-    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top - offsetY) / Math.max(1, drawH)));
-    return {
-      x: Math.round(nx * 65535),
-      y: Math.round(ny * 65535),
-    };
+    return mapClientPointToAbs(
+      ev.clientX,
+      ev.clientY,
+      rect,
+      canvas.width || 1280,
+      canvas.height || 720,
+      scaleMode,
+      canvas.classList.contains('integer-scale'),
+    );
   }
 
   function mapJsMouseButton(jsBtn) {
@@ -1187,9 +1362,11 @@
   });
 
   disconnectBtn.addEventListener('click', () => {
+    clearTouchGestureState();
     flushPendingMouse(true);
     flushPendingAbs(true);
     stopAudioPlayback();
+    resetViewportTransform();
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock();
     }
@@ -1232,8 +1409,45 @@
     }
     canvas.classList.toggle('fill', scaleMode === 'fill');
     scaleBtn.textContent = scaleMode === 'fit' ? 'Fit' : 'Fill';
+    resetViewportTransform();
     applyCanvasLayout();
   });
+
+  function stepZoom(direction) {
+    const dims = getBaseDrawDimensions();
+    let nextZoom = viewZoom;
+    if (direction > 0) {
+      nextZoom = VIEW_ZOOM_STEPS.find((z) => z > viewZoom + 0.01) ?? MAX_VIEW_ZOOM;
+    } else {
+      for (let i = VIEW_ZOOM_STEPS.length - 1; i >= 0; i--) {
+        if (VIEW_ZOOM_STEPS[i] < viewZoom - 0.01) {
+          nextZoom = VIEW_ZOOM_STEPS[i];
+          break;
+        }
+      }
+      if (nextZoom >= viewZoom) nextZoom = MIN_VIEW_ZOOM;
+    }
+    const centerX = dims.stageRect.left + dims.stageRect.width / 2;
+    const centerY = dims.stageRect.top + dims.stageRect.height / 2;
+    const next = computeZoomAroundPoint(
+      { zoom: viewZoom, panX: viewPanX, panY: viewPanY },
+      nextZoom,
+      centerX,
+      centerY,
+      dims.stageRect,
+      dims.baseDrawW,
+      dims.baseDrawH,
+    );
+    viewZoom = next.zoom;
+    viewPanX = next.panX;
+    viewPanY = next.panY;
+    applyViewportTransform();
+  }
+
+  zoomOutBtn.addEventListener('click', () => stepZoom(-1));
+  zoomInBtn.addEventListener('click', () => stepZoom(1));
+  zoomResetBtn.addEventListener('click', () => resetViewportTransform());
+  panModeBtn.addEventListener('click', () => setPanMode(!panMode));
 
   fullscreenBtn.addEventListener('click', () => {
     if (document.fullscreenElement) {
@@ -1252,12 +1466,87 @@
   });
 
   releaseBtn.addEventListener('click', () => {
+    clearTouchGestureState();
     flushPendingMouse(true);
     flushPendingAbs(true);
     sendJson({ type: 'release_all' });
   });
   hideHudBtn.addEventListener('click', () => setHudVisible(false));
   showHudBtn.addEventListener('click', () => setHudVisible(true));
+
+  function clearPendingTouch() {
+    if (pendingTouch && pendingTouch.timer) {
+      clearTimeout(pendingTouch.timer);
+    }
+    pendingTouch = null;
+  }
+
+  function clearTouchGestureState() {
+    clearPendingTouch();
+    if (touchRemoteDown && connected) {
+      flushPendingAbs(true);
+      sendMouseBtnBin(0, false);
+    }
+    activeTouches.clear();
+    pinchState = null;
+    touchRemoteDown = false;
+    touchRemotePointerId = null;
+    touchPointerDown = false;
+    touchCooldownUntilAllUp = false;
+    panDragPointerId = null;
+    if (canvas) canvas.classList.remove('panning');
+  }
+
+  function getFirstTwoTouches() {
+    const it = activeTouches.values();
+    const first = it.next().value;
+    const second = it.next().value;
+    return first && second ? [first, second] : null;
+  }
+
+  function beginPinchGesture() {
+    clearPendingTouch();
+    if (touchRemoteDown && connected) {
+      flushPendingAbs(true);
+      sendMouseBtnBin(0, false);
+      touchRemoteDown = false;
+      touchRemotePointerId = null;
+      touchPointerDown = false;
+    }
+    panDragPointerId = null;
+    canvas.classList.remove('panning');
+    touchCooldownUntilAllUp = true;
+    const pair = getFirstTwoTouches();
+    if (!pair) return;
+    const [p1, p2] = pair;
+    pinchState = {
+      startAt: performance.now(),
+      startMidX: (p1.x + p2.x) / 2,
+      startMidY: (p1.y + p2.y) / 2,
+      startDist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+      prevP1: { x: p1.x, y: p1.y },
+      prevP2: { x: p2.x, y: p2.y },
+      maxMidMove: 0,
+      maxScaleDelta: 0,
+      isTapCandidate: !panMode && inputMode === 'pc',
+    };
+  }
+
+  function commitPendingTouchDown() {
+    if (!pendingTouch || !connected) {
+      clearPendingTouch();
+      return;
+    }
+    const ptInfo = pendingTouch;
+    clearPendingTouch();
+    if (touchCooldownUntilAllUp || activeTouches.size !== 1 || panMode) return;
+    touchRemoteDown = true;
+    touchRemotePointerId = ptInfo.pointerId;
+    touchPointerDown = true;
+    flushPendingAbs(true);
+    sendMouseAbsBin(ptInfo.absPt.x, ptInfo.absPt.y);
+    sendMouseBtnBin(0, true);
+  }
 
   canvas.addEventListener('contextmenu', (ev) => {
     ev.preventDefault();
@@ -1266,7 +1555,53 @@
     }
   });
 
-  canvas.addEventListener('pointerdown', (ev) => {
+  const gestureTarget = stageEl || canvas;
+  gestureTarget.addEventListener('pointerdown', (ev) => {
+    if (ev.target !== canvas && ev.target !== stageEl) return;
+
+    if (ev.pointerType === 'touch') {
+      ev.preventDefault();
+      gestureTarget.setPointerCapture?.(ev.pointerId);
+      activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, startX: ev.clientX, startY: ev.clientY });
+
+      if (activeTouches.size >= 2) {
+        beginPinchGesture();
+        return;
+      }
+
+      if (touchCooldownUntilAllUp) return;
+
+      if (panMode) {
+        panDragPointerId = ev.pointerId;
+        panDragLastX = ev.clientX;
+        panDragLastY = ev.clientY;
+        canvas.classList.add('panning');
+        return;
+      }
+
+      if (!connected) return;
+      canvas.focus({ preventScroll: true });
+      const absPt = mapCanvasToAbs(ev);
+      pendingTouch = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        absPt,
+        timer: setTimeout(commitPendingTouchDown, TOUCH_GESTURE_GRACE_MS),
+      };
+      return;
+    }
+
+    if (panMode && document.pointerLockElement !== canvas && ev.button === 0) {
+      ev.preventDefault();
+      gestureTarget.setPointerCapture?.(ev.pointerId);
+      panDragPointerId = ev.pointerId;
+      panDragLastX = ev.clientX;
+      panDragLastY = ev.clientY;
+      canvas.classList.add('panning');
+      return;
+    }
+
     if (!connected) return;
     if (inputMode === 'touch') {
       if (ev.button !== 0) return;
@@ -1294,7 +1629,91 @@
   });
 
   function handlePointerMoveEvent(ev) {
-    if (!connected) return;
+    if (ev.pointerType === 'touch') {
+      if (activeTouches.has(ev.pointerId)) {
+        const entry = activeTouches.get(ev.pointerId);
+        entry.x = ev.clientX;
+        entry.y = ev.clientY;
+      }
+
+      if (activeTouches.size >= 2 && pinchState) {
+        ev.preventDefault();
+        const pair = getFirstTwoTouches();
+        if (!pair) return;
+        const [p1, p2] = pair;
+        const dims = getBaseDrawDimensions();
+        const next = computePinchViewportUpdate(
+          { zoom: viewZoom, panX: viewPanX, panY: viewPanY },
+          pinchState.prevP1,
+          pinchState.prevP2,
+          p1,
+          p2,
+          dims.stageRect,
+          dims.baseDrawW,
+          dims.baseDrawH,
+        );
+        viewZoom = next.zoom;
+        viewPanX = next.panX;
+        viewPanY = next.panY;
+        applyViewportTransform();
+
+        const currMidX = (p1.x + p2.x) / 2;
+        const currMidY = (p1.y + p2.y) / 2;
+        const currDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        pinchState.maxMidMove = Math.max(pinchState.maxMidMove, Math.hypot(currMidX - pinchState.startMidX, currMidY - pinchState.startMidY));
+        if (pinchState.startDist > 4) {
+          pinchState.maxScaleDelta = Math.max(pinchState.maxScaleDelta, Math.abs(currDist / pinchState.startDist - 1.0));
+        }
+        pinchState.prevP1 = { x: p1.x, y: p1.y };
+        pinchState.prevP2 = { x: p2.x, y: p2.y };
+        return;
+      }
+
+      if (panDragPointerId === ev.pointerId) {
+        ev.preventDefault();
+        const dx = ev.clientX - panDragLastX;
+        const dy = ev.clientY - panDragLastY;
+        panDragLastX = ev.clientX;
+        panDragLastY = ev.clientY;
+        viewPanX += dx;
+        viewPanY += dy;
+        applyViewportTransform();
+        return;
+      }
+
+      if (touchCooldownUntilAllUp || !connected) return;
+
+      if (pendingTouch && pendingTouch.pointerId === ev.pointerId) {
+        if (Math.hypot(ev.clientX - pendingTouch.startX, ev.clientY - pendingTouch.startY) > 8) {
+          commitPendingTouchDown();
+        }
+        if (touchRemoteDown) {
+          ev.preventDefault();
+          scheduleAbsMouse(mapCanvasToAbs(ev));
+        }
+        return;
+      }
+
+      if (touchRemoteDown && touchRemotePointerId === ev.pointerId) {
+        ev.preventDefault();
+        scheduleAbsMouse(mapCanvasToAbs(ev));
+      }
+      return;
+    }
+
+    if (panDragPointerId === ev.pointerId) {
+      ev.preventDefault();
+      const dx = ev.clientX - panDragLastX;
+      const dy = ev.clientY - panDragLastY;
+      panDragLastX = ev.clientX;
+      panDragLastY = ev.clientY;
+      viewPanX += dx;
+      viewPanY += dy;
+      applyViewportTransform();
+      return;
+    }
+
+    if (!connected || panMode) return;
     if (inputMode === 'touch') {
       if (!touchPointerDown) return;
       ev.preventDefault();
@@ -1310,17 +1729,94 @@
     }
   }
   canvas.addEventListener('pointerrawupdate', (ev) => {
-    if (ev.pointerType === 'mouse' || inputMode === 'pc') {
+    if (ev.pointerType === 'mouse' && !panMode && activeTouches.size === 0) {
       rawPointerActive = true;
       handlePointerMoveEvent(ev);
     }
   });
-  canvas.addEventListener('pointermove', (ev) => {
-    if (rawPointerActive && ev.pointerType === 'mouse') return;
+  gestureTarget.addEventListener('pointermove', (ev) => {
+    if (rawPointerActive && ev.pointerType === 'mouse' && !panMode && activeTouches.size === 0) return;
     handlePointerMoveEvent(ev);
   });
 
   function endPointer(ev) {
+    if (ev.pointerType === 'touch') {
+      const wasPinch = pinchState;
+      activeTouches.delete(ev.pointerId);
+      try { gestureTarget.releasePointerCapture?.(ev.pointerId); } catch (_) {}
+
+      if (panDragPointerId === ev.pointerId) {
+        panDragPointerId = null;
+        canvas.classList.remove('panning');
+      }
+
+      if (activeTouches.size < 2 && pinchState) {
+        const dt = performance.now() - pinchState.startAt;
+        const canRightClick = connected
+          && pinchState.isTapCandidate
+          && dt <= TWO_FINGER_TAP_MAX_MS
+          && pinchState.maxMidMove <= TWO_FINGER_TAP_MAX_MOVE_PX
+          && pinchState.maxScaleDelta <= TWO_FINGER_TAP_MAX_SCALE_DELTA;
+        if (canRightClick && activeTouches.size === 0) {
+          const rect = canvasRectCache || canvas.getBoundingClientRect();
+          const pt = mapClientPointToAbs(
+            pinchState.startMidX,
+            pinchState.startMidY,
+            rect,
+            canvas.width || 1280,
+            canvas.height || 720,
+            scaleMode,
+            canvas.classList.contains('integer-scale'),
+          );
+          flushPendingAbs(true);
+          sendMouseAbsBin(pt.x, pt.y);
+          sendMouseBtnBin(1, true);
+          sendMouseBtnBin(1, false);
+          pinchState = null;
+        } else if (activeTouches.size === 0) {
+          pinchState = null;
+        }
+      }
+
+      if (pendingTouch && pendingTouch.pointerId === ev.pointerId) {
+        if (ev.type === 'pointerup' && connected && !touchCooldownUntilAllUp && !wasPinch) {
+          const absPt = pendingTouch.absPt;
+          clearPendingTouch();
+          flushPendingAbs(true);
+          sendMouseAbsBin(absPt.x, absPt.y);
+          sendMouseBtnBin(0, true);
+          sendMouseBtnBin(0, false);
+        } else {
+          clearPendingTouch();
+        }
+      }
+
+      if (touchRemoteDown && touchRemotePointerId === ev.pointerId) {
+        touchRemoteDown = false;
+        touchRemotePointerId = null;
+        touchPointerDown = false;
+        if (connected) {
+          flushPendingAbs(true);
+          const pt = mapCanvasToAbs(ev);
+          sendMouseAbsBin(pt.x, pt.y);
+          sendMouseBtnBin(0, false);
+        }
+      }
+
+      if (activeTouches.size === 0) {
+        pinchState = null;
+        touchCooldownUntilAllUp = false;
+      }
+      return;
+    }
+
+    if (panDragPointerId === ev.pointerId) {
+      panDragPointerId = null;
+      canvas.classList.remove('panning');
+      try { gestureTarget.releasePointerCapture?.(ev.pointerId); } catch (_) {}
+      return;
+    }
+
     if (inputMode === 'touch') {
       if (!touchPointerDown) return;
       touchPointerDown = false;
@@ -1343,10 +1839,29 @@
       sendMouseBtnBin(mapJsMouseButton(ev.button), false);
     }
   }
-  canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', endPointer);
+  gestureTarget.addEventListener('pointerup', endPointer);
+  gestureTarget.addEventListener('pointercancel', endPointer);
 
   canvas.addEventListener('wheel', (ev) => {
+    if (ev.ctrlKey && document.pointerLockElement !== canvas) {
+      ev.preventDefault();
+      const dims = getBaseDrawDimensions();
+      const factor = Math.exp(-ev.deltaY * 0.004);
+      const next = computeZoomAroundPoint(
+        { zoom: viewZoom, panX: viewPanX, panY: viewPanY },
+        viewZoom * factor,
+        ev.clientX,
+        ev.clientY,
+        dims.stageRect,
+        dims.baseDrawW,
+        dims.baseDrawH,
+      );
+      viewZoom = next.zoom;
+      viewPanX = next.panX;
+      viewPanY = next.panY;
+      applyViewportTransform();
+      return;
+    }
     if (!connected) return;
     ev.preventDefault();
     if (inputMode === 'pc' && document.pointerLockElement === canvas) {
@@ -1409,8 +1924,8 @@
   });
 
   window.addEventListener('blur', () => {
+    clearTouchGestureState();
     if (connected) {
-      touchPointerDown = false;
       flushPendingMouse(true);
       flushPendingAbs(true);
       sendJson({ type: 'release_all' });
@@ -1418,6 +1933,7 @@
   });
 
   setInputMode(inputMode);
+  updateViewportControls();
   connectWs();
 })();
 </script>
