@@ -723,6 +723,7 @@ if ($cmd === 'serve') {
         'ipc-state',
         'ipc-listen',
         'ipc-token',
+        'voice-listen',
         'delegate-peer',
         'worker-timeout',
         'jobs-file',
@@ -749,6 +750,7 @@ if ($cmd === 'serve') {
     $autoUpdateInterval = $noAutoUpdate ? 0 : max(0, (int) ($opts['values']['auto-update-interval'] ?? 300));
     $workerTimeout = max(0.1, (float) ($opts['values']['worker-timeout'] ?? 2.0));
     $ipcListen = isset($opts['values']['ipc-listen']) ? trim($opts['values']['ipc-listen']) : null;
+    $voiceListen = isset($opts['values']['voice-listen']) ? trim($opts['values']['voice-listen']) : null;
     $delegatePeerOpt = isset($opts['values']['delegate-peer']) ? trim($opts['values']['delegate-peer']) : null;
     $jobsFileOpt = isset($opts['values']['jobs-file']) && trim($opts['values']['jobs-file']) !== ''
         ? trim($opts['values']['jobs-file'])
@@ -1458,6 +1460,16 @@ if ($cmd === 'serve') {
                 fwrite(STDERR, 'Invalid --ipc-listen address: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
                 exit(1);
             }
+        }
+    }
+
+    if ($voiceListen !== null && $voiceListen !== '') {
+        try {
+            $voiceAddr = $serveNode->startVoiceRouterServer($voiceListen);
+            fwrite(STDERR, "[rigmesh] Voice router listening on {$voiceAddr}\n");
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Failed to start voice router listener: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
         }
     }
 

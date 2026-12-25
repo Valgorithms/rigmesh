@@ -29,6 +29,8 @@ use Valgorithms\Rigmesh\Audio\Model\AudioSampleFormat;
 use Valgorithms\Rigmesh\Audio\Model\AudioStripState;
 use Valgorithms\Rigmesh\Audio\Recording\WavRecorder;
 use Valgorithms\Rigmesh\Audio\Scene\AudioSceneManager;
+use Valgorithms\Rigmesh\Audio\Voice\ProximityVoiceRouter;
+use Valgorithms\Rigmesh\Audio\Voice\ProximityVoiceServer;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\CommandRouter;
 use Valgorithms\Rigmesh\Discord\DiscordLogSink;
@@ -123,6 +125,7 @@ final class Node
         'audio-record-stop', 'audio-stream-open', 'audio-stream-close', 'audio-read',
         'audio-write', 'audio-panic-mute', 'audio-engine-start', 'audio-engine-stop',
         'audio-auto-bind',
+        'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
         'capabilities', 'delegate', 'shutdown',
     ];
     public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
@@ -178,6 +181,9 @@ final class Node
     private ?AudioServer $audioServer = null;
     private ?AudioSceneManager $audioScenes = null;
     private ?TimerInterface $audioRecorderTimer = null;
+    private ?ProximityVoiceRouter $voiceRouter = null;
+    private ?ProximityVoiceServer $voiceRouterServer = null;
+    private ?TimerInterface $voiceRouterTickTimer = null;
     /** @var array<int, array<string, mixed>> */
     private array $localAudioStreams = [];
     private int $nextLocalAudioStreamId = 1;
@@ -225,6 +231,7 @@ final class Node
         ?AudioMixerEngine $audioMixer = null,
         ?AudioServer $audioServer = null,
         ?JobDispatcher $jobDispatcher = null,
+        ?ProximityVoiceRouter $voiceRouter = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -276,6 +283,7 @@ final class Node
             );
         }
         $this->signals = new SignalController();
+        $this->voiceRouter = $voiceRouter;
         $this->signals->onShutdown(function (string $reason): void {
             $this->logger->info("Shutdown triggered ({$reason}).");
             $this->stop();
@@ -873,6 +881,10 @@ final class Node
                     'audio-auto-bind',
                 ], true)) {
                     $conn->end($codec->encode($this->handleLocalAudioIpc($op, $req)));
+                } elseif (in_array($op, [
+                    'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
+                ], true)) {
+                    $conn->end($codec->encode($this->handleLocalVoiceRouterIpc($op, $req)));
                 } elseif ($op === 'capabilities') {
                     $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($conn, $codec): void {
                         $conn->end($codec->encode(new Frame([
@@ -2387,6 +2399,102 @@ final class Node
         return $this->audioServer;
     }
 
+    public function voiceRouter(): ProximityVoiceRouter
+    {
+        if ($this->voiceRouter === null) {
+            $this->voiceRouter = new ProximityVoiceRouter();
+        }
+        if ($this->voiceRouterTickTimer === null && $this->voiceRouterServer === null && !$this->stopped) {
+            $this->voiceRouterTickTimer = $this->loop->addPeriodicTimer(
+                ProximityVoiceServer::TICK_INTERVAL_SECONDS,
+                function (): void {
+                    $this->voiceRouter?->tick();
+                },
+            );
+        }
+
+        return $this->voiceRouter;
+    }
+
+    public function startVoiceRouterServer(string $uri = '127.0.0.1:0'): string
+    {
+        $bare = str_starts_with($uri, 'tcp://') ? substr($uri, 6) : $uri;
+        $isLoopback = str_starts_with($bare, '127.0.0.1:') || str_starts_with($bare, '[::1]:');
+        if (!$isLoopback && !$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start non-loopback voice router listener: SharePolicy disables network sharing.');
+        }
+        if ($this->voiceRouterServer === null) {
+            if ($this->voiceRouterTickTimer !== null) {
+                $this->loop->cancelTimer($this->voiceRouterTickTimer);
+                $this->voiceRouterTickTimer = null;
+            }
+            $this->voiceRouterServer = new ProximityVoiceServer($this->voiceRouter(), $this->loop);
+        }
+
+        return $this->voiceRouterServer->listen($uri);
+    }
+
+    private function handleLocalVoiceRouterIpc(string $op, Frame $req): Frame
+    {
+        $router = $this->voiceRouter();
+        $h = $req->header;
+
+        try {
+            return match ($op) {
+                'voice_router_roster' => (function () use ($router, $h): Frame {
+                    $world = (string) ($h['world'] ?? '');
+                    $members = is_array($h['members'] ?? null) ? array_values($h['members']) : [];
+                    $matrix = is_array($h['matrix'] ?? null) ? array_values($h['matrix']) : [];
+                    $gen = (int) ($h['gen'] ?? 0);
+                    $res = $router->applyRoster($world, $members, $matrix, $gen);
+                    if ($this->voiceRouterServer !== null) {
+                        foreach ($res['revoked'] as $revokedUser) {
+                            $this->voiceRouterServer->disconnectUser($world, $revokedUser);
+                        }
+                    }
+
+                    return new Frame(['ok' => true, ...$res]);
+                })(),
+                'voice_router_grant' => (static function () use ($router, $h): Frame {
+                    $res = $router->grantSession(
+                        world: (string) ($h['world'] ?? ''),
+                        ckey: (string) ($h['ckey'] ?? ''),
+                        userId: (string) ($h['user_id'] ?? ''),
+                        sessionToken: (string) ($h['session_token'] ?? ''),
+                        ttlSeconds: (int) ($h['ttl_seconds'] ?? 300),
+                    );
+
+                    return new Frame(['ok' => true, ...$res]);
+                })(),
+                'voice_router_revoke' => (function () use ($router, $h): Frame {
+                    $world = (string) ($h['world'] ?? '');
+                    $userId = (string) ($h['user_id'] ?? '');
+                    $revoked = $router->revokeMember($world, $userId);
+                    $disconnected = $this->voiceRouterServer?->disconnectUser($world, $userId) ?? 0;
+
+                    return new Frame([
+                        'ok' => true,
+                        'world' => $world,
+                        'user_id' => $userId,
+                        'revoked' => $revoked,
+                        'disconnected' => $disconnected,
+                    ]);
+                })(),
+                'voice_router_status' => new Frame([
+                    ...$router->status(),
+                    'listening' => $this->voiceRouterServer !== null && $this->voiceRouterServer->address() !== null,
+                    'address' => $this->voiceRouterServer?->address(),
+                ]),
+                default => new Frame(['ok' => false, 'error' => "Unsupported voice router op '{$op}'."]),
+            };
+        } catch (Throwable $e) {
+            return new Frame([
+                'ok' => false,
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]);
+        }
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -2892,6 +3000,14 @@ final class Node
         $this->guestSessions->kickAllGuests($this->trustStore);
         $this->localAudioStreams = [];
         $this->cancelAudioRecorderTimer();
+        if ($this->voiceRouterTickTimer !== null) {
+            $this->loop->cancelTimer($this->voiceRouterTickTimer);
+            $this->voiceRouterTickTimer = null;
+        }
+        if ($this->voiceRouterServer !== null) {
+            $this->voiceRouterServer->close();
+            $this->voiceRouterServer = null;
+        }
         if ($this->audioServer !== null) {
             $this->audioServer->close();
             $this->audioServer->driver->close();
