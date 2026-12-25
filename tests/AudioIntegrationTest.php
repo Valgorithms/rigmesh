@@ -475,7 +475,9 @@ final class AudioIntegrationTest extends TestCase
             self::assertSame('updated', $r1['results']['audio_engine']['status']);
             self::assertSame('good-audio-v0.1.0', file_get_contents($target));
             self::assertSame('0.1.0', trim((string) file_get_contents($target . '.version')));
-            self::assertSame(0755, fileperms($target) & 0777);
+            if (PHP_OS_FAMILY !== 'Windows') {
+                self::assertSame(0755, fileperms($target) & 0777);
+            }
 
             $r2 = $updater->sync(targetsOverride: $targets);
             self::assertSame(0, $r2['updated_count']);
