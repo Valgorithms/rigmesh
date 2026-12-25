@@ -21,7 +21,9 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 /**
  * Async loopback-only RM01 client forwarding encrypted network workloads to a local worker process.
  *
- * Refuses non-loopback hosts and never includes auth tokens in errors, getters, or logs.
+ * Maintains a persistent keep-alive TCP connection with a serialized in-flight queue and
+ * one-shot reconnect if the server dropped an idle connection. Refuses non-loopback hosts
+ * and never includes auth tokens in errors, getters, or logs.
  */
 final class LocalRm01WorkerClient
 {
@@ -34,6 +36,17 @@ final class LocalRm01WorkerClient
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
     private readonly Connector $connector;
+
+    private ?ConnectionInterface $connection = null;
+    private bool $connecting = false;
+    private int $connectionGeneration = 0;
+    private string $buffer = '';
+
+    /** @var list<object{workload_id: string, payload: string, deferred: Deferred<Frame>, timer: ?TimerInterface, settled: bool, reused: bool, retried: bool}> */
+    private array $queue = [];
+
+    /** @var object{workload_id: string, payload: string, deferred: Deferred<Frame>, timer: ?TimerInterface, settled: bool, reused: bool, retried: bool}|null */
+    private ?object $inFlight = null;
 
     public function __construct(
         string $host,
@@ -140,111 +153,330 @@ final class LocalRm01WorkerClient
     }
 
     /**
+     * Close the persistent socket and reject any pending/in-flight requests.
+     *
+     * Safe to call repeatedly.
+     */
+    public function close(): void
+    {
+        $this->closeConnection();
+        $this->connecting = false;
+
+        $inFlight = $this->inFlight;
+        $this->inFlight = null;
+
+        $queued = $this->queue;
+        $this->queue = [];
+
+        if ($inFlight !== null) {
+            $this->rejectEntry($inFlight, 'local worker client closed');
+        }
+        foreach ($queued as $entry) {
+            $this->rejectEntry($entry, 'local worker client closed');
+        }
+    }
+
+    /**
      * @return PromiseInterface<Frame>
      */
     public function run(string $workloadId, string $payload): PromiseInterface
     {
         /** @var Deferred<Frame> $deferred */
         $deferred = new Deferred();
-        $settled = false;
-        /** @var ConnectionInterface|null $activeConn */
-        $activeConn = null;
-        /** @var TimerInterface|null $timer */
-        $timer = null;
 
-        $sanitize = function (string $msg): string {
-            $clean = PrivacySanitizer::sanitizeString($msg);
+        $entry = (object) [
+            'workload_id' => $workloadId,
+            'payload' => $payload,
+            'deferred' => $deferred,
+            'timer' => null,
+            'settled' => false,
+            'reused' => false,
+            'retried' => false,
+        ];
 
-            return $this->token !== '' ? str_replace($this->token, '[REDACTED]', $clean) : $clean;
-        };
-
-        $finishError = function (string $message) use (&$settled, &$activeConn, &$timer, $deferred, $sanitize): void {
-            if ($settled) {
+        $entry->timer = $this->loop->addTimer($this->timeout, function () use ($entry, $workloadId): void {
+            if ($entry->settled) {
                 return;
             }
-            $settled = true;
-            if ($timer !== null) {
-                $this->loop->cancelTimer($timer);
-                $timer = null;
+            if ($this->inFlight === $entry) {
+                $this->inFlight = null;
+                $this->closeConnection();
             }
-            if ($activeConn !== null) {
-                $activeConn->close();
-                $activeConn = null;
-            }
-            $deferred->reject(new RuntimeException($sanitize($message)));
-        };
-
-        $finishOk = function (Frame $frame) use (&$settled, &$activeConn, &$timer, $deferred): void {
-            if ($settled) {
-                return;
-            }
-            $settled = true;
-            if ($timer !== null) {
-                $this->loop->cancelTimer($timer);
-                $timer = null;
-            }
-            if ($activeConn !== null) {
-                $activeConn->close();
-                $activeConn = null;
-            }
-            $deferred->resolve($frame);
-        };
-
-        $timer = $this->loop->addTimer($this->timeout, static function () use ($finishError, $workloadId): void {
-            $finishError("local worker timed out for workload {$workloadId}");
+            $this->rejectEntry($entry, "local worker timed out for workload {$workloadId}");
+            $this->pump();
         });
 
+        $this->queue[] = $entry;
+        $this->pump();
+
+        return $deferred->promise();
+    }
+
+    private function pump(): void
+    {
+        $this->pumpReused();
+    }
+
+    private function ensureConnected(): void
+    {
+        if ($this->connecting || $this->connection !== null) {
+            return;
+        }
+
+        $this->connecting = true;
+        $connectGen = ++$this->connectionGeneration;
         $connectHost = str_contains($this->host, ':') ? "[{$this->host}]" : $this->host;
+
         $this->connector->connect("tcp://{$connectHost}:{$this->port}")->then(
-            function (ConnectionInterface $conn) use (&$settled, &$activeConn, $workloadId, $payload, $finishOk, $finishError): void {
-                if ($settled) {
+            function (ConnectionInterface $conn) use ($connectGen): void {
+                if ($connectGen !== $this->connectionGeneration) {
                     $conn->close();
 
                     return;
                 }
-                $activeConn = $conn;
-                $buffer = '';
 
-                $conn->on('data', function (string $chunk) use (&$buffer, $finishOk, $finishError): void {
-                    $buffer .= $chunk;
-                    try {
-                        $frames = $this->codec->drain($buffer);
-                    } catch (Throwable $e) {
-                        $finishError('invalid RM01 reply from local worker: ' . $e->getMessage());
+                $this->connecting = false;
+                $this->connection = $conn;
+                $this->buffer = '';
+                self::enableTcpNoDelay($conn);
 
+                $conn->on('data', function (string $chunk) use ($connectGen): void {
+                    if ($connectGen !== $this->connectionGeneration) {
                         return;
                     }
-                    if ($frames === []) {
+                    $this->handleData($chunk);
+                });
+
+                $conn->on('error', function (Throwable $e) use ($connectGen): void {
+                    if ($connectGen !== $this->connectionGeneration) {
                         return;
                     }
-                    $reply = $frames[0];
-                    if (isset($reply->header['error'])) {
-                        $finishError((string) $reply->header['error']);
+                    $this->handleConnectionLoss($connectGen, 'local worker connection error: ' . $e->getMessage());
+                });
 
+                $conn->on('close', function () use ($connectGen): void {
+                    if ($connectGen !== $this->connectionGeneration) {
                         return;
                     }
-                    $finishOk($reply);
+                    $this->handleConnectionLoss($connectGen, 'local worker closed connection early');
                 });
 
-                $conn->on('error', static function (Throwable $e) use ($finishError): void {
-                    $finishError('local worker connection error: ' . $e->getMessage());
-                });
-
-                $conn->on('close', static function () use ($finishError): void {
-                    $finishError('local worker closed connection early');
-                });
-
-                $conn->write($this->codec->encode(new Frame([
-                    'op' => 'run',
-                    'token' => $this->token,
-                    'workload_id' => $workloadId,
-                ], $payload)));
+                // First request dispatched immediately after connect is on a fresh socket.
+                $this->dispatchFreshOrQueued(isFresh: true);
             },
-            static function (Throwable $e) use ($finishError): void {
-                $finishError('local worker connect failed: ' . $e->getMessage());
+            function (Throwable $e) use ($connectGen): void {
+                if ($connectGen !== $this->connectionGeneration) {
+                    return;
+                }
+
+                $this->connecting = false;
+                $message = 'local worker connect failed: ' . $e->getMessage();
+                $pending = $this->queue;
+                $this->queue = [];
+                foreach ($pending as $entry) {
+                    $this->rejectEntry($entry, $message);
+                }
             },
         );
+    }
 
-        return $deferred->promise();
+    private function dispatchFreshOrQueued(bool $isFresh): void
+    {
+        if ($this->inFlight !== null || $this->connection === null) {
+            return;
+        }
+
+        while ($this->queue !== [] && $this->queue[0]->settled) {
+            array_shift($this->queue);
+        }
+
+        if ($this->queue === []) {
+            return;
+        }
+
+        $entry = array_shift($this->queue);
+        if ($entry === null || $entry->settled) {
+            return;
+        }
+
+        $entry->reused = !$isFresh;
+        $this->inFlight = $entry;
+        $conn = $this->connection;
+
+        try {
+            $conn->write($this->codec->encode(new Frame([
+                'op' => 'run',
+                'token' => $this->token,
+                'workload_id' => $entry->workload_id,
+            ], $entry->payload)));
+        } catch (Throwable $e) {
+            $this->handleConnectionLoss($this->connectionGeneration, 'local worker connection error: ' . $e->getMessage());
+        }
+    }
+
+    private function handleData(string $chunk): void
+    {
+        if ($this->inFlight === null) {
+            // Unexpected unsolicited data while idle; drop socket to avoid desync.
+            if ($chunk !== '') {
+                $this->closeConnection();
+            }
+
+            return;
+        }
+
+        $this->buffer .= $chunk;
+        try {
+            $frames = $this->codec->drain($this->buffer);
+        } catch (Throwable $e) {
+            $entry = $this->inFlight;
+            $this->inFlight = null;
+            $this->closeConnection();
+            $this->rejectEntry($entry, 'invalid RM01 reply from local worker: ' . $e->getMessage());
+            $this->pumpReused();
+
+            return;
+        }
+
+        if ($frames === []) {
+            return;
+        }
+
+        $reply = $frames[0];
+        $unexpectedExtra = count($frames) > 1 || $this->buffer !== '';
+
+        $entry = $this->inFlight;
+        $this->inFlight = null;
+
+        if ($unexpectedExtra) {
+            $this->closeConnection();
+        }
+
+        if (isset($reply->header['error'])) {
+            $this->rejectEntry($entry, (string) $reply->header['error']);
+        } else {
+            $this->resolveEntry($entry, $reply);
+        }
+
+        $this->pumpReused();
+    }
+
+    private function handleConnectionLoss(int $generation, string $message): void
+    {
+        if ($generation !== $this->connectionGeneration) {
+            return;
+        }
+
+        $entry = $this->inFlight;
+        $this->inFlight = null;
+        $this->closeConnection();
+
+        if ($entry === null) {
+            return;
+        }
+
+        if (!$entry->settled && $entry->reused && !$entry->retried) {
+            // One-shot transparent reconnect when a previously healthy idle connection was dropped.
+            $entry->retried = true;
+            $entry->reused = false;
+            array_unshift($this->queue, $entry);
+            $this->pumpReused();
+
+            return;
+        }
+
+        $this->rejectEntry($entry, $message);
+        $this->pumpReused();
+    }
+
+    private function pumpReused(): void
+    {
+        if ($this->inFlight !== null) {
+            return;
+        }
+
+        while ($this->queue !== [] && $this->queue[0]->settled) {
+            array_shift($this->queue);
+        }
+
+        if ($this->queue === []) {
+            return;
+        }
+
+        if ($this->connection === null) {
+            $this->ensureConnected();
+
+            return;
+        }
+
+        $this->dispatchFreshOrQueued(isFresh: false);
+    }
+
+    private function closeConnection(): void
+    {
+        $this->connectionGeneration++;
+        $this->buffer = '';
+        $conn = $this->connection;
+        $this->connection = null;
+        if ($conn !== null) {
+            $conn->close();
+        }
+    }
+
+    /**
+     * @param object{workload_id: string, payload: string, deferred: Deferred<Frame>, timer: ?TimerInterface, settled: bool, reused: bool, retried: bool} $entry
+     */
+    private function resolveEntry(object $entry, Frame $frame): void
+    {
+        if ($entry->settled) {
+            return;
+        }
+        $entry->settled = true;
+        if ($entry->timer !== null) {
+            $this->loop->cancelTimer($entry->timer);
+            $entry->timer = null;
+        }
+        $entry->deferred->resolve($frame);
+    }
+
+    /**
+     * @param object{workload_id: string, payload: string, deferred: Deferred<Frame>, timer: ?TimerInterface, settled: bool, reused: bool, retried: bool} $entry
+     */
+    private function rejectEntry(object $entry, string $message): void
+    {
+        if ($entry->settled) {
+            return;
+        }
+        $entry->settled = true;
+        if ($entry->timer !== null) {
+            $this->loop->cancelTimer($entry->timer);
+            $entry->timer = null;
+        }
+        $entry->deferred->reject(new RuntimeException($this->sanitize($message)));
+    }
+
+    private function sanitize(string $msg): string
+    {
+        $clean = PrivacySanitizer::sanitizeString($msg);
+
+        return $this->token !== '' ? str_replace($this->token, '[REDACTED]', $clean) : $clean;
+    }
+
+    private static function enableTcpNoDelay(ConnectionInterface $conn): void
+    {
+        if (!isset($conn->stream) || !is_resource($conn->stream)) {
+            return;
+        }
+        if (!function_exists('socket_import_stream') || !function_exists('socket_set_option') || !defined('SOL_TCP') || !defined('TCP_NODELAY')) {
+            return;
+        }
+        try {
+            $sock = @socket_import_stream($conn->stream);
+            if ($sock !== false) {
+                @socket_set_option($sock, SOL_TCP, TCP_NODELAY, 1);
+            }
+        } catch (Throwable) {
+            // Best-effort only; never break custom ConnectionInterface mocks.
+        }
     }
 }
