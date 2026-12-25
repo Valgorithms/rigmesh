@@ -17,6 +17,7 @@ use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\StreamAvatar\StreamAvatarBridge;
 
 /**
  * Minimal, fail-closed, line-delimited JSON-RPC 2.0 MCP server over stdio.
@@ -145,20 +146,107 @@ final class RigmeshMcpServer
         ],
     ];
 
+    /**
+     * Opt-in Stream Avatar MCP tools advertised only when a StreamAvatarBridge is configured.
+     *
+     * @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}>
+     */
+    public const array AVATAR_TOOL_DEFINITIONS = [
+        'avatar_status' => [
+            'description' => 'Return sanitized Stream Avatar tracking, outputs, CPU, and memory status.',
+            'allowed_args' => [],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [],
+                'additionalProperties' => false,
+            ],
+        ],
+        'avatar_diagnose' => [
+            'description' => 'Return Stream Avatar diagnostics and recommended fixes.',
+            'allowed_args' => [],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [],
+                'additionalProperties' => false,
+            ],
+        ],
+        'avatar_chip' => [
+            'description' => 'Return compact Stream Avatar status chip summary.',
+            'allowed_args' => [],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [],
+                'additionalProperties' => false,
+            ],
+        ],
+        'avatar_move' => [
+            'description' => 'Run a Stream Avatar movement command matching api.do.',
+            'allowed_args' => ['command', 'mode'],
+            'required_args' => ['command'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'command' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 5000],
+                    'mode' => ['type' => 'string', 'enum' => StreamAvatarBridge::ALLOWED_MOVE_MODES],
+                ],
+                'required' => ['command'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'avatar_preset' => [
+            'description' => 'Apply a Stream Avatar preset name.',
+            'allowed_args' => ['preset'],
+            'required_args' => ['preset'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'preset' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 128],
+                ],
+                'required' => ['preset'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'avatar_stop' => [
+            'description' => 'Immediately stop all active Stream Avatar commands.',
+            'allowed_args' => [],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [],
+                'additionalProperties' => false,
+            ],
+        ],
+    ];
+
+    /** @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}> */
+    private array $activeToolDefinitions;
+
     /** @var array<string, callable(array<string, mixed>): array<string, mixed>> */
     private array $handlers;
 
     /**
      * @param array<string, callable(array<string, mixed>): array<string, mixed>> $handlers
      */
-    public function __construct(array $handlers = [])
+    public function __construct(array $handlers = [], ?StreamAvatarBridge $avatarBridge = null)
     {
+        $this->activeToolDefinitions = $avatarBridge !== null
+            ? array_merge(self::TOOL_DEFINITIONS, self::AVATAR_TOOL_DEFINITIONS)
+            : self::TOOL_DEFINITIONS;
         $this->handlers = [];
         foreach ($handlers as $tool => $handler) {
-            if (!isset(self::TOOL_DEFINITIONS[$tool])) {
+            if (!isset($this->activeToolDefinitions[$tool])) {
                 throw new InvalidArgumentException("Cannot register non-allowlisted MCP tool: '{$tool}'.");
             }
             $this->handlers[$tool] = $handler;
+        }
+
+        if ($avatarBridge !== null) {
+            foreach (self::buildAvatarHandlers($avatarBridge) as $tool => $handler) {
+                $this->handlers[$tool] ??= $handler;
+            }
         }
     }
 
@@ -174,6 +262,7 @@ final class RigmeshMcpServer
         ?PersistentNodeState $state = null,
         ?callable $auditVerifier = null,
         ?string $auditFile = null,
+        ?StreamAvatarBridge $avatarBridge = null,
     ): self {
         $jobs = $jobManager ?? $node->jobManager();
 
@@ -315,7 +404,69 @@ final class RigmeshMcpServer
         // Unused state parameter kept for future read-only audit/peer inspection parity.
         unset($state);
 
-        return new self($handlers);
+        return new self($handlers, $avatarBridge);
+    }
+
+    /**
+     * Build synchronous MCP tool handlers backed by a loopback StreamAvatarBridge.
+     *
+     * @return array<string, callable(array<string, mixed>): array<string, mixed>>
+     */
+    private static function buildAvatarHandlers(StreamAvatarBridge $bridge): array
+    {
+        $await = static function (\React\Promise\PromiseInterface $promise) use ($bridge): array {
+            $loop = $bridge->loop();
+            $settled = false;
+            $result = null;
+            $error = null;
+            $timer = $loop->addTimer(max(0.2, $bridge->timeout() + 0.5), static function () use (&$settled, &$error, $loop): void {
+                if (!$settled) {
+                    $settled = true;
+                    $error = new RuntimeException('Stream Avatar bridge timed out.');
+                    $loop->stop();
+                }
+            });
+
+            $promise->then(
+                static function (array $data) use (&$settled, &$result, $loop): void {
+                    if (!$settled) {
+                        $settled = true;
+                        $result = $data;
+                        $loop->stop();
+                    }
+                },
+                static function (Throwable $e) use (&$settled, &$error, $loop): void {
+                    if (!$settled) {
+                        $settled = true;
+                        $error = $e;
+                        $loop->stop();
+                    }
+                },
+            );
+
+            if (!$settled) {
+                $loop->run();
+            }
+            $loop->cancelTimer($timer);
+
+            if ($error !== null) {
+                throw $error;
+            }
+
+            return is_array($result) ? StreamAvatarBridge::scrub($result) : [];
+        };
+
+        return [
+            'avatar_status' => static fn (array $args): array => $await($bridge->status()),
+            'avatar_diagnose' => static fn (array $args): array => $await($bridge->diagnose()),
+            'avatar_chip' => static fn (array $args): array => $await($bridge->chip()),
+            'avatar_move' => static fn (array $args): array => $await($bridge->move(
+                (string) $args['command'],
+                isset($args['mode']) && is_string($args['mode']) ? $args['mode'] : null,
+            )),
+            'avatar_preset' => static fn (array $args): array => $await($bridge->preset((string) $args['preset'])),
+            'avatar_stop' => static fn (array $args): array => $await($bridge->stop()),
+        ];
     }
 
     /**
@@ -529,7 +680,7 @@ final class RigmeshMcpServer
     private function handleToolsList(int|string|null $id): string
     {
         $tools = [];
-        foreach (self::TOOL_DEFINITIONS as $name => $def) {
+        foreach ($this->activeToolDefinitions as $name => $def) {
             $schema = $def['schema'];
             if ($schema['properties'] === []) {
                 $schema['properties'] = (object) [];
@@ -550,7 +701,7 @@ final class RigmeshMcpServer
     private function handleToolsCall(int|string|null $id, array $params): string
     {
         $name = $params['name'] ?? null;
-        if (!is_string($name) || !isset(self::TOOL_DEFINITIONS[$name])) {
+        if (!is_string($name) || !isset($this->activeToolDefinitions[$name])) {
             return $this->encodeError($id, -32602, 'Unknown tool.');
         }
 
@@ -569,7 +720,7 @@ final class RigmeshMcpServer
             return $this->encodeError($id, -32602, 'Tool arguments must be an object.');
         }
 
-        $def = self::TOOL_DEFINITIONS[$name];
+        $def = $this->activeToolDefinitions[$name];
         foreach (array_keys($rawArgs) as $argKey) {
             if (!is_string($argKey) || !in_array($argKey, $def['allowed_args'], true)) {
                 return $this->encodeError($id, -32602, "Unexpected argument '{$argKey}' for tool '{$name}'.");
@@ -625,8 +776,37 @@ final class RigmeshMcpServer
             'rigmesh_job_status' => self::validateJobStatusArgs($args),
             'rigmesh_job_cancel' => self::validateJobCancelArgs($args),
             'rigmesh_audit_verify' => self::validateAuditVerifyArgs($args),
+            'avatar_move' => self::validateAvatarMoveArgs($args),
+            'avatar_preset' => self::validateAvatarPresetArgs($args),
             default => null,
         };
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     */
+    private static function validateAvatarMoveArgs(array $args): ?string
+    {
+        if (!is_string($args['command'] ?? null) || trim($args['command']) === '' || strlen($args['command']) > 5000) {
+            return 'command must be a non-empty string up to 5000 bytes.';
+        }
+        if (array_key_exists('mode', $args) && (!is_string($args['mode']) || !in_array($args['mode'], StreamAvatarBridge::ALLOWED_MOVE_MODES, true))) {
+            return 'mode must be one of once, toggle, hold.';
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     */
+    private static function validateAvatarPresetArgs(array $args): ?string
+    {
+        if (!is_string($args['preset'] ?? null) || trim($args['preset']) === '' || strlen($args['preset']) > 128) {
+            return 'preset must be a non-empty string up to 128 bytes.';
+        }
+
+        return null;
     }
 
     /**

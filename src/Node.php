@@ -92,6 +92,7 @@ use Valgorithms\Rigmesh\Stream\Capture\CaptureEncoderInterface;
 use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\StreamServer;
+use Valgorithms\Rigmesh\StreamAvatar\StreamAvatarBridge;
 use Valgorithms\Rigmesh\System\HostMetrics;
 use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
@@ -184,6 +185,8 @@ final class Node
     private ?ProximityVoiceRouter $voiceRouter = null;
     private ?ProximityVoiceServer $voiceRouterServer = null;
     private ?TimerInterface $voiceRouterTickTimer = null;
+    private ?StreamAvatarBridge $streamAvatarBridge = null;
+    private bool $streamAvatarOpsRegistered = false;
     /** @var array<int, array<string, mixed>> */
     private array $localAudioStreams = [];
     private int $nextLocalAudioStreamId = 1;
@@ -376,19 +379,7 @@ final class Node
         $server = new SocketServer($uri, [], $this->loop);
         $server->on('connection', function (ConnectionInterface $conn) use ($codec, $authToken, $runHandler): void {
             $buffer = '';
-            $conn->on('data', function (string $chunk) use ($conn, &$buffer, $codec, $authToken, $runHandler): void {
-                $buffer .= $chunk;
-                try {
-                    $frames = $codec->drain($buffer);
-                } catch (Throwable) {
-                    $conn->close();
-
-                    return;
-                }
-                if ($frames === []) {
-                    return;
-                }
-                $req = $frames[0];
+            $handleFrame = function (Frame $req) use ($conn, $codec, $authToken, $runHandler): void {
                 $provided = (string) ($req->header['token'] ?? '');
                 $op = (string) ($req->header['op'] ?? '');
                 if (!hash_equals($authToken, $provided)) {
@@ -397,6 +388,14 @@ final class Node
 
                     return;
                 }
+                $keepAlive = (($req->header['keep_alive'] ?? false) === true) && $op !== 'shutdown';
+                $send = static function (string $bytes) use ($conn, $keepAlive): void {
+                    if ($keepAlive) {
+                        $conn->write($bytes);
+                    } else {
+                        $conn->end($bytes);
+                    }
+                };
 
                 $ipcQuotaClamp = [];
                 if ($this->guestQuotaChecker !== null && ($op === 'guest-invite' || $op === 'guest-kick' || $op === 'job.cancel')) {
@@ -414,7 +413,7 @@ final class Node
                         if ($quotaResult['clamp'] !== []) {
                             $errHeader['quota_clamp'] = $quotaResult['clamp'];
                         }
-                        $conn->end($codec->encode(new Frame($errHeader)));
+                        $send($codec->encode(new Frame($errHeader)));
 
                         return;
                     }
@@ -423,61 +422,61 @@ final class Node
 
                 $this->emitAudit('ipc', $op, 'local-ipc', true, 'authorized', $ipcQuotaClamp !== [] ? ['quota_clamp' => $ipcQuotaClamp] : []);
                 if ($op === 'status') {
-                    $this->status()->then(static function (array $s) use ($conn, $codec): void {
-                        $conn->end($codec->encode(new Frame(['ok' => true, ...$s])));
+                    $this->status()->then(static function (array $s) use ($send, $codec): void {
+                        $send($codec->encode(new Frame(['ok' => true, ...$s])));
                     });
                 } elseif ($op === 'inventory') {
-                    $this->inventory()->then(static function (array $inv) use ($conn, $codec): void {
-                        $conn->end($codec->encode(new Frame(['ok' => true, ...$inv])));
+                    $this->inventory()->then(static function (array $inv) use ($send, $codec): void {
+                        $send($codec->encode(new Frame(['ok' => true, ...$inv])));
                     });
                 } elseif ($op === 'metrics') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->hostMetrics()])));
+                    $send($codec->encode(new Frame(['ok' => true, ...$this->hostMetrics()])));
                 } elseif ($op === 'doctor') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->doctorReport()])));
+                    $send($codec->encode(new Frame(['ok' => true, ...$this->doctorReport()])));
                 } elseif ($op === 'explain') {
                     $wid = (string) ($req->header['workload_id'] ?? '');
                     $v = $this->explain($wid);
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'verdict' => $v?->toArray()])));
+                    $send($codec->encode(new Frame(['ok' => true, 'verdict' => $v?->toArray()])));
                 } elseif ($op === 'run') {
                     $wid = (string) ($req->header['workload_id'] ?? '');
                     if ($runHandler === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no run handler configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no run handler configured'])));
 
                         return;
                     }
-                    $sendResult = static function (mixed $resolved) use ($conn, $codec): void {
+                    $sendResult = static function (mixed $resolved) use ($send, $codec): void {
                         if ($resolved instanceof Frame) {
                             $header = $resolved->header;
                             if (!isset($header['error'])) {
                                 $header = ['ok' => true, 'executed_on' => 'rigmesh', ...$header];
                             }
-                            $conn->end($codec->encode(new Frame($header, $resolved->payload)));
+                            $send($codec->encode(new Frame($header, $resolved->payload)));
 
                             return;
                         }
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'executed_on' => 'rigmesh'], (string) $resolved)));
+                        $send($codec->encode(new Frame(['ok' => true, 'executed_on' => 'rigmesh'], (string) $resolved)));
                     };
                     try {
                         $out = $runHandler($wid, $req->payload);
                         if ($out instanceof PromiseInterface) {
                             $out->then(
                                 $sendResult,
-                                static function (Throwable $e) use ($conn, $codec): void {
-                                    $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                                static function (Throwable $e) use ($send, $codec): void {
+                                    $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                                 },
                             );
                         } else {
                             $sendResult($out);
                         }
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'pool') {
                     $desc = $this->poolDescriptor();
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                    $send($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
                 } elseif ($op === 'vgpu-switch') {
                     if ($this->vgpuPool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no virtual gpu pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no virtual gpu pool configured'])));
 
                         return;
                     }
@@ -486,33 +485,33 @@ final class Node
                         $target = (string) ($req->header['target_backend_key'] ?? '');
                         $reason = (string) ($req->header['reason'] ?? 'ipc_switch');
                         $event = $this->switchVirtualGpu($sessionId, $target, $reason);
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'migration' => $event->toArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'migration' => $event->toArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'update-check') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->checkForUpdates()])));
+                    $send($codec->encode(new Frame(['ok' => true, ...$this->checkForUpdates()])));
                 } elseif ($op === 'storage-shares') {
                     $shares = array_map(static fn (StorageShareDescriptor $d): array => $d->toArray(), $this->storageShares());
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'shares' => $shares])));
+                    $send($codec->encode(new Frame(['ok' => true, 'shares' => $shares])));
                 } elseif ($op === 'storage-list') {
                     if ($this->storageStore === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage store configured'])));
 
                         return;
                     }
                     try {
                         $entries = $this->storageStore->list((string) ($req->header['share_id'] ?? ''), (string) ($req->header['path'] ?? ''));
-                        $conn->end($codec->encode(new Frame([
+                        $send($codec->encode(new Frame([
                             'ok' => true,
                             'entries' => array_map(static fn ($e): array => $e->toArray(), $entries),
                         ])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-stat') {
                     if ($this->storageStore === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage store configured'])));
 
                         return;
                     }
@@ -522,13 +521,13 @@ final class Node
                             (string) ($req->header['path'] ?? ''),
                             (bool) ($req->header['include_hash'] ?? false),
                         );
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-read') {
                     if ($this->storageStore === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage store configured'])));
 
                         return;
                     }
@@ -539,7 +538,7 @@ final class Node
                             max(0, (int) ($req->header['offset'] ?? 0)),
                             max(0, (int) ($req->header['length'] ?? 1_048_576)),
                         );
-                        $conn->end($codec->encode(new Frame([
+                        $send($codec->encode(new Frame([
                             'ok' => true,
                             'offset' => $range['offset'],
                             'length' => $range['length'],
@@ -548,11 +547,11 @@ final class Node
                             'chunk_sha256' => $range['chunk_sha256'],
                         ], $range['data'])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-write') {
                     if ($this->storageStore === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage store configured'])));
 
                         return;
                     }
@@ -566,13 +565,13 @@ final class Node
                             $this->storageStore->writeUploadChunk($begin['upload_id'], $pos, substr($payload, $pos, $chunkSize));
                         }
                         $entry = $this->storageStore->commitUpload($begin['upload_id']);
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'entry' => $entry->toArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-delete') {
                     if ($this->storageStore === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage store configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage store configured'])));
 
                         return;
                     }
@@ -582,69 +581,69 @@ final class Node
                             (string) ($req->header['path'] ?? ''),
                             (bool) ($req->header['recursive'] ?? false),
                         );
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'deleted' => $deleted])));
+                        $send($codec->encode(new Frame(['ok' => true, 'deleted' => $deleted])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-pool') {
                     $desc = $this->storagePoolDescriptor();
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                    $send($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
                 } elseif ($op === 'storage-pool-put') {
                     if ($this->storagePool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage pool configured'])));
 
                         return;
                     }
                     try {
                         $key = (string) ($req->header['key'] ?? '');
                         $this->storagePool->putObject($key, $req->payload)->then(
-                            static function (array $meta) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['ok' => true, 'object' => $meta])));
+                            static function (array $meta) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['ok' => true, 'object' => $meta])));
                             },
-                            static function (Throwable $e) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            static function (Throwable $e) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                             }
                         );
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'storage-pool-get') {
                     if ($this->storagePool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no storage pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no storage pool configured'])));
 
                         return;
                     }
                     try {
                         $key = (string) ($req->header['key'] ?? '');
                         $this->storagePool->getObject($key)->then(
-                            static function (string $bytes) use ($conn, $codec, $key): void {
-                                $conn->end($codec->encode(new Frame(['ok' => true, 'key' => $key, 'length' => strlen($bytes)], $bytes)));
+                            static function (string $bytes) use ($send, $codec, $key): void {
+                                $send($codec->encode(new Frame(['ok' => true, 'key' => $key, 'length' => strlen($bytes)], $bytes)));
                             },
-                            static function (Throwable $e) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            static function (Throwable $e) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                             }
                         );
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'ram-pool') {
                     $desc = $this->ramPoolDescriptor();
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
+                    $send($codec->encode(new Frame(['ok' => true, 'pool' => $desc !== null ? $desc->toArray() : ['available' => false]])));
                 } elseif ($op === 'ram-region-create') {
                     if ($this->ramPool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no ram pool configured'])));
 
                         return;
                     }
                     try {
                         $region = $this->ramPool->createRegion((string) ($req->header['region_id'] ?? ''), (int) ($req->header['size_bytes'] ?? 0));
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'region' => $region])));
+                        $send($codec->encode(new Frame(['ok' => true, 'region' => $region])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'ram-write') {
                     if ($this->ramPool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no ram pool configured'])));
 
                         return;
                     }
@@ -654,19 +653,19 @@ final class Node
                             max(0, (int) ($req->header['offset'] ?? 0)),
                             $req->payload,
                         )->then(
-                            static function (int $written) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['ok' => true, 'bytes_written' => $written])));
+                            static function (int $written) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['ok' => true, 'bytes_written' => $written])));
                             },
-                            static function (Throwable $e) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            static function (Throwable $e) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                             }
                         );
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'ram-read') {
                     if ($this->ramPool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no ram pool configured'])));
 
                         return;
                     }
@@ -676,33 +675,33 @@ final class Node
                             max(0, (int) ($req->header['offset'] ?? 0)),
                             max(0, (int) ($req->header['length'] ?? 0)),
                         )->then(
-                            static function (string $bytes) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['ok' => true, 'length' => strlen($bytes)], $bytes)));
+                            static function (string $bytes) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['ok' => true, 'length' => strlen($bytes)], $bytes)));
                             },
-                            static function (Throwable $e) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            static function (Throwable $e) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                             }
                         );
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'ram-region-destroy') {
                     if ($this->ramPool === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no ram pool configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no ram pool configured'])));
 
                         return;
                     }
                     try {
                         $this->ramPool->destroyRegion((string) ($req->header['region_id'] ?? ''))->then(
-                            static function (bool $destroyed) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['ok' => true, 'destroyed' => $destroyed])));
+                            static function (bool $destroyed) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['ok' => true, 'destroyed' => $destroyed])));
                             },
-                            static function (Throwable $e) use ($conn, $codec): void {
-                                $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                            static function (Throwable $e) use ($send, $codec): void {
+                                $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                             }
                         );
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'guest-invite') {
                     try {
@@ -740,7 +739,7 @@ final class Node
                             maxBitrateKbps: $reqBitrate,
                             wanAllowed: (bool) ($req->header['wan_allowed'] ?? false),
                         );
-                        $conn->end($codec->encode(new Frame([
+                        $send($codec->encode(new Frame([
                             'ok' => true,
                             'grant' => [
                                 'invite_code' => $grant->inviteCode,
@@ -756,23 +755,23 @@ final class Node
                             ],
                         ])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'guest-list') {
                     $guests = array_map(static fn (GuestSessionDescriptor $d): array => $d->toArray(), $this->guestSessions->activeSessions());
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'guests' => $guests])));
+                    $send($codec->encode(new Frame(['ok' => true, 'guests' => $guests])));
                 } elseif ($op === 'guest-kick') {
                     if ((bool) ($req->header['all'] ?? false)) {
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'kicked_count' => $this->kickAllGuests()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'kicked_count' => $this->kickAllGuests()])));
                     } else {
                         $sid = (string) ($req->header['session_id'] ?? '');
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'kicked' => $this->kickGuestSession($sid)])));
+                        $send($codec->encode(new Frame(['ok' => true, 'kicked' => $this->kickGuestSession($sid)])));
                     }
                 } elseif ($op === 'peripherals-status') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->peripheralStatus()])));
+                    $send($codec->encode(new Frame(['ok' => true, ...$this->peripheralStatus()])));
                 } elseif ($op === 'peripherals-focus') {
                     if ($this->focusRouter === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no focus router configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no focus router configured'])));
 
                         return;
                     }
@@ -782,13 +781,13 @@ final class Node
                         $active = $target !== ''
                             ? $this->focusRouter->switchFocus($target)
                             : ($edge !== '' ? $this->focusRouter->handleEdgeCrossing($edge) : $this->focusRouter->activePeerId());
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'active_peer_id' => $active])));
+                        $send($codec->encode(new Frame(['ok' => true, 'active_peer_id' => $active])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'peripherals-send') {
                     if ($this->peripheralServer === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no peripheral server configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no peripheral server configured'])));
 
                         return;
                     }
@@ -802,21 +801,21 @@ final class Node
                         $appId = isset($req->header['application_id']) ? (string) $req->header['application_id'] : null;
                         $result = $this->peripheralServer->processEvent($peerId, $event, NetworkScope::Loopback, $appId);
                         if (!$result['accepted'] && !$result['dropped_stale']) {
-                            $conn->end($codec->encode(new Frame(['error' => $result['reason']])));
+                            $send($codec->encode(new Frame(['error' => $result['reason']])));
 
                             return;
                         }
-                        $conn->end($codec->encode(new Frame(['ok' => true, ...$result, 'event' => $event->toSafeSummaryArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, ...$result, 'event' => $event->toSafeSummaryArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'peripherals-release-all') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'released_events' => $this->releaseAllPeripherals()])));
+                    $send($codec->encode(new Frame(['ok' => true, 'released_events' => $this->releaseAllPeripherals()])));
                 } elseif ($op === 'stream-status') {
-                    $conn->end($codec->encode(new Frame(['ok' => true, ...$this->streamStatus()])));
+                    $send($codec->encode(new Frame(['ok' => true, ...$this->streamStatus()])));
                 } elseif ($op === 'stream-open') {
                     if ($this->streamServer === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no stream server configured'])));
 
                         return;
                     }
@@ -827,13 +826,13 @@ final class Node
                             ? StreamProfile::fromArray($req->header['profile'])
                             : null;
                         $desc = $this->streamServer->openSessionDirect($peerId, $appId, $profile, NetworkScope::Loopback);
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'stream-feedback') {
                     if ($this->streamServer === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no stream server configured'])));
 
                         return;
                     }
@@ -843,35 +842,35 @@ final class Node
                             throw new RuntimeException('missing feedback object');
                         }
                         $res = $this->streamServer->applyFeedbackDirect(ReceiverFeedback::fromArray($rawFb));
-                        $conn->end($codec->encode(new Frame([
+                        $send($codec->encode(new Frame([
                             'ok' => true,
                             'action' => $res['action'],
                             'idr_requested' => $res['idr_requested'],
                             'session' => $res['session']->toArray(),
                         ])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'stream-request-idr') {
                     if ($this->streamServer === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no stream server configured'])));
 
                         return;
                     }
                     try {
                         $desc = $this->streamServer->requestIdrDirect((string) ($req->header['session_id'] ?? ''));
-                        $conn->end($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
+                        $send($codec->encode(new Frame(['ok' => true, 'session' => $desc->toArray()])));
                     } catch (Throwable $e) {
-                        $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                     }
                 } elseif ($op === 'stream-close') {
                     if ($this->streamServer === null) {
-                        $conn->end($codec->encode(new Frame(['error' => 'no stream server configured'])));
+                        $send($codec->encode(new Frame(['error' => 'no stream server configured'])));
 
                         return;
                     }
                     $closed = $this->streamServer->closeSessionDirect((string) ($req->header['session_id'] ?? ''));
-                    $conn->end($codec->encode(new Frame(['ok' => true, 'closed' => $closed])));
+                    $send($codec->encode(new Frame(['ok' => true, 'closed' => $closed])));
                 } elseif (in_array($op, [
                     'audio-devices', 'audio-state', 'audio-meters', 'audio-strip-set', 'audio-bus-set',
                     'audio-route-set', 'audio-mix-minus', 'audio-channel-create', 'audio-channel-delete',
@@ -880,14 +879,14 @@ final class Node
                     'audio-write', 'audio-panic-mute', 'audio-engine-start', 'audio-engine-stop',
                     'audio-auto-bind',
                 ], true)) {
-                    $conn->end($codec->encode($this->handleLocalAudioIpc($op, $req)));
+                    $send($codec->encode($this->handleLocalAudioIpc($op, $req)));
                 } elseif (in_array($op, [
                     'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
                 ], true)) {
-                    $conn->end($codec->encode($this->handleLocalVoiceRouterIpc($op, $req)));
+                    $send($codec->encode($this->handleLocalVoiceRouterIpc($op, $req)));
                 } elseif ($op === 'capabilities') {
-                    $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($conn, $codec): void {
-                        $conn->end($codec->encode(new Frame([
+                    $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($send, $codec): void {
+                        $send($codec->encode(new Frame([
                             'ok' => true,
                             'local' => $profile->toArray(),
                             'peers' => $this->peerDirectory->summary(),
@@ -903,7 +902,7 @@ final class Node
                         : null;
                     $preferScore = (bool) ($req->header['prefer_higher_score'] ?? false);
                     $this->delegateWorkload($spec, $req->payload, $localRunner, $capReq, null, $preferScore)->then(
-                        static function (array $res) use ($conn, $codec): void {
+                        static function (array $res) use ($send, $codec): void {
                             $header = [
                                 'ok' => $res['ok'],
                                 'executed_on' => $res['executed_on'],
@@ -917,19 +916,33 @@ final class Node
                             if (isset($res['error'])) {
                                 $header['error'] = $res['error'];
                             }
-                            $conn->end($codec->encode(new Frame($header, (string) $res['result'])));
+                            $send($codec->encode(new Frame($header, (string) $res['result'])));
                         },
-                        static function (Throwable $e) use ($conn, $codec): void {
-                            $conn->end($codec->encode(new Frame(['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+                        static function (Throwable $e) use ($send, $codec): void {
+                            $send($codec->encode(new Frame(['ok' => false, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
                         }
                     );
                 } elseif ($op === 'shutdown') {
                     $this->stop();
                     $conn->end($codec->encode(new Frame(['ok' => true, 'stopping' => true])));
                 } elseif (isset($this->ipcOps[$op])) {
-                    $this->dispatchIpcOp($this->ipcOps[$op], $req, $conn, $codec);
+                    $this->dispatchIpcOp($this->ipcOps[$op], $req, $conn, $codec, $keepAlive);
                 } else {
-                    $conn->end($codec->encode(new Frame(['error' => "unknown op: {$op}"])));
+                    $send($codec->encode(new Frame(['error' => "unknown op: {$op}"])));
+                }
+            };
+
+            $conn->on('data', static function (string $chunk) use ($conn, &$buffer, $codec, $handleFrame): void {
+                $buffer .= $chunk;
+                try {
+                    $frames = $codec->drain($buffer);
+                } catch (Throwable) {
+                    $conn->close();
+
+                    return;
+                }
+                foreach ($frames as $req) {
+                    $handleFrame($req);
                 }
             });
         });
@@ -1030,11 +1043,18 @@ final class Node
     /**
      * @param callable(Frame): (Frame|PromiseInterface<Frame>) $handler
      */
-    private function dispatchIpcOp(callable $handler, Frame $req, ConnectionInterface $conn, FrameCodec $codec): void
+    private function dispatchIpcOp(callable $handler, Frame $req, ConnectionInterface $conn, FrameCodec $codec, bool $keepAlive = false): void
     {
-        $reply = static function (mixed $result) use ($conn, $codec): void {
+        $send = static function (string $bytes) use ($conn, $keepAlive): void {
+            if ($keepAlive) {
+                $conn->write($bytes);
+            } else {
+                $conn->end($bytes);
+            }
+        };
+        $reply = static function (mixed $result) use ($send, $codec): void {
             if (!$result instanceof Frame) {
-                $conn->end($codec->encode(new Frame(['error' => 'invalid handler reply'])));
+                $send($codec->encode(new Frame(['error' => 'invalid handler reply'])));
 
                 return;
             }
@@ -1044,14 +1064,14 @@ final class Node
                 // Not JSON-encodable or over the frame size limits.
                 $bytes = $codec->encode(new Frame(['error' => 'invalid handler reply']));
             }
-            $conn->end($bytes);
+            $send($bytes);
         };
-        $fail = static function (Throwable $e) use ($conn, $codec): void {
-            $conn->end($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
+        $fail = static function (Throwable $e) use ($send, $codec): void {
+            $send($codec->encode(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())])));
         };
 
         $header = $req->header;
-        unset($header['token']);
+        unset($header['token'], $header['keep_alive']);
 
         try {
             $result = $handler(new Frame($header, $req->payload));
@@ -1314,6 +1334,101 @@ final class Node
         $this->storageServer = $server;
 
         return $address;
+    }
+
+    public function streamAvatarBridge(): ?StreamAvatarBridge
+    {
+        return $this->streamAvatarBridge;
+    }
+
+    /**
+     * Attach an opt-in loopback StreamAvatarBridge, registering:
+     *   - R1 local IPC ops: avatar.status, avatar.diagnose, avatar.chip, avatar.move, avatar.preset, avatar.stop
+     *   - R3 network ops: Observe (status/diagnose/chip) and Control (move/preset/stop)
+     *   - Discord CommandRouter handlers via CommandRouter::registerAvatarBridge()
+     */
+    public function configureStreamAvatarBridge(StreamAvatarBridge $bridge): void
+    {
+        $this->streamAvatarBridge = $bridge;
+        $bridge->registerOnRouter($this->commands);
+
+        if ($this->streamAvatarOpsRegistered) {
+            return;
+        }
+
+        $decodeParams = static function (Frame $frame): array {
+            $params = [];
+            if ($frame->payload !== '') {
+                $decoded = json_decode($frame->payload, true, 16, JSON_THROW_ON_ERROR);
+                if (is_array($decoded)) {
+                    $params = $decoded;
+                }
+            }
+            foreach (['command', 'mode', 'preset'] as $k) {
+                if (array_key_exists($k, $frame->header)) {
+                    $params[$k] = $frame->header[$k];
+                }
+            }
+
+            return $params;
+        };
+
+        $wrap = static function (callable $fn): callable {
+            return static function (Frame $frame) use ($fn): PromiseInterface {
+                return $fn($frame)->then(
+                    static fn (array $data): Frame => new Frame(['ok' => true, ...StreamAvatarBridge::scrub($data)]),
+                    static fn (Throwable $e): Frame => new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]),
+                );
+            };
+        };
+
+        $statusOp = $wrap(fn (Frame $frame): PromiseInterface => $this->streamAvatarBridge !== null
+            ? $this->streamAvatarBridge->status()
+            : resolve(['error' => 'no stream avatar bridge configured']));
+        $diagnoseOp = $wrap(fn (Frame $frame): PromiseInterface => $this->streamAvatarBridge !== null
+            ? $this->streamAvatarBridge->diagnose()
+            : resolve(['error' => 'no stream avatar bridge configured']));
+        $chipOp = $wrap(fn (Frame $frame): PromiseInterface => $this->streamAvatarBridge !== null
+            ? $this->streamAvatarBridge->chip()
+            : resolve(['error' => 'no stream avatar bridge configured']));
+        $moveOp = $wrap(function (Frame $frame) use ($decodeParams): PromiseInterface {
+            if ($this->streamAvatarBridge === null) {
+                return resolve(['error' => 'no stream avatar bridge configured']);
+            }
+            $params = $decodeParams($frame);
+            $command = is_string($params['command'] ?? null) ? $params['command'] : '';
+            $mode = is_string($params['mode'] ?? null) ? $params['mode'] : null;
+
+            return $this->streamAvatarBridge->move($command, $mode);
+        });
+        $presetOp = $wrap(function (Frame $frame) use ($decodeParams): PromiseInterface {
+            if ($this->streamAvatarBridge === null) {
+                return resolve(['error' => 'no stream avatar bridge configured']);
+            }
+            $params = $decodeParams($frame);
+            $preset = is_string($params['preset'] ?? null) ? $params['preset'] : '';
+
+            return $this->streamAvatarBridge->preset($preset);
+        });
+        $stopOp = $wrap(fn (Frame $frame): PromiseInterface => $this->streamAvatarBridge !== null
+            ? $this->streamAvatarBridge->stop()
+            : resolve(['error' => 'no stream avatar bridge configured']));
+
+        $this->registerIpcOp(StreamAvatarBridge::OP_STATUS, $statusOp);
+        $this->registerIpcOp(StreamAvatarBridge::OP_DIAGNOSE, $diagnoseOp);
+        $this->registerIpcOp(StreamAvatarBridge::OP_CHIP, $chipOp);
+        $this->registerIpcOp(StreamAvatarBridge::OP_MOVE, $moveOp);
+        $this->registerIpcOp(StreamAvatarBridge::OP_PRESET, $presetOp);
+        $this->registerIpcOp(StreamAvatarBridge::OP_STOP, $stopOp);
+
+        $this->registerNetworkOp(StreamAvatarBridge::OP_STATUS, CapabilityScope::Observe, static fn (Frame $frame, string $peerId): PromiseInterface => $statusOp($frame));
+        $this->registerNetworkOp(StreamAvatarBridge::OP_DIAGNOSE, CapabilityScope::Observe, static fn (Frame $frame, string $peerId): PromiseInterface => $diagnoseOp($frame));
+        $this->registerNetworkOp(StreamAvatarBridge::OP_CHIP, CapabilityScope::Observe, static fn (Frame $frame, string $peerId): PromiseInterface => $chipOp($frame));
+        $this->registerNetworkOp(StreamAvatarBridge::OP_MOVE, CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $moveOp($frame));
+        $this->registerNetworkOp(StreamAvatarBridge::OP_PRESET, CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $presetOp($frame));
+        $this->registerNetworkOp(StreamAvatarBridge::OP_STOP, CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $stopOp($frame));
+
+        $this->streamAvatarOpsRegistered = true;
     }
 
     /**
@@ -3007,6 +3122,10 @@ final class Node
         if ($this->voiceRouterServer !== null) {
             $this->voiceRouterServer->close();
             $this->voiceRouterServer = null;
+        }
+        if ($this->streamAvatarBridge !== null) {
+            $this->streamAvatarBridge->close();
+            $this->streamAvatarBridge = null;
         }
         if ($this->audioServer !== null) {
             $this->audioServer->close();

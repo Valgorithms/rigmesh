@@ -224,7 +224,7 @@ class PythonSdkConformanceTest(unittest.TestCase):
                             reply = {"ok": True, "attached": True, "active_sessions": 0}
                             out_p = b""
                         elif hdr["op"] == "audio-read":
-                            reply = {"ok": True, "device_id": hdr["device_id"], "frames": hdr["frames"]}
+                            reply = {"ok": True, "device_id": hdr["device_id"], "frame_count": hdr["frame_count"]}
                             out_p = b"\x00\x01\x02\x03"
                         else:
                             reply = {"error": f"unknown op: {hdr['op']}"}
@@ -259,6 +259,7 @@ class PythonSdkConformanceTest(unittest.TestCase):
                 self.assertTrue(client.status()["ok"])
                 self.assertTrue(client.stream_status()["attached"])
                 self.assertEqual(client.audio_read("mic-1", frames=2).payload, b"\x00\x01\x02\x03")
+                self.assertEqual(client.audio_read("mic-1", frame_count=4).header["frame_count"], 4)
                 res, where = client.run_with_fallback("ml.small", b"abc", lambda b: b"local")
                 self.assertEqual((res, where), (b"ABC", "rigmesh"))
                 d_res, d_meta = client.delegate("enc.av1", b"xyz")
@@ -342,6 +343,15 @@ class PythonSdkConformanceTest(unittest.TestCase):
                 os.environ.pop("RIGMESH_IPC_TOKEN", None)
                 with self.assertRaises(ValueError):
                     RigmeshClient.from_env_or_state_dir()
+
+            # Deadline-bounded lock acquisition times out when another caller holds _lock.
+            with RigmeshClient("127.0.0.1", port, token, timeout=0.08, persistent=True) as locked_client:
+                locked_client._lock.acquire()
+                try:
+                    with self.assertRaises(TimeoutError):
+                        locked_client.status()
+                finally:
+                    locked_client._lock.release()
         finally:
             stop.set()
             srv.close()
