@@ -35,6 +35,11 @@ use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\Jobs\JobDispatcher;
+use Valgorithms\Rigmesh\Jobs\JobManager;
+use Valgorithms\Rigmesh\Jobs\JobManifestLoader;
+use Valgorithms\Rigmesh\Jobs\RunnerRegistry;
+use Valgorithms\Rigmesh\Jobs\TcpRemoteJobForwarder;
 use Valgorithms\Rigmesh\LanPairingService;
 use Valgorithms\Rigmesh\LiveVideoStreamer;
 use Valgorithms\Rigmesh\LocalRm01WorkerClient;
@@ -720,6 +725,9 @@ if ($cmd === 'serve') {
         'ipc-token',
         'delegate-peer',
         'worker-timeout',
+        'jobs-file',
+        'jobs-config',
+        'jobs-concurrency',
     ], ['worker']);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
@@ -742,6 +750,13 @@ if ($cmd === 'serve') {
     $workerTimeout = max(0.1, (float) ($opts['values']['worker-timeout'] ?? 2.0));
     $ipcListen = isset($opts['values']['ipc-listen']) ? trim($opts['values']['ipc-listen']) : null;
     $delegatePeerOpt = isset($opts['values']['delegate-peer']) ? trim($opts['values']['delegate-peer']) : null;
+    $jobsFileOpt = isset($opts['values']['jobs-file']) && trim($opts['values']['jobs-file']) !== ''
+        ? trim($opts['values']['jobs-file'])
+        : ($state->stateDir . DIRECTORY_SEPARATOR . 'jobs.json');
+    $jobsConfigOpt = isset($opts['values']['jobs-config']) && trim($opts['values']['jobs-config']) !== ''
+        ? trim($opts['values']['jobs-config'])
+        : null;
+    $jobsConcurrency = max(1, min(32, (int) ($opts['values']['jobs-concurrency'] ?? 2)));
     $workerSpecs = $opts['multi']['worker'] ?? [];
 
     if ($verifyEncoders) {
@@ -786,6 +801,7 @@ if ($cmd === 'serve') {
         enabledScopes: [
             CapabilityScope::Observe,
             CapabilityScope::Compute,
+            CapabilityScope::Control,
             CapabilityScope::StreamView,
             CapabilityScope::InputPointer,
             CapabilityScope::InputGamepad,
@@ -853,6 +869,34 @@ if ($cmd === 'serve') {
     );
 
     $loop = Loop::get();
+    $jobManager = new JobManager($jobsFileOpt);
+    $runnerRegistry = new RunnerRegistry();
+    if ($jobsConfigOpt !== null) {
+        try {
+            $runnerRegistry->registerManifest(JobManifestLoader::loadFile($jobsConfigOpt), $loop);
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Invalid --jobs-config manifest: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+    }
+    $remoteJobForwarder = new TcpRemoteJobForwarder(
+        identity: $identity,
+        trustStore: $trustStore,
+        endpointProvider: static fn (): array => $state->loadPeerEndpoints(),
+        loop: $loop,
+        defaultPeerId: ($delegatePeerOpt !== null && $delegatePeerOpt !== '') ? $delegatePeerOpt : null,
+        rpcTimeoutSeconds: max(2.0, $workerTimeout),
+    );
+    $jobDispatcher = new JobDispatcher(
+        jobs: $jobManager,
+        registry: $runnerRegistry,
+        loop: $loop,
+        remoteForwarder: $remoteJobForwarder,
+        localPeerId: $identity->peerId,
+        maxConcurrency: $jobsConcurrency,
+    );
+    $serveNode->configureJobDispatcher($jobDispatcher);
+    $jobDispatcher->start();
     /** @var LanPairingService|null $lanPairing */
     $lanPairing = null;
     /** @var UdpTransportServer|null $udpServer */
@@ -1446,6 +1490,7 @@ if ($cmd === 'serve') {
         'udp_address' => $udpAddr,
         'ipc_address' => $ipcAddr,
         'registered_workers' => array_keys($workers),
+        'registered_job_workloads' => $jobDispatcher->registeredWorkloads(),
         'lan_discovery_address' => $discoveryAddr,
         'pairing_open' => $lanPairing !== null && $lanPairing->isPairingOpen(),
         'trusted_peers' => count(array_filter($trustStore->all(), static fn ($p): bool => !$p->revoked)),

@@ -88,6 +88,10 @@ Defined in `components/rigmesh-storage/src/CheckpointSyncService.php` (schema `r
   - Deterministic sorted directory walk and SHA-256 content-addressed chunk deduplication in `LocalChunkStore` (`MIN_CHUNK_BYTES = 4_096`, `DEFAULT_CHUNK_BYTES = 262_144`, `MAX_CHUNK_BYTES = 1_048_576`, `DEFAULT_MAX_BATCH_BYTES = 4_194_304`, `MAX_BATCH_BYTES = 16_777_216`).
   - Per-chunk and per-file SHA-256 verification inside hidden `.rigmesh-stage-<checkpointId>-<rand>` before cross-OS atomic directory swap (existing target renamed to `.rigmesh-old-<checkpointId>-<rand>`, staged dir renamed into place, backup restored on failure, old dir deleted after success).
 
+### `rigmesh-jobs` & `rigmesh-client-php`
+- **`components/rigmesh-jobs` (`Valgorithms\Rigmesh\Jobs\*`):** Provides `JobManager`, `CommandSpec`, `JobManifestLoader` (`rigmesh.jobs.manifest.v1`), `AllowlistedProcessRunner` (cross-OS temp-file stdout/stderr tailing with process-tree kill on cancel/timeout), `RunnerRegistry`, `TcpRemoteJobForwarder`, and `JobDispatcher`. Wired into `Node::configureJobDispatcher()` and `bin/rigmesh serve` (`--jobs-file`, `--jobs-config`, `--jobs-concurrency`). Exposes `job.workloads` (`Observe`) alongside `job.submit` (`Compute`), `job.status`/`job.logs`/`job.artifacts` (`Observe`), and `job.cancel` (`Control`).
+- **`components/rigmesh-client-php` (`Valgorithms\Rigmesh\Client\*`):** Standalone PHP 8.2+ client SDK providing `Rm01Codec`, `IpcDiscovery`, `RigmeshIpcClient`, `PrivacyRedactor`, `ClientConfig`, `HashChainAuditTrail`, `JsonStateBackup`, and `ClientSelfTest` without requiring PHP 8.6.
+
 ### `StreamPresets`
 Defined in `src/Stream/StreamPresets.php` (schema `rigmesh.stream.preset.v1`):
 

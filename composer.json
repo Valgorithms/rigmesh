@@ -143,6 +143,26 @@
                                                               "valgorithms/rigmesh-audio":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-jobs",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-jobs":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-client-php",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-client-php":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -154,9 +174,11 @@
                     "react/socket":  "^1.16",
                     "valgorithms/rigmesh-audio":  "@dev",
                     "valgorithms/rigmesh-bench":  "@dev",
+                    "valgorithms/rigmesh-client-php":  "@dev",
                     "valgorithms/rigmesh-discord":  "@dev",
                     "valgorithms/rigmesh-env":  "@dev",
                     "valgorithms/rigmesh-hardware":  "@dev",
+                    "valgorithms/rigmesh-jobs":  "@dev",
                     "valgorithms/rigmesh-peripherals":  "@dev",
                     "valgorithms/rigmesh-placement":  "@dev",
                     "valgorithms/rigmesh-protocol":  "@dev",
