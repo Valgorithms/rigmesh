@@ -38,6 +38,10 @@ Defined in `src/Node.php` (`Node::registerIpcOp()`):
   - Storage: `storage-shares`, `storage-list`, `storage-stat`, `storage-read`, `storage-write`, `storage-delete`, `storage-pool`, `storage-pool-put`, `storage-pool-get`.
   - RAM: `ram-pool`, `ram-region-create`, `ram-write`, `ram-read`, `ram-region-destroy`.
   - Guests / Peripherals / Stream: `guest-invite`, `guest-list`, `guest-kick`, `peripherals-status`, `peripherals-focus`, `peripherals-send`, `peripherals-release-all`, `stream-status`, `stream-open`, `stream-feedback`, `stream-request-idr`, `stream-close`.
+  - Audio / Voice: `audio-{devices,state,meters,strip-set,bus-set,route-set,mix-minus,channel-create,channel-delete,scene-list,scene-save,scene-load,record-start,record-stop,stream-open,stream-close,read,write,panic-mute,engine-start,engine-stop,auto-bind}`, `voice_router_{roster,grant,revoke,status}`. Note: `audio-read` uses `frame_count` (1–16384, default 480); `bus:<busId>` reads directly without `audio-stream-open`.
+- **Keep-alive IPC & Worker Hot Paths:**
+  - `Node::startLocalIpcServer()` supports opt-in `'keep_alive' => true` on request headers (stripped alongside `token` before custom handlers): replies use `$conn->write()` instead of `$conn->end()` with serialized per-connection FIFO frame execution. Legacy single-shot clients, unauthorized requests, and `shutdown` still close cleanly via `$conn->end()`, and `Node::stop()` closes tracked IPC connections after sending any initiating `shutdown` reply.
+  - `src/LocalRm01WorkerClient.php` uses a persistent keep-alive TCP connection (`TCP_NODELAY` best-effort), a serialized FIFO request queue, one-shot reconnect after an idle server disconnect, and idempotent `close()`.
 - Thrown errors and rejected promises return `['error' => PrivacySanitizer::sanitizeString(...)]`.
 
 ### R3 Scoped Network Ops
@@ -91,6 +95,8 @@ Defined in `components/rigmesh-storage/src/CheckpointSyncService.php` (schema `r
 ### `rigmesh-jobs` & `rigmesh-client-php`
 - **`components/rigmesh-jobs` (`Valgorithms\Rigmesh\Jobs\*`):** Provides `JobManager`, `CommandSpec`, `JobManifestLoader` (`rigmesh.jobs.manifest.v1`), `AllowlistedProcessRunner` (cross-OS temp-file stdout/stderr tailing with process-tree kill on cancel/timeout), `RunnerRegistry`, `TcpRemoteJobForwarder`, and `JobDispatcher`. Wired into `Node::configureJobDispatcher()` and `bin/rigmesh serve` (`--jobs-file`, `--jobs-config`, `--jobs-concurrency`). Exposes `job.workloads` (`Observe`) alongside `job.submit` (`Compute`), `job.status`/`job.logs`/`job.artifacts` (`Observe`), and `job.cancel` (`Control`).
 - **`components/rigmesh-client-php` (`Valgorithms\Rigmesh\Client\*`):** Standalone PHP 8.2+ client SDK providing `Rm01Codec`, `IpcDiscovery`, `RigmeshIpcClient`, `PrivacyRedactor`, `ClientConfig`, `HashChainAuditTrail`, `JsonStateBackup`, and `ClientSelfTest` without requiring PHP 8.6.
+- **Canonical Python SDK (`sdks/python/rigmesh_sdk/client.py`):** `RigmeshClient` is the single canonical Python RM01 client — persistent keep-alive (`keep_alive: True` when `persistent=True`, `TCP_NODELAY`, `connects` counter, one-shot reconnect, deadline-bounded lock wait across concurrent callers), `from_state_dir()` (`rigmesh.ipc.v1` with symlink refusal), `from_env_or_state_dir()`, `audio_read()` using `frame_count` (`frames` alias kept), `request()` alias, and full op coverage (`core`, `bsm_*`, `job_*`, `audio_*`, `stream_*`, `storage_*`, `ram_*`, `guest_*`, `peripherals_*`). `python/src/rigmesh_client/__init__.py` is a thin backwards-compatible re-export shim — never duplicate framing or op wrappers there.
+- **`StreamAvatarBridge`, Discord 25-subcommand limit, & `RigmeshMcpServer`:** `Node::configureStreamAvatarBridge(StreamAvatarBridge $bridge)` connects strictly over loopback (`127.0.0.1`) via persistent `LocalRm01WorkerClient` and registers R1/R3 ops (`avatar.status`/`diagnose`/`chip` → `Observe`; `avatar.move`/`preset`/`stop` → `Control`, with `avatar.stop` unconditional and all responses scrubbed via `PrivacySanitizer`). Because Discord caps each top-level command at 25 subcommands (`rigmesh` already has 20 default / 24 with BSM), `rigmesh-discord` exports opt-in avatar commands under a separate root command (`CommandCatalog::AVATAR_ROOT_COMMAND = 'rigmesh-avatar'`, `includeAvatarOperatorCommands = false` by default). `RigmeshMcpServer` likewise keeps its default 8 tools unchanged when `$avatarBridge` is `null` and adds 6 opt-in `avatar_*` tools only when configured.
 - **`components/rigmesh-capture` (`Valgorithms\Rigmesh\Capture\*`) & `components/rigmesh-byond` (`Valgorithms\Rigmesh\Byond\*`):** QA-gated off-screen filming pipeline (`CaptureSpec`, `FfmpegCommandBuilder`, `TakeQualityAnalyzer`, `BeatGrid`, `CutlistPlanner`, `CaptureJobRunner` for `capture.qa`/`remap`/`contact_sheet`/`assemble`; `ByondToolchain`, `HermeticBuilder`, `DirectorHandshake`, `DreamSessionSupervisor`, `StoryboardScheduler`, `ByondJobRunnerRegistrar` for `byond.build`/`film.session`/`film.batch`). See the `rigmesh-filming` skill before recording gameplay footage.
 
 ### `StreamPresets`
@@ -115,14 +121,16 @@ Defined in `src/Stream/StreamPresets.php` (schema `rigmesh.stream.preset.v1`):
 
 ## 4. Offline Verification Commands
 
-Run offline tests locally before relying on CI or marking a PR ready:
+Run offline tests locally before relying on CI or marking a PR ready. On Windows, always use `py -3` (never bare `python` or `python3`); system Python may not have `pytest`, so use `unittest`:
 
 ```bash
 # PHP offline integration suite (phpunit, failOnWarning + failOnRisky)
 composer test
 
-# Python local IPC client tests
+# Python SDK, compatibility shim, and protocol tests (use `py -3` on Windows)
+python3 -m unittest discover -s sdks/python/tests -v
 PYTHONPATH=python/src python3 -m unittest discover -s python/tests -v
+PYTHONPATH=components/rigmesh-protocol/python/src python3 -m unittest discover -s components/rigmesh-protocol/python/tests -v
 
 # Syntax-check embedded <script> blocks in viewer/desktop HTML
 python3 -c '
@@ -139,6 +147,8 @@ for html in ("src/ViewerUi.html", "src/DesktopUi.html"):
     print(f"OK: {html}")
 '
 ```
+
+- **Non-symlinked Composer path repos (`"symlink": false`):** `composer.json` copies `components/rigmesh-*` into `vendor/valgorithms/<pkg>`. After bumping any submodule pointer (e.g., `rigmesh-discord`), delete the stale `vendor/valgorithms/<pkg>` directory and run `composer install` before local PHPUnit runs.
 
 ## 5. PR, Worktree & Hygiene Rules
 
