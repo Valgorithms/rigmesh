@@ -85,13 +85,13 @@ final class HostMetrics
         $totalKb = 0;
         $availKb = 0;
         $freeKb = 0;
-        if (preg_match('/^MemTotal:\s+(\d+)\s+kB$/m', $raw, $m) === 1) {
+        if (preg_match('/^MemTotal:\s+(\d+)\s+kB\r?$/m', $raw, $m) === 1) {
             $totalKb = (int) $m[1];
         }
-        if (preg_match('/^MemAvailable:\s+(\d+)\s+kB$/m', $raw, $m) === 1) {
+        if (preg_match('/^MemAvailable:\s+(\d+)\s+kB\r?$/m', $raw, $m) === 1) {
             $availKb = (int) $m[1];
         }
-        if (preg_match('/^MemFree:\s+(\d+)\s+kB$/m', $raw, $m) === 1) {
+        if (preg_match('/^MemFree:\s+(\d+)\s+kB\r?$/m', $raw, $m) === 1) {
             $freeKb = (int) $m[1];
         }
 
