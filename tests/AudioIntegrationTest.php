@@ -240,6 +240,11 @@ final class AudioIntegrationTest extends TestCase
             self::assertTrue($meters?->header['ok'] ?? false);
             self::assertArrayHasKey('IN1', $meters?->header['meters']['strips'] ?? []);
             self::assertArrayHasKey('B1', $meters?->header['meters']['buses'] ?? []);
+            self::assertArrayHasKey('running', $meters?->header ?? []);
+            self::assertArrayHasKey('blocks_processed', $meters?->header ?? []);
+            self::assertArrayHasKey('underruns', $meters?->header ?? []);
+            self::assertArrayHasKey('feedback_blocked', $meters?->header ?? []);
+            self::assertFalse($meters?->header['running'] ?? true);
 
             // 8. Panic mute sets master_muted and triggers emergency stop
             $panic = self::ipcRequest($loop, $port, new Frame(['op' => 'audio-panic-mute', 'token' => self::TOKEN]));
@@ -257,6 +262,78 @@ final class AudioIntegrationTest extends TestCase
                 'frame_count' => 8,
             ]));
             self::assertStringContainsString('Emergency stop', (string) ($blocked?->header['error'] ?? ''));
+        } finally {
+            $node->stop();
+        }
+    }
+
+    public function testNodeAudioEngineAutoBindAndBusReadIpc(): void
+    {
+        $loop = new StreamSelectLoop();
+        $identity = DeviceIdentity::generate();
+        $driver = new VirtualAudioDriver($identity->peerId, OsEnvironment::LinuxNative);
+        $mixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+        $node = self::makeNode(
+            loop: $loop,
+            identity: $identity,
+            audioDriver: $driver,
+            audioMixer: $mixer,
+        );
+        $port = self::extractPort($node->startLocalIpcServer(self::TOKEN, '127.0.0.1:0'));
+
+        try {
+            $autoBind = self::ipcRequest($loop, $port, new Frame([
+                'op' => 'audio-auto-bind',
+                'token' => self::TOKEN,
+            ]));
+            self::assertTrue($autoBind?->header['ok'] ?? false);
+            self::assertIsArray($autoBind?->header['updated'] ?? null);
+            self::assertArrayHasKey('updated_strips', $autoBind?->header['updated'] ?? []);
+            self::assertArrayHasKey('updated_buses', $autoBind?->header['updated'] ?? []);
+            self::assertIsArray($autoBind?->header['engine'] ?? null);
+            self::assertIsArray($autoBind?->header['state'] ?? null);
+            self::assertIsArray($autoBind?->header['state']['inputs'] ?? null);
+            self::assertIsArray($autoBind?->header['state']['buses'] ?? null);
+
+            $start = self::ipcRequest($loop, $port, new Frame([
+                'op' => 'audio-engine-start',
+                'token' => self::TOKEN,
+            ]));
+            self::assertTrue($start?->header['ok'] ?? false);
+            self::assertFalse($start?->header['engine']['running'] ?? true);
+
+            $stop = self::ipcRequest($loop, $port, new Frame([
+                'op' => 'audio-engine-stop',
+                'token' => self::TOKEN,
+            ]));
+            self::assertTrue($stop?->header['ok'] ?? false);
+            self::assertFalse($stop?->header['engine']['running'] ?? true);
+
+            $busRead = self::ipcRequest($loop, $port, new Frame([
+                'op' => 'audio-read',
+                'token' => self::TOKEN,
+                'device_id' => 'bus:B1',
+                'frame_count' => 32,
+                'sample_rate_hz' => 48_000,
+                'channels' => 2,
+            ]));
+            self::assertTrue($busRead?->header['ok'] ?? false);
+            self::assertSame('bus:B1', $busRead?->header['device_id'] ?? null);
+            self::assertSame('s16le', $busRead?->header['codec'] ?? null);
+            $expectedBytes = 32 * 2 * 2;
+            self::assertSame($expectedBytes, $busRead?->header['payload_bytes'] ?? null);
+            self::assertSame(str_repeat("\x00", $expectedBytes), $busRead?->payload);
+
+            $missingBus = self::ipcRequest($loop, $port, new Frame([
+                'op' => 'audio-read',
+                'token' => self::TOKEN,
+                'device_id' => 'bus:MISSING',
+                'frame_count' => 32,
+                'sample_rate_hz' => 48_000,
+                'channels' => 2,
+            ]));
+            self::assertFalse($missingBus?->header['ok'] ?? false);
+            self::assertStringContainsString("Unknown audio bus 'MISSING'", (string) ($missingBus?->header['error'] ?? ''));
         } finally {
             $node->stop();
         }

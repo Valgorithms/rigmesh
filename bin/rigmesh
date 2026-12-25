@@ -810,6 +810,19 @@ if ($cmd === 'serve') {
         localPeerId: $identity->peerId,
         osEnv: $osEnv,
     );
+    if ($audioDriver instanceof NativeAudioBridgeDriver && !$audioDriver->isUsingFallback()) {
+        $audioDevices = $audioDriver->listDevices();
+        if (!$audioDriver->isUsingFallback()) {
+            $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
+            $engineStart = $audioServer->startNativeEngine();
+            fwrite(STDERR, sprintf(
+                "[rigmesh] Native audio engine: running=%s (bound %d strip(s), %d bus(es))\n",
+                !empty($engineStart['running']) ? 'true' : 'false',
+                count($bindResult['updated_strips']),
+                count($bindResult['updated_buses']),
+            ));
+        }
+    }
 
     $streamEncoder = new SyntheticCaptureEncoder();
     $streamServer = new \Valgorithms\Rigmesh\Stream\StreamServer($streamEncoder, $servePolicy, $trustStore, $osEnv);
@@ -1835,6 +1848,20 @@ if ($cmd === 'desktop') {
         localPeerId: $identity->peerId,
         osEnv: $osEnv,
     );
+    $audioStartupLog = null;
+    if ($audioDriver instanceof NativeAudioBridgeDriver && !$audioDriver->isUsingFallback()) {
+        $audioDevices = $audioDriver->listDevices();
+        if (!$audioDriver->isUsingFallback()) {
+            $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
+            $engineStart = $audioServer->startNativeEngine();
+            $audioStartupLog = sprintf(
+                'Native audio engine: %s (auto-bound %d strip(s), %d bus(es)).',
+                !empty($engineStart['running']) ? 'LIVE' : 'IDLE',
+                count($bindResult['updated_strips']),
+                count($bindResult['updated_buses']),
+            );
+        }
+    }
 
     $streamEncoder = new SyntheticCaptureEncoder();
     $streamServer = new \Valgorithms\Rigmesh\Stream\StreamServer($streamEncoder, $servePolicy, $trustStore, $osEnv);
@@ -1991,6 +2018,54 @@ if ($cmd === 'desktop') {
         minIntervalSeconds: max(30, $autoUpdateInterval > 0 ? $autoUpdateInterval : 300),
     );
 
+    /** @var \React\EventLoop\TimerInterface|null $audioRecorderTimer */
+    $audioRecorderTimer = null;
+    $cancelAudioRecorderTimer = static function () use ($loop, &$audioRecorderTimer): void {
+        if ($audioRecorderTimer !== null) {
+            $loop->cancelTimer($audioRecorderTimer);
+            $audioRecorderTimer = null;
+        }
+    };
+    $startAudioRecorderTimer = static function () use ($loop, &$audioRecorderTimer, $cancelAudioRecorderTimer, $audioDriver, $audioMixer, $audioRecorder): void {
+        $cancelAudioRecorderTimer();
+        $audioRecorderTimer = $loop->addPeriodicTimer(0.02, static function () use ($cancelAudioRecorderTimer, $audioDriver, $audioMixer, $audioRecorder): void {
+            if (!$audioRecorder->isActive()) {
+                $cancelAudioRecorderTimer();
+
+                return;
+            }
+            $status = $audioRecorder->status();
+            $tracks = is_array($status['tracks'] ?? null) ? array_keys($status['tracks']) : [];
+            if ($tracks === []) {
+                return;
+            }
+            $sampleRate = max(8_000, min(384_000, (int) ($status['sample_rate_hz'] ?? $audioMixer->sampleRateHz())));
+            $channels = max(1, min(16, (int) ($status['channels'] ?? 2)));
+            $format = AudioSampleFormat::tryFrom((string) ($status['format'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+            $frameCount = max(1, (int) round($sampleRate * 0.02));
+            $useNative = $audioDriver instanceof NativeAudioBridgeDriver && !$audioDriver->isUsingFallback();
+            $bytesPerSample = $format === AudioSampleFormat::F32le ? 4 : 2;
+            $silence = str_repeat("\x00", $frameCount * $channels * $bytesPerSample);
+
+            try {
+                foreach ($tracks as $trackId) {
+                    $trackKey = (string) $trackId;
+                    if ($useNative) {
+                        $pcm16 = $audioDriver->readBusPcm($trackKey, $frameCount, $sampleRate, $channels);
+                        $payload = $format === AudioSampleFormat::F32le
+                            ? PcmMath::floatsToF32le(PcmMath::s16leToFloats($pcm16))
+                            : $pcm16;
+                    } else {
+                        $payload = $silence;
+                    }
+                    $audioRecorder->writeTrack($trackKey, $payload);
+                }
+            } catch (Throwable) {
+                $cancelAudioRecorderTimer();
+            }
+        });
+    };
+
     $shutdownRuntime = static function (int $code, string $reason = '') use (
         &$exitCode,
         &$shutdownRequested,
@@ -1998,6 +2073,7 @@ if ($cmd === 'desktop') {
         &$udpServer,
         &$discoverySocket,
         &$desktopBridge,
+        $cancelAudioRecorderTimer,
         $audioServer,
         $audioDriver,
         $injector,
@@ -2017,6 +2093,7 @@ if ($cmd === 'desktop') {
         $discoverySocket = null;
         $udpServer?->close();
         $udpServer = null;
+        $cancelAudioRecorderTimer();
         $audioServer->close();
         $audioDriver->close();
         $injector->close();
@@ -2749,30 +2826,33 @@ if ($cmd === 'desktop') {
                 ),
             ];
         },
-        'audio_state' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $audioScenes, $osEnv): array {
+        'audio_state' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $audioScenes, $audioServer, $osEnv): array {
             $stateDesc = $audioMixer->stateDescriptor(
                 devices: $audioDriver->listDevices(),
                 recorderState: $audioRecorder->status(),
                 provenance: $audioDriver->provenance(),
                 osEnv: $osEnv,
             );
+            $live = $audioServer->liveMeters();
 
             return [
                 'ok' => true,
                 'available' => true,
                 'driver' => $audioDriver->driverName(),
+                'engine_running' => (bool) ($live['running'] ?? false),
+                'feedback_blocked' => (int) ($live['feedback_blocked'] ?? 0),
                 'scenes' => $audioScenes->listScenes(),
                 ...$stateDesc->toArray(),
             ];
         },
-        'audio_meters' => static function () use ($audioMixer): array {
+        'audio_meters' => static function () use ($audioServer): array {
             return [
                 'ok' => true,
                 'available' => true,
-                ...$audioMixer->meters(),
+                ...$audioServer->liveMeters(),
             ];
         },
-        'audio_strip_set' => static function (array $msg) use ($audioMixer): array {
+        'audio_strip_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
             $channelId = (string) ($msg['channel_id'] ?? '');
             if ($audioMixer->getStrip($channelId) === null) {
                 return ['ok' => false, 'error' => "Unknown strip '{$channelId}'."];
@@ -2781,10 +2861,11 @@ if ($cmd === 'desktop') {
                 ? $msg['updates']
                 : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'source_device_id', 'dsp']));
             $updated = $audioMixer->updateStrip($channelId, $updates);
+            $audioServer->syncNativeEngine();
 
             return ['ok' => true, 'strip' => $updated->toArray()];
         },
-        'audio_bus_set' => static function (array $msg) use ($audioMixer): array {
+        'audio_bus_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
             $busId = (string) ($msg['bus_id'] ?? '');
             if ($audioMixer->getBus($busId) === null) {
                 return ['ok' => false, 'error' => "Unknown bus '{$busId}'."];
@@ -2793,10 +2874,11 @@ if ($cmd === 'desktop') {
                 ? $msg['updates']
                 : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'output_device_id', 'limiter_enabled', 'mix_minus_exclude_strip_id', 'dsp']));
             $updated = $audioMixer->updateBus($busId, $updates);
+            $audioServer->syncNativeEngine();
 
             return ['ok' => true, 'bus' => $updated->toArray()];
         },
-        'audio_route_set' => static function (array $msg) use ($audioMixer): array {
+        'audio_route_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
             $route = $audioMixer->setRoute(
                 (string) ($msg['strip_id'] ?? ''),
                 (string) ($msg['bus_id'] ?? ''),
@@ -2804,15 +2886,17 @@ if ($cmd === 'desktop') {
                 (float) ($msg['send_gain_db'] ?? 0.0),
                 (bool) ($msg['pre_fader'] ?? false),
             );
+            $audioServer->syncNativeEngine();
 
             return ['ok' => true, 'route' => $route->toArray()];
         },
-        'audio_mix_minus' => static function (array $msg) use ($audioMixer): array {
+        'audio_mix_minus' => static function (array $msg) use ($audioMixer, $audioServer): array {
             $busId = (string) ($msg['bus_id'] ?? '');
             $exclude = isset($msg['exclude_strip_id']) && is_string($msg['exclude_strip_id'])
                 ? $msg['exclude_strip_id']
                 : null;
             $audioMixer->applyMixMinus($busId, $exclude);
+            $audioServer->syncNativeEngine();
 
             return ['ok' => true, 'bus' => $audioMixer->getBus($busId)?->toArray()];
         },
@@ -2832,8 +2916,9 @@ if ($cmd === 'desktop') {
                 'scenes' => $audioScenes->listScenes(),
             ];
         },
-        'audio_scene_load' => static function (array $msg) use ($audioMixer, $audioScenes): array {
+        'audio_scene_load' => static function (array $msg) use ($audioMixer, $audioScenes, $audioServer): array {
             $applied = $audioScenes->applyScene((string) ($msg['name'] ?? ''), $audioMixer);
+            $audioServer->syncNativeEngine();
 
             return [
                 'ok' => true,
@@ -2841,20 +2926,61 @@ if ($cmd === 'desktop') {
                 'active_scene' => $audioMixer->activeScene(),
             ];
         },
-        'audio_record_start' => static function (array $msg) use ($audioMixer, $audioRecorder): array {
+        'audio_record_start' => static function (array $msg) use ($audioMixer, $audioRecorder, $startAudioRecorderTimer): array {
             $session = (string) ($msg['session_name'] ?? 'session');
             $rawTracks = is_array($msg['tracks'] ?? null) ? $msg['tracks'] : ['B3'];
             $tracks = array_values(array_map('strval', $rawTracks));
             $sampleRate = (int) ($msg['sample_rate_hz'] ?? $audioMixer->sampleRateHz());
             $channels = (int) ($msg['channels'] ?? 2);
             $format = AudioSampleFormat::tryFrom((string) ($msg['format'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+            $status = $audioRecorder->start($session, $tracks, $sampleRate, $channels, $format);
+            if ($audioRecorder->isActive()) {
+                $startAudioRecorderTimer();
+            }
 
-            return ['ok' => true, 'recorder' => $audioRecorder->start($session, $tracks, $sampleRate, $channels, $format)];
+            return ['ok' => true, 'recorder' => $status];
         },
-        'audio_record_stop' => static function () use ($audioRecorder): array {
+        'audio_record_stop' => static function () use ($audioRecorder, $cancelAudioRecorderTimer): array {
+            $cancelAudioRecorderTimer();
+
             return ['ok' => true, 'recorder' => $audioRecorder->stop()];
         },
-        'audio_panic_mute' => static function () use ($audioMixer, $audioRecorder, $servePolicy): array {
+        'audio_engine_toggle' => static function (array $msg) use ($audioServer): array {
+            $action = strtolower(trim((string) ($msg['action'] ?? 'toggle')));
+            if (!in_array($action, ['start', 'stop', 'toggle'], true)) {
+                return ['ok' => false, 'error' => "Invalid audio engine action '{$action}'."];
+            }
+            if ($action === 'toggle') {
+                $isRunning = (bool) ($audioServer->liveMeters()['running'] ?? false);
+                $action = $isRunning ? 'stop' : 'start';
+            }
+            $engine = $action === 'stop'
+                ? $audioServer->stopNativeEngine()
+                : $audioServer->startNativeEngine();
+
+            return [
+                'ok' => true,
+                'action' => $action,
+                'engine' => $engine,
+                'engine_running' => (bool) ($engine['running'] ?? false),
+            ];
+        },
+        'audio_auto_bind' => static function () use ($audioDriver, $audioMixer, $audioServer): array {
+            $devices = $audioDriver->listDevices();
+            $updated = $audioMixer->autoBindHardwareDefaults($devices);
+            $sync = $audioServer->syncNativeEngine();
+
+            return [
+                'ok' => true,
+                'updated' => $updated,
+                'engine' => $sync,
+            ];
+        },
+        'audio_panic_mute' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $servePolicy, $cancelAudioRecorderTimer): array {
+            $cancelAudioRecorderTimer();
+            if ($audioDriver instanceof NativeAudioBridgeDriver) {
+                $audioDriver->panicMuteNative();
+            }
             $audioMixer->panicMuteAll();
             if ($audioRecorder->isActive()) {
                 $audioRecorder->stop();
@@ -2879,6 +3005,9 @@ if ($cmd === 'desktop') {
         sessionToken: $uiToken !== '' ? $uiToken : null,
         repoHead: $repoHead,
     );
+    if ($audioStartupLog !== null) {
+        $desktopBridge->pushLog('info', $audioStartupLog);
+    }
 
     try {
         $uiInfo = $desktopBridge->start($uiPort);
@@ -2983,6 +3112,7 @@ if ($cmd === 'desktop') {
     try {
         $loop->run();
     } finally {
+        $cancelAudioRecorderTimer();
         $state->clearDesktopSession();
     }
     exit($exitCode);
