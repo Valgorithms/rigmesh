@@ -18,6 +18,8 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 | **3** | `components/rigmesh-android` | Kotlin/Gradle Android APK worker & pool client with wire-compatible RM01 + AEAD crypto, Vulkan/GLES/NNAPI discovery, battery/thermal guardrails, and verified GitHub Releases APK self-updater |
 | **3** | `components/rigmesh-jobs` | Durable job queue (`JobManager`), strict allowlisted `CommandSpec`/`JobManifestLoader`, cross-OS non-blocking `AllowlistedProcessRunner`, `TcpRemoteJobForwarder`, and bounded-concurrency `JobDispatcher` |
 | **3** | `components/rigmesh-client-php` | Reusable **PHP 8.2+** async RM01 loopback IPC client SDK (`RigmeshIpcClient`, `IpcDiscovery`, `PrivacyRedactor`, `HashChainAuditTrail`, `JsonStateBackup`, `ClientSelfTest`) shared across PHP 8.2–8.6 apps and bots |
+| **3** | `components/rigmesh-capture` | Off-screen window capture host helper (`offscreen` default preserving GPU plane masters), integer-scale crop, shell-free `ffmpeg` builders, automated Take QA (FPS/hold/flash at playback speed), `BeatGrid`, `CutlistPlanner`, and `CaptureJobRunner` |
+| **3** | `components/rigmesh-byond` | BYOND toolchain discovery, content-addressed `HermeticBuilder`, backward-compatible `request.txt` `DirectorHandshake`, multi-cam `DreamSessionSupervisor` with disconnect auto-retry, `StoryboardScheduler`, and `ByondJobRunnerRegistrar` |
 
 ## Virtual Pooled GPU: Honest Boundaries
 

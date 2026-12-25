@@ -66,3 +66,11 @@
 	path = components/rigmesh-client-php
 	url = https://github.com/Valgorithms/rigmesh-client-php.git
 	branch = master
+[submodule "components/rigmesh-capture"]
+	path = components/rigmesh-capture
+	url = https://github.com/Valgorithms/rigmesh-capture.git
+	branch = master
+[submodule "components/rigmesh-byond"]
+	path = components/rigmesh-byond
+	url = https://github.com/Valgorithms/rigmesh-byond.git
+	branch = master
