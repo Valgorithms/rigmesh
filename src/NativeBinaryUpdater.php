@@ -136,7 +136,7 @@ final class NativeBinaryUpdater
             $stagingDir = $targetDir . DIRECTORY_SEPARATOR . '.rigmesh-staging-' . bin2hex(random_bytes(4));
             try {
                 $verifiedPath = $this->updater->downloadAndVerify($release, $stagingDir);
-                if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host')) {
+                if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host' || $type === 'audio_engine')) {
                     @chmod($verifiedPath, 0755);
                 }
 
@@ -144,7 +144,7 @@ final class NativeBinaryUpdater
                 $swap = $this->updater->applyAtomically($verifiedPath, $targetPath, $healthCheck);
 
                 if ($swap['applied']) {
-                    if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host')) {
+                    if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host' || $type === 'audio_engine')) {
                         @chmod($targetPath, 0755);
                     }
                     file_put_contents($versionFile, (string) $check->latestVersion . "\n");
@@ -233,6 +233,13 @@ final class NativeBinaryUpdater
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-stream' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'stream_host' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_stream_host.exe',
                 'type' => 'stream_host',
             ];
+            $targets[] = [
+                'id' => 'audio_engine',
+                'repository' => 'Valgorithms/rigmesh-audio',
+                'pattern' => '/rigmesh-audio-engine-.*-windows-x86_64\.exe$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-audio' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'audio_engine' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_audio_engine.exe',
+                'type' => 'audio_engine',
+            ];
             if ($includeVgpuIcd) {
                 $targets[] = [
                     'id' => 'vgpu_icd',
@@ -257,6 +264,13 @@ final class NativeBinaryUpdater
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-stream' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'stream_host' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_stream_host',
                 'type' => 'stream_host',
             ];
+            $targets[] = [
+                'id' => 'audio_engine',
+                'repository' => 'Valgorithms/rigmesh-audio',
+                'pattern' => '/rigmesh-audio-engine-.*-linux-x86_64$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-audio' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'audio_engine' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_audio_engine',
+                'type' => 'audio_engine',
+            ];
             if ($includeVgpuIcd) {
                 $targets[] = [
                     'id' => 'vgpu_icd',
@@ -276,7 +290,7 @@ final class NativeBinaryUpdater
      */
     private function buildDefaultHealthCheck(string $type): callable
     {
-        if ($type === 'hid_bridge' || $type === 'stream_host') {
+        if ($type === 'hid_bridge' || $type === 'stream_host' || $type === 'audio_engine') {
             return static function (string $path): bool {
                 $pipes = [];
                 $proc = @proc_open(

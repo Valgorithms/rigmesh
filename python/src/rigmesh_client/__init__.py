@@ -188,6 +188,86 @@ class RigmeshClient:
     def stream_close(self, session_id: str) -> dict[str, Any]:
         return self.request("stream-close", {"session_id": session_id}).header
 
+    def audio_devices(self) -> dict[str, Any]:
+        return self.request("audio-devices").header
+
+    def audio_state(self) -> dict[str, Any]:
+        return self.request("audio-state").header
+
+    def audio_meters(self) -> dict[str, Any]:
+        return self.request("audio-meters").header
+
+    def audio_strip_set(self, strip_id: str, **fields: Any) -> dict[str, Any]:
+        return self.request("audio-strip-set", {"strip_id": strip_id, "updates": dict(fields)}).header
+
+    def audio_bus_set(self, bus_id: str, **fields: Any) -> dict[str, Any]:
+        return self.request("audio-bus-set", {"bus_id": bus_id, "updates": dict(fields)}).header
+
+    def audio_route_set(
+        self,
+        strip_id: str,
+        bus_id: str,
+        enabled: bool,
+        send_gain_db: float = 0.0,
+        pre_fader: bool = False,
+    ) -> dict[str, Any]:
+        return self.request(
+            "audio-route-set",
+            {
+                "strip_id": strip_id,
+                "bus_id": bus_id,
+                "enabled": enabled,
+                "send_gain_db": send_gain_db,
+                "pre_fader": pre_fader,
+            },
+        ).header
+
+    def audio_mix_minus(self, bus_id: str, exclude_strip_id: str | None = None) -> dict[str, Any]:
+        return self.request(
+            "audio-mix-minus",
+            {"bus_id": bus_id, "exclude_strip_id": exclude_strip_id},
+        ).header
+
+    def audio_scene_load(self, scene: str) -> dict[str, Any]:
+        return self.request("audio-scene-load", {"scene": scene}).header
+
+    def audio_read(
+        self,
+        device_id: str,
+        frames: int = 480,
+        sample_rate_hz: int = 48_000,
+        channels: int = 2,
+    ) -> IpcFrame:
+        return self.request(
+            "audio-read",
+            {
+                "device_id": device_id,
+                "frames": frames,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            },
+        )
+
+    def audio_write(
+        self,
+        device_id: str,
+        pcm_bytes: bytes,
+        sample_rate_hz: int = 48_000,
+        channels: int = 2,
+    ) -> dict[str, Any]:
+        return self.request(
+            "audio-write",
+            {
+                "device_id": device_id,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            },
+            pcm_bytes,
+        ).header
+
+    def audio_panic_mute(self) -> dict[str, Any]:
+        return self.request("audio-panic-mute").header
+
     def capabilities(self) -> dict[str, Any]:
         return self.request("capabilities").header
 

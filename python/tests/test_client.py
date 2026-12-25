@@ -413,6 +413,112 @@ class RigmeshClientTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_audio_ipc_ops(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(12)
+        port = srv.getsockname()[1]
+
+        def serve() -> None:
+            pcm_buf: dict[str, bytes] = {}
+            master_muted = False
+            active_scene = "default"
+            for _ in range(11):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    prefix = conn.recv(12)
+                    if len(prefix) < 12 or prefix[:4] != MAGIC:
+                        continue
+                    h_len, p_len = struct.unpack(">II", prefix[4:12])
+                    hdr = json.loads(conn.recv(h_len).decode("utf-8"))
+                    payload = conn.recv(p_len) if p_len else b""
+                    op = hdr.get("op")
+                    out_p = b""
+                    if op == "audio-devices":
+                        out_h = {"ok": True, "devices": [{"device_id": "mic-1", "direction": "capture"}]}
+                    elif op == "audio-state":
+                        out_h = {
+                            "ok": True,
+                            "master_muted": master_muted,
+                            "active_scene": active_scene,
+                            "inputs": [{"channel_id": "IN1"}],
+                            "buses": [{"channel_id": "B2"}],
+                        }
+                    elif op == "audio-meters":
+                        out_h = {"ok": True, "strips": {"IN1": {"peak_db": -12.0}}, "buses": {"B2": {"peak_db": -18.0}}}
+                    elif op == "audio-strip-set":
+                        out_h = {"ok": True, "strip_id": hdr["strip_id"], "updates": hdr["updates"]}
+                    elif op == "audio-bus-set":
+                        out_h = {"ok": True, "bus_id": hdr["bus_id"], "updates": hdr["updates"]}
+                    elif op == "audio-route-set":
+                        out_h = {
+                            "ok": True,
+                            "route": {
+                                "strip_id": hdr["strip_id"],
+                                "bus_id": hdr["bus_id"],
+                                "enabled": hdr["enabled"],
+                                "send_gain_db": hdr["send_gain_db"],
+                                "pre_fader": hdr["pre_fader"],
+                            },
+                        }
+                    elif op == "audio-mix-minus":
+                        out_h = {
+                            "ok": True,
+                            "bus_id": hdr["bus_id"],
+                            "exclude_strip_id": hdr["exclude_strip_id"],
+                        }
+                    elif op == "audio-scene-load":
+                        active_scene = hdr["scene"]
+                        out_h = {"ok": True, "scene": active_scene}
+                    elif op == "audio-write":
+                        pcm_buf[hdr["device_id"]] = payload
+                        out_h = {"ok": True, "written_bytes": len(payload), "sample_rate_hz": hdr["sample_rate_hz"]}
+                    elif op == "audio-read":
+                        out_p = pcm_buf[hdr["device_id"]]
+                        out_h = {
+                            "ok": True,
+                            "device_id": hdr["device_id"],
+                            "frames": hdr["frames"],
+                            "channels": hdr["channels"],
+                        }
+                    elif op == "audio-panic-mute":
+                        master_muted = True
+                        out_h = {"ok": True, "master_muted": True}
+                    else:
+                        out_h = {"error": f"unexpected op: {op}"}
+                    hdr_raw = json.dumps(out_h).encode("utf-8")
+                    conn.sendall(MAGIC + struct.pack(">II", len(hdr_raw), len(out_p)) + hdr_raw + out_p)
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            c = RigmeshClient("127.0.0.1", port, "secret-tok", timeout=2.0)
+            self.assertEqual(c.audio_devices()["devices"][0]["device_id"], "mic-1")
+            self.assertEqual(c.audio_state()["inputs"][0]["channel_id"], "IN1")
+            self.assertEqual(c.audio_meters()["strips"]["IN1"]["peak_db"], -12.0)
+            strip_res = c.audio_strip_set("IN1", gain_db=-3.5, muted=False)
+            self.assertEqual(strip_res["strip_id"], "IN1")
+            self.assertEqual(strip_res["updates"], {"gain_db": -3.5, "muted": False})
+            bus_res = c.audio_bus_set("B1", gain_db=0.0, limiter_enabled=True)
+            self.assertEqual(bus_res["bus_id"], "B1")
+            self.assertTrue(bus_res["updates"]["limiter_enabled"])
+            route_res = c.audio_route_set("IN1", "B1", True, send_gain_db=-2.0, pre_fader=True)
+            self.assertEqual(
+                route_res["route"],
+                {"strip_id": "IN1", "bus_id": "B1", "enabled": True, "send_gain_db": -2.0, "pre_fader": True},
+            )
+            self.assertEqual(c.audio_mix_minus("B2", "VIRT3")["exclude_strip_id"], "VIRT3")
+            self.assertEqual(c.audio_scene_load("streaming")["scene"], "streaming")
+            self.assertEqual(c.audio_write("virt-chat", b"\x01\x02\x03\x04", sample_rate_hz=48_000, channels=2)["written_bytes"], 4)
+            read_frame = c.audio_read("virt-chat", frames=2, sample_rate_hz=48_000, channels=2)
+            self.assertEqual(read_frame.payload, b"\x01\x02\x03\x04")
+            self.assertEqual(read_frame.header["frames"], 2)
+            self.assertTrue(c.audio_panic_mute()["master_muted"])
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

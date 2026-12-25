@@ -133,6 +133,16 @@
                                                               "valgorithms/rigmesh-stream":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-audio",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-audio":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -142,6 +152,7 @@
                     "react/event-loop":  "^1.5",
                     "react/promise":  "^3.2",
                     "react/socket":  "^1.16",
+                    "valgorithms/rigmesh-audio":  "@dev",
                     "valgorithms/rigmesh-bench":  "@dev",
                     "valgorithms/rigmesh-discord":  "@dev",
                     "valgorithms/rigmesh-env":  "@dev",
