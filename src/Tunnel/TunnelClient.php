@@ -20,6 +20,8 @@ use Valgorithms\Rigmesh\Security\SessionHandshake;
 use Valgorithms\Rigmesh\Security\TrustStore;
 
 /**
+ * @deprecated Use Valgorithms\Rigmesh\Network\NetworkClient from components/rigmesh-network.
+ *
  * Loopback TCP port forwarder that dials a paired peer's TunnelServer over a mutually authenticated
  * X25519+Ed25519 AEAD session. Listeners bind 127.0.0.1 only.
  */
