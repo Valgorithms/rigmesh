@@ -657,6 +657,24 @@
     background: #dc2626;
     border-color: #f87171;
   }
+  #audioEngineToggleBtn.is-live {
+    color: #bbf7d0;
+    border-color: rgba(34, 197, 94, 0.65);
+    background: rgba(21, 128, 61, 0.28);
+  }
+  #audioEngineToggleBtn.is-live:hover {
+    background: rgba(22, 163, 74, 0.36);
+  }
+  .audio-hint-banner {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
   .audio-banner {
     flex-shrink: 0;
     padding: 9px 12px;
@@ -1291,6 +1309,8 @@
           <span class="audio-toolbar-sep" aria-hidden="true"></span>
           <div class="audio-toolbar-group">
             <button id="audioRefreshDevicesBtn" class="small">Refresh Devices</button>
+            <button id="audioAutoBindBtn" class="small" title="Automatically bind default hardware, app loopback, and virtual cable devices">Auto-Bind Devices</button>
+            <button id="audioEngineToggleBtn" class="small" title="Start real-time native audio mixer engine">Engine: IDLE</button>
             <button id="audioRecordBtn" class="small">Record WAV</button>
             <span class="pill" id="audioRecordStatus"><span class="rec-dot"></span><span id="audioRecordText">REC OFF</span></span>
           </div>
@@ -1298,6 +1318,10 @@
             <span class="pill" id="audioStatusPill">Audio: waiting...</span>
             <button id="audioPanicMuteBtn" class="danger-solid small" title="Immediately mute all strips, buses, and master output">PANIC MUTE ALL</button>
           </div>
+        </div>
+
+        <div class="audio-hint-banner" id="audioRoutingHint">
+          A1–A3 route to physical speakers/headphones • VIRT1–4 capture Windows 11 apps or virtual cables • B1–B3 are software mix / Mix-Minus / WAV record buses (bind a signed cable like VB-Cable to expose as a Windows mic).
         </div>
 
         <div id="audioUnavailableBanner" class="audio-banner hidden">
@@ -2602,6 +2626,12 @@
       case 'audio_record_result':
         handleAudioRecordResult(msg);
         break;
+      case 'audio_engine_result':
+        handleAudioEngineResult(msg);
+        break;
+      case 'audio_auto_bind_result':
+        handleAudioAutoBindResult(msg);
+        break;
     }
   }
 
@@ -3208,8 +3238,8 @@
   // Audio Mixer (VoiceMeeter Banana + RODE Unify style)
   const AUDIO_METER_POLL_MS = 125; // ~8 Hz only while audio tab is active
   const AUDIO_BUILTIN_SCENES = ['streaming', 'gaming', 'podcast', 'discord-call', 'privacy-mute'];
-  const AUDIO_INPUT_DIRECTIONS = new Set(['capture', 'loopback', 'duplex', 'virtual', 'network']);
-  const AUDIO_OUTPUT_DIRECTIONS = new Set(['render', 'duplex', 'virtual', 'network']);
+  const AUDIO_INPUT_DIRECTIONS = new Set(['capture', 'input', 'loopback', 'duplex', 'virtual', 'network']);
+  const AUDIO_OUTPUT_DIRECTIONS = new Set(['render', 'output', 'duplex', 'virtual', 'network']);
   const AUDIO_INPUT_KINDS = new Set(['microphone', 'headset', 'line_in', 'loopback', 'virtual_input', 'app_loopback', 'soundboard', 'network_stream', 'misc']);
   const AUDIO_OUTPUT_KINDS = new Set(['speaker', 'headset', 'line_out', 'virtual_output', 'network_stream', 'misc']);
   const AUDIO_SCENE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
@@ -3223,6 +3253,8 @@
   let audioDeviceListKey = '';
   let audioSceneListKey = '';
   let audioRecordingActive = false;
+  let audioEngineRunning = false;
+  let audioFeedbackBlocked = 0;
   const audioOpenDspSet = new Set();
   const audioOpenSendsSet = new Set();
   const audioStripDomMap = new Map();
@@ -3362,6 +3394,35 @@
     return tags.length ? `${name} [${tags.join(', ')}]` : name;
   }
 
+  function classifyAudioDeviceGroup(dev, forOutput) {
+    const dir = String(dev.direction || '').toLowerCase();
+    const kind = String(dev.kind || '').toLowerCase();
+    const isVirtualMeta = Boolean(dev.metadata && dev.metadata.is_virtual === true);
+    const isVirtual = isVirtualMeta || dir === 'virtual' || kind === 'virtual_input' || kind === 'virtual_output';
+    const isLoopback = dir === 'loopback' || kind === 'loopback' || kind === 'app_loopback';
+
+    if (forOutput) {
+      if ((dir === 'render' || dir === 'output') && isVirtualMeta) {
+        return 'Virtual Cables (B1–B3)';
+      }
+      if ((dir === 'render' || dir === 'output') && !isVirtual) {
+        return 'Speakers & Headphones (A1–A3)';
+      }
+      return 'Virtual & Mesh';
+    }
+
+    if (kind === 'app_loopback') {
+      return 'Running Apps (Windows 11)';
+    }
+    if ((dir === 'capture' || dir === 'input') && !isVirtual && !isLoopback) {
+      return 'Microphones & Hardware Inputs';
+    }
+    if (isLoopback && kind !== 'app_loopback') {
+      return 'System / Cable Loopback';
+    }
+    return 'Virtual & Mesh';
+  }
+
   function populateDeviceSelect(selectEl, forOutput, currentDeviceId) {
     const desiredSig = `${forOutput ? 'out' : 'in'}|${audioDeviceListKey}|${currentDeviceId || ''}`;
     if (selectEl.dataset.deviceSig === desiredSig) return;
@@ -3374,13 +3435,33 @@
     noneOpt.value = '';
     selectEl.appendChild(noneOpt);
 
+    const groupOrder = forOutput
+      ? ['Speakers & Headphones (A1–A3)', 'Virtual Cables (B1–B3)', 'Virtual & Mesh']
+      : ['Running Apps (Windows 11)', 'Microphones & Hardware Inputs', 'System / Cable Loopback', 'Virtual & Mesh'];
+    const grouped = new Map();
+    for (const label of groupOrder) {
+      grouped.set(label, []);
+    }
+
     for (const dev of filtered) {
       const id = String(dev.device_id);
       if (seen.has(id)) continue;
       seen.add(id);
+      const groupLabel = classifyAudioDeviceGroup(dev, forOutput);
       const opt = el('option', '', buildDeviceOptionLabel(dev));
       opt.value = id;
-      selectEl.appendChild(opt);
+      grouped.get(groupLabel).push(opt);
+    }
+
+    for (const label of groupOrder) {
+      const opts = grouped.get(label);
+      if (!opts || opts.length === 0) continue;
+      const og = document.createElement('optgroup');
+      og.label = label;
+      for (const opt of opts) {
+        og.appendChild(opt);
+      }
+      selectEl.appendChild(og);
     }
 
     if (currentDeviceId && !seen.has(currentDeviceId)) {
@@ -3395,7 +3476,7 @@
 
   function computeDeviceListKey(devices) {
     return devices
-      .map((d) => `${d.device_id || ''}:${d.name || ''}:${d.direction || ''}:${d.kind || ''}:${d.peer_id || ''}`)
+      .map((d) => `${d.device_id || ''}:${d.name || ''}:${d.direction || ''}:${d.kind || ''}:${d.peer_id || ''}:${d.metadata && d.metadata.is_virtual === true ? 1 : 0}`)
       .join('|');
   }
 
@@ -3468,6 +3549,7 @@
 
   function updateAudioToolbarStatus(state) {
     const pill = $('audioStatusPill');
+    const engineBtn = $('audioEngineToggleBtn');
     const recBtn = $('audioRecordBtn');
     const recPill = $('audioRecordStatus');
     const recText = $('audioRecordText');
@@ -3483,19 +3565,37 @@
       }
     }
 
+    if (engineBtn) {
+      engineBtn.disabled = !state || state.available === false;
+      engineBtn.textContent = audioEngineRunning ? 'Engine: LIVE' : 'Engine: IDLE';
+      engineBtn.className = audioEngineRunning ? 'small is-live active' : 'small';
+      engineBtn.title = audioEngineRunning
+        ? 'Stop real-time native audio mixer engine'
+        : 'Start real-time native audio mixer engine';
+    }
+
     if (pill) {
       if (!state || state.available === false) {
         pill.className = 'pill warn';
         pill.textContent = 'Audio: offline';
+        pill.title = '';
       } else if (state.master_muted) {
         pill.className = 'pill danger';
         pill.textContent = 'MASTER MUTED';
+        pill.title = audioFeedbackBlocked > 0
+          ? `Master muted. Feedback guard blocked ${audioFeedbackBlocked} loopback-to-same-output path(s).`
+          : 'All strips, buses, and master output are muted.';
       } else {
         const srKhz = Math.round(Number(state.sample_rate_hz || 48000) / 100) / 10;
         const scene = state.active_scene || 'default';
-        const prov = state.provenance || 'untested';
-        pill.className = 'pill ok';
-        pill.textContent = `${srKhz} kHz • ${scene} • ${prov}`;
+        const prov = state.provenance || (audioEngineRunning ? 'measured' : 'untested');
+        const mode = audioEngineRunning ? 'LIVE' : 'IDLE';
+        const fbSuffix = audioFeedbackBlocked > 0 ? ` • FB blocked (${audioFeedbackBlocked})` : '';
+        pill.className = audioFeedbackBlocked > 0 ? 'pill warn' : (audioEngineRunning ? 'pill ok' : 'pill');
+        pill.textContent = `${mode} • ${srKhz} kHz • ${scene} • ${prov}${fbSuffix}`;
+        pill.title = audioFeedbackBlocked > 0
+          ? `Feedback guard automatically blocked ${audioFeedbackBlocked} loopback-to-same-output path(s) to prevent audio feedback.`
+          : (audioEngineRunning ? 'Real-time audio mixer engine is running.' : 'Audio mixer engine is idle.');
       }
     }
 
@@ -4315,6 +4415,14 @@
     const normalized = normalizeAudioStatePayload(msg);
     if (!normalized) return;
     audioState = normalized;
+    if (typeof normalized.engine_running === 'boolean') {
+      audioEngineRunning = normalized.engine_running;
+    } else if (typeof normalized.running === 'boolean') {
+      audioEngineRunning = normalized.running;
+    }
+    if (typeof normalized.feedback_blocked === 'number') {
+      audioFeedbackBlocked = Math.max(0, normalized.feedback_blocked);
+    }
     if (Array.isArray(normalized.devices) && (normalized.devices.length > 0 || audioDevices.length === 0)) {
       audioDevices = normalized.devices;
       audioDeviceListKey = computeDeviceListKey(audioDevices);
@@ -4339,8 +4447,23 @@
         applyMeterToWidget(dom.meter, busMeters[bid]);
       }
     }
+    let toolbarDirty = false;
+    if (typeof m.running === 'boolean' && audioEngineRunning !== m.running) {
+      audioEngineRunning = m.running;
+      toolbarDirty = true;
+    }
+    if (typeof m.feedback_blocked === 'number') {
+      const nextFb = Math.max(0, m.feedback_blocked);
+      if (audioFeedbackBlocked !== nextFb) {
+        audioFeedbackBlocked = nextFb;
+        toolbarDirty = true;
+      }
+    }
     if (typeof m.master_muted === 'boolean' && audioState && audioState.master_muted !== m.master_muted) {
       audioState.master_muted = m.master_muted;
+      toolbarDirty = true;
+    }
+    if (toolbarDirty && audioState) {
       updateAudioToolbarStatus(audioState);
     }
   }
@@ -4394,6 +4517,31 @@
     }
   }
 
+  function handleAudioEngineResult(msg) {
+    if (!msg || msg.ok === false) {
+      showToast(`Audio engine error: ${(msg && msg.error) || 'unknown error'}`);
+      return;
+    }
+    const running = Boolean((msg.engine && msg.engine.running) || msg.engine_running);
+    audioEngineRunning = running;
+    if (audioState) {
+      audioState.engine_running = running;
+      updateAudioToolbarStatus(audioState);
+    }
+    showToast(running ? 'Native audio engine is LIVE.' : 'Native audio engine is IDLE.');
+  }
+
+  function handleAudioAutoBindResult(msg) {
+    if (!msg || msg.ok === false) {
+      showToast(`Auto-bind error: ${(msg && msg.error) || 'unknown error'}`);
+      return;
+    }
+    const upd = (msg.updated && typeof msg.updated === 'object') ? msg.updated : {};
+    const sCount = Array.isArray(upd.updated_strips) ? upd.updated_strips.length : 0;
+    const bCount = Array.isArray(upd.updated_buses) ? upd.updated_buses.length : 0;
+    showToast(`Auto-bind updated ${sCount} strip(s) and ${bCount} bus(es).`);
+  }
+
   // Audio toolbar bindings
   $('audioLoadSceneBtn').addEventListener('click', () => {
     const name = ($('audioSceneSelect').value || '').trim();
@@ -4415,6 +4563,13 @@
   $('audioRefreshDevicesBtn').addEventListener('click', () => {
     requestAudioRefresh();
     showToast('Refreshing audio devices and mixer state...');
+  });
+  $('audioAutoBindBtn').addEventListener('click', () => {
+    sendJson({ type: 'audio_auto_bind' });
+    showToast('Auto-binding audio devices to default strips & buses...');
+  });
+  $('audioEngineToggleBtn').addEventListener('click', () => {
+    sendJson({ type: 'audio_engine_toggle', action: audioEngineRunning ? 'stop' : 'start' });
   });
   $('audioRecordBtn').addEventListener('click', () => {
     if (audioRecordingActive) {

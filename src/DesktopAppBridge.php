@@ -875,6 +875,31 @@ final class DesktopAppBridge
             return;
         }
 
+        if ($type === 'audio_engine_toggle') {
+            $res = $this->invokeSync('audio_engine_toggle', [$msg], ['ok' => false, 'error' => 'Audio engine control unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_engine_result']);
+            if (($res['ok'] ?? false) === true) {
+                $running = (bool) (($res['engine']['running'] ?? $res['engine_running'] ?? false) === true);
+                $this->pushLog('info', 'Audio engine ' . ($running ? 'started (LIVE).' : 'stopped (IDLE).'));
+            }
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
+        if ($type === 'audio_auto_bind') {
+            $res = $this->invokeSync('audio_auto_bind', [$msg], ['ok' => false, 'error' => 'Audio auto-bind unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_auto_bind_result']);
+            if (($res['ok'] ?? false) === true) {
+                $uStrips = is_array($res['updated']['updated_strips'] ?? null) ? count($res['updated']['updated_strips']) : 0;
+                $uBuses = is_array($res['updated']['updated_buses'] ?? null) ? count($res['updated']['updated_buses']) : 0;
+                $this->pushLog('info', "Audio auto-bind updated {$uStrips} strip(s) and {$uBuses} bus(es).");
+            }
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
         if ($type === 'audio_panic_mute') {
             $res = $this->invokeSync('audio_panic_mute', [], ['ok' => false, 'error' => 'Audio mixer unavailable.']);
             $this->pushLog('warn', 'Audio PANIC MUTE activated — all strips, buses, and master output muted.');
