@@ -54,3 +54,7 @@
 	path = components/rigmesh-stream
 	url = https://github.com/Valgorithms/rigmesh-stream.git
 	branch = master
+[submodule "components/rigmesh-audio"]
+	path = components/rigmesh-audio
+	url = https://github.com/Valgorithms/rigmesh-audio.git
+	branch = master

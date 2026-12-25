@@ -12,8 +12,21 @@ use React\EventLoop\LoopInterface;
 use React\Promise\PromiseInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
+use Valgorithms\Rigmesh\Audio\AudioServer;
+use Valgorithms\Rigmesh\Audio\Driver\AudioDriverInterface;
+use Valgorithms\Rigmesh\Audio\Driver\VirtualAudioDriver;
+use Valgorithms\Rigmesh\Audio\Dsp\AudioMixerEngine;
+use Valgorithms\Rigmesh\Audio\Dsp\ImaAdpcmCodec;
+use Valgorithms\Rigmesh\Audio\Dsp\PcmMath;
+use Valgorithms\Rigmesh\Audio\Model\AudioBusState;
+use Valgorithms\Rigmesh\Audio\Model\AudioChannelRole;
+use Valgorithms\Rigmesh\Audio\Model\AudioSampleFormat;
+use Valgorithms\Rigmesh\Audio\Model\AudioStripState;
+use Valgorithms\Rigmesh\Audio\Recording\WavRecorder;
+use Valgorithms\Rigmesh\Audio\Scene\AudioSceneManager;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\CommandRouter;
 use Valgorithms\Rigmesh\Discord\DiscordLogSink;
@@ -33,6 +46,7 @@ use Valgorithms\Rigmesh\Placement\CapabilityDelegationPlanner;
 use Valgorithms\Rigmesh\Placement\CapabilityMatcher;
 use Valgorithms\Rigmesh\Placement\MigrationPlanner;
 use Valgorithms\Rigmesh\Placement\PlacementEngine;
+use Valgorithms\Rigmesh\Protocol\Dto\AudioDeviceDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\CapabilityRequirement;
 use Valgorithms\Rigmesh\Protocol\Dto\ControlAction;
 use Valgorithms\Rigmesh\Protocol\Dto\FrameMigrationEvent;
@@ -100,6 +114,11 @@ final class Node
         'guest-invite', 'guest-list', 'guest-kick',
         'peripherals-status', 'peripherals-focus', 'peripherals-send', 'peripherals-release-all',
         'stream-status', 'stream-open', 'stream-feedback', 'stream-request-idr', 'stream-close',
+        'audio-devices', 'audio-state', 'audio-meters', 'audio-strip-set', 'audio-bus-set',
+        'audio-route-set', 'audio-mix-minus', 'audio-channel-create', 'audio-channel-delete',
+        'audio-scene-list', 'audio-scene-save', 'audio-scene-load', 'audio-record-start',
+        'audio-record-stop', 'audio-stream-open', 'audio-stream-close', 'audio-read',
+        'audio-write', 'audio-panic-mute',
         'capabilities', 'delegate', 'shutdown',
     ];
     public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
@@ -150,6 +169,11 @@ final class Node
     private ?IscsiBlockServer $ramIscsiServer = null;
     private ?PeripheralServer $peripheralServer = null;
     private ?StreamServer $streamServer = null;
+    private ?AudioServer $audioServer = null;
+    private ?AudioSceneManager $audioScenes = null;
+    /** @var array<int, array<string, mixed>> */
+    private array $localAudioStreams = [];
+    private int $nextLocalAudioStreamId = 1;
     public readonly ?FocusRouter $focusRouter;
     /** @var array<string, PlacementVerdict> */
     private array $lastVerdicts = [];
@@ -190,6 +214,9 @@ final class Node
         ?array $localFeatures = null,
         private readonly ?string $metricsDiskPath = null,
         ?JobManager $jobManager = null,
+        ?AudioDriverInterface $audioDriver = null,
+        ?AudioMixerEngine $audioMixer = null,
+        ?AudioServer $audioServer = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -224,6 +251,22 @@ final class Node
                 )
                 : null
         );
+        if ($audioServer !== null) {
+            $this->audioServer = $audioServer;
+        } elseif ($audioDriver !== null || $audioMixer !== null) {
+            $defaultScenesDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-audio-scenes-' . substr(hash('sha256', $this->identity->peerId), 0, 12);
+            $this->audioScenes = new AudioSceneManager($defaultScenesDir);
+            $this->audioServer = new AudioServer(
+                driver: $audioDriver ?? new VirtualAudioDriver($this->identity->peerId, $this->osEnv),
+                mixer: $audioMixer ?? AudioMixerEngine::createDefaultStudio($this->identity->peerId),
+                policy: $this->policy,
+                trustStore: $this->trustStore,
+                recorder: null,
+                scenes: $this->audioScenes,
+                localPeerId: $this->identity->peerId,
+                osEnv: $this->osEnv,
+            );
+        }
         $this->signals = new SignalController();
         $this->signals->onShutdown(function (string $reason): void {
             $this->logger->info("Shutdown triggered ({$reason}).");
@@ -810,6 +853,14 @@ final class Node
                     }
                     $closed = $this->streamServer->closeSessionDirect((string) ($req->header['session_id'] ?? ''));
                     $conn->end($codec->encode(new Frame(['ok' => true, 'closed' => $closed])));
+                } elseif (in_array($op, [
+                    'audio-devices', 'audio-state', 'audio-meters', 'audio-strip-set', 'audio-bus-set',
+                    'audio-route-set', 'audio-mix-minus', 'audio-channel-create', 'audio-channel-delete',
+                    'audio-scene-list', 'audio-scene-save', 'audio-scene-load', 'audio-record-start',
+                    'audio-record-stop', 'audio-stream-open', 'audio-stream-close', 'audio-read',
+                    'audio-write', 'audio-panic-mute',
+                ], true)) {
+                    $conn->end($codec->encode($this->handleLocalAudioIpc($op, $req)));
                 } elseif ($op === 'capabilities') {
                     $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($conn, $codec): void {
                         $conn->end($codec->encode(new Frame([
@@ -1109,6 +1160,9 @@ final class Node
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
             'stream_attached' => $this->streamServer !== null,
             'stream_listening' => $this->streamServer !== null && $this->streamServer->isListening(),
+            'audio_attached' => $this->audioServer !== null,
+            'audio_listening' => $this->audioServer !== null && $this->audioServer->isListening(),
+            'audio_master_muted' => $this->audioServer !== null && $this->audioServer->mixer->isMasterMuted(),
             'host_metrics' => $this->hostMetrics(),
         ]);
     }
@@ -2063,6 +2117,15 @@ final class Node
             return new Frame(['error' => 'untrusted peer']);
         }
 
+        if (str_starts_with($op, 'audio_') && $this->audioServer !== null) {
+            $reply = $this->audioServer->handleFrame($frame, $remotePeerId, $networkScope);
+            $allowed = !isset($reply->header['error']);
+            $reason = $allowed ? 'audio_server_authorized' : PrivacySanitizer::sanitizeString((string) $reply->header['error']);
+            $this->emitAudit('network', $op, $remotePeerId, $allowed, $reason, ['network_scope' => $networkScope->value]);
+
+            return $reply;
+        }
+
         if (in_array($op, ['capabilities', 'pool_status', 'ping', 'metrics'], true)) {
             $effectiveScope = CapabilityScope::Observe;
         } elseif (isset($this->networkOps[$op])) {
@@ -2273,6 +2336,380 @@ final class Node
         ];
     }
 
+    public function audioServer(): ?AudioServer
+    {
+        return $this->audioServer;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function audioStatus(): array
+    {
+        return [
+            'attached' => $this->audioServer !== null,
+            'server' => $this->audioServer?->status(),
+        ];
+    }
+
+    public function startAudioNetworkListener(string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->audioServer === null) {
+            throw new RuntimeException('No AudioServer is attached to this node.');
+        }
+
+        return $this->audioServer->listenTcp($this->identity, $uri, $this->loop);
+    }
+
+    public function startAudioUdpListener(string $uri = '127.0.0.1:0', bool $enableStunResponder = false): string
+    {
+        if ($this->audioServer === null) {
+            throw new RuntimeException('No AudioServer is attached to this node.');
+        }
+
+        return $this->audioServer->listenUdp($this->identity, $uri, $this->loop, $enableStunResponder);
+    }
+
+    private function handleLocalAudioIpc(string $op, Frame $req): Frame
+    {
+        $server = $this->audioServer;
+        if ($server === null) {
+            return new Frame(['error' => 'no audio server configured']);
+        }
+        if ($this->policy->isEmergencyStopped()) {
+            return new Frame(['error' => 'Emergency stop is active on this machine.']);
+        }
+
+        $driver = $server->driver;
+        $mixer = $server->mixer;
+        $h = $req->header;
+
+        try {
+            return match ($op) {
+                'audio-devices' => new Frame([
+                    'ok' => true,
+                    'driver' => $driver->driverName(),
+                    'provenance' => $driver->provenance()->value,
+                    'devices' => array_map(
+                        static fn (AudioDeviceDescriptor $d): array => $d->toArray(),
+                        $driver->listDevices(),
+                    ),
+                ]),
+                'audio-state' => new Frame([
+                    'ok' => true,
+                    'state' => $mixer->stateDescriptor(
+                        devices: $driver->listDevices(),
+                        recorderState: $this->resolveAudioRecorder($server)?->status() ?? ['active' => false],
+                        networkStreams: array_values($this->localAudioStreams),
+                        provenance: $driver->provenance(),
+                        osEnv: $this->osEnv,
+                    )->toArray(),
+                ]),
+                'audio-meters' => new Frame([
+                    'ok' => true,
+                    'meters' => $mixer->meters(),
+                ]),
+                'audio-strip-set' => (static function () use ($mixer, $h): Frame {
+                    $channelId = (string) ($h['channel_id'] ?? $h['strip_id'] ?? '');
+                    if ($mixer->getStrip($channelId) === null) {
+                        return new Frame(['error' => "Unknown strip '{$channelId}'."]);
+                    }
+                    $updates = is_array($h['updates'] ?? null) ? $h['updates'] : [];
+                    $updated = $mixer->updateStrip($channelId, $updates);
+
+                    return new Frame(['ok' => true, 'strip' => $updated->toArray()]);
+                })(),
+                'audio-bus-set' => (static function () use ($mixer, $h): Frame {
+                    $busId = (string) ($h['bus_id'] ?? '');
+                    if ($mixer->getBus($busId) === null) {
+                        return new Frame(['error' => "Unknown bus '{$busId}'."]);
+                    }
+                    $updates = is_array($h['updates'] ?? null) ? $h['updates'] : [];
+                    $updated = $mixer->updateBus($busId, $updates);
+
+                    return new Frame(['ok' => true, 'bus' => $updated->toArray()]);
+                })(),
+                'audio-route-set' => new Frame([
+                    'ok' => true,
+                    'route' => $mixer->setRoute(
+                        (string) ($h['strip_id'] ?? ''),
+                        (string) ($h['bus_id'] ?? ''),
+                        (bool) ($h['enabled'] ?? true),
+                        (float) ($h['send_gain_db'] ?? 0.0),
+                        (bool) ($h['pre_fader'] ?? false),
+                    )->toArray(),
+                ]),
+                'audio-mix-minus' => (static function () use ($mixer, $h): Frame {
+                    $busId = (string) ($h['bus_id'] ?? '');
+                    $exclude = isset($h['exclude_strip_id']) && is_string($h['exclude_strip_id'])
+                        ? $h['exclude_strip_id']
+                        : null;
+                    $mixer->applyMixMinus($busId, $exclude);
+
+                    return new Frame(['ok' => true, 'bus' => $mixer->getBus($busId)?->toArray()]);
+                })(),
+                'audio-channel-create' => (static function () use ($mixer, $driver, $h): Frame {
+                    $kind = strtolower((string) ($h['kind'] ?? 'strip'));
+                    $config = is_array($h['config'] ?? null) ? $h['config'] : [];
+                    if ($kind === 'bus') {
+                        $bus = AudioBusState::fromArray($config);
+                        if ($bus->busId === '') {
+                            return new Frame(['error' => 'bus_id is required.']);
+                        }
+                        $mixer->addBus($bus);
+
+                        return new Frame(['ok' => true, 'kind' => 'bus', 'channel' => $bus->toArray()]);
+                    }
+                    if ($kind === 'virtual_device') {
+                        $name = (string) ($config['name'] ?? '');
+                        $direction = (string) ($config['direction'] ?? 'duplex');
+                        $channels = (int) ($config['channels'] ?? 2);
+                        $dev = $driver->createVirtualDevice($name, $direction, $channels);
+
+                        return new Frame(['ok' => true, 'kind' => 'virtual_device', 'device' => $dev->toArray()]);
+                    }
+                    if (!isset($config['role'])) {
+                        $config['role'] = AudioChannelRole::HardwareInput->value;
+                    }
+                    $strip = AudioStripState::fromArray($config);
+                    if ($strip->channelId === '') {
+                        return new Frame(['error' => 'channel_id is required.']);
+                    }
+                    $mixer->addStrip($strip);
+
+                    return new Frame(['ok' => true, 'kind' => 'strip', 'channel' => $strip->toArray()]);
+                })(),
+                'audio-channel-delete' => (static function () use ($mixer, $h): Frame {
+                    $kind = strtolower((string) ($h['kind'] ?? 'strip'));
+                    $channelId = (string) ($h['channel_id'] ?? '');
+                    $deleted = $kind === 'bus'
+                        ? $mixer->removeBus($channelId)
+                        : $mixer->removeStrip($channelId);
+
+                    return new Frame(['ok' => true, 'kind' => $kind, 'channel_id' => $channelId, 'deleted' => $deleted]);
+                })(),
+                'audio-scene-list' => (function () use ($server, $mixer): Frame {
+                    $scenes = $this->resolveAudioSceneManager($server);
+                    $list = $scenes !== null
+                        ? $scenes->listScenes()
+                        : array_map(static fn (string $n): array => ['name' => $n, 'builtin' => true], AudioSceneManager::BUILTIN_SCENES);
+
+                    return new Frame([
+                        'ok' => true,
+                        'active_scene' => $mixer->activeScene(),
+                        'scenes' => $list,
+                    ]);
+                })(),
+                'audio-scene-save' => (function () use ($server, $mixer, $h): Frame {
+                    $scenes = $this->resolveAudioSceneManager($server);
+                    if ($scenes === null) {
+                        return new Frame(['error' => 'Scene storage is not configured on this host.']);
+                    }
+                    $saved = $scenes->saveScene((string) ($h['name'] ?? $h['scene'] ?? ''), $mixer);
+
+                    return new Frame(['ok' => true, 'scene' => $saved]);
+                })(),
+                'audio-scene-load' => (function () use ($server, $mixer, $h): Frame {
+                    $scenes = $this->resolveAudioSceneManager($server);
+                    if ($scenes === null) {
+                        return new Frame(['error' => 'Scene storage is not configured on this host.']);
+                    }
+                    $applied = $scenes->applyScene((string) ($h['name'] ?? $h['scene'] ?? ''), $mixer);
+
+                    return new Frame(['ok' => true, 'applied' => $applied]);
+                })(),
+                'audio-record-start' => (function () use ($server, $mixer, $h): Frame {
+                    $recorder = $this->resolveAudioRecorder($server);
+                    if ($recorder === null) {
+                        return new Frame(['error' => 'Audio recorder is not configured on this host.']);
+                    }
+                    $session = (string) ($h['session_name'] ?? 'session');
+                    $rawTracks = is_array($h['tracks'] ?? null) ? $h['tracks'] : ['B3'];
+                    $tracks = array_values(array_map('strval', $rawTracks));
+                    $sampleRate = (int) ($h['sample_rate_hz'] ?? $mixer->sampleRateHz());
+                    $channels = (int) ($h['channels'] ?? 2);
+                    $format = AudioSampleFormat::tryFrom((string) ($h['format'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+
+                    return new Frame(['ok' => true, 'recorder' => $recorder->start($session, $tracks, $sampleRate, $channels, $format)]);
+                })(),
+                'audio-record-stop' => (function () use ($server): Frame {
+                    $recorder = $this->resolveAudioRecorder($server);
+                    if ($recorder === null) {
+                        return new Frame(['error' => 'Audio recorder is not configured on this host.']);
+                    }
+
+                    return new Frame(['ok' => true, 'recorder' => $recorder->stop()]);
+                })(),
+                'audio-stream-open' => (function () use ($driver, $h): Frame {
+                    $deviceId = (string) ($h['device_id'] ?? '');
+                    $device = self::findAudioDevice($driver, $deviceId);
+                    if ($device === null) {
+                        return new Frame(['error' => "Unknown audio device '{$deviceId}'."]);
+                    }
+                    $direction = strtolower((string) ($h['direction'] ?? 'read'));
+                    if ($direction !== 'read' && $direction !== 'write') {
+                        return new Frame(['error' => "Invalid stream direction '{$direction}' (expected 'read' or 'write')."]);
+                    }
+                    $codec = AudioSampleFormat::tryFrom((string) ($h['codec'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+                    $sampleRate = max(8_000, min(384_000, (int) ($h['sample_rate_hz'] ?? $device->sampleRateHz)));
+                    $channels = max(1, min(16, (int) ($h['channels'] ?? $device->channels)));
+                    $streamId = $this->nextLocalAudioStreamId++;
+                    $stream = [
+                        'stream_id' => $streamId,
+                        'peer_id' => 'local-ipc',
+                        'device_id' => $device->deviceId,
+                        'device_kind' => $device->kind,
+                        'direction' => $direction,
+                        'codec' => $codec->value,
+                        'sample_rate_hz' => $sampleRate,
+                        'channels' => $channels,
+                        'created_unix' => time(),
+                    ];
+                    $this->localAudioStreams[$streamId] = $stream;
+
+                    return new Frame(['ok' => true, 'stream' => $stream]);
+                })(),
+                'audio-stream-close' => (function () use ($h): Frame {
+                    $streamId = (int) ($h['stream_id'] ?? 0);
+                    $closed = isset($this->localAudioStreams[$streamId]);
+                    unset($this->localAudioStreams[$streamId]);
+
+                    return new Frame(['ok' => true, 'closed' => $closed, 'stream_id' => $streamId]);
+                })(),
+                'audio-read' => (static function () use ($driver, $h): Frame {
+                    $deviceId = (string) ($h['device_id'] ?? '');
+                    $device = self::findAudioDevice($driver, $deviceId);
+                    if ($device === null) {
+                        return new Frame(['error' => "Unknown audio device '{$deviceId}'."]);
+                    }
+                    $frameCount = max(1, min(16_384, (int) ($h['frame_count'] ?? 480)));
+                    $sampleRate = max(8_000, min(384_000, (int) ($h['sample_rate_hz'] ?? $device->sampleRateHz)));
+                    $channels = max(1, min(16, (int) ($h['channels'] ?? $device->channels)));
+                    $codec = AudioSampleFormat::tryFrom((string) ($h['codec'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+                    $pcm16 = $driver->readPcm($device->deviceId, $frameCount, $sampleRate, $channels);
+                    $payload = self::encodeAudioFromS16le($codec, $pcm16, $channels);
+
+                    return new Frame([
+                        'ok' => true,
+                        'device_id' => $device->deviceId,
+                        'codec' => $codec->value,
+                        'frame_count' => $frameCount,
+                        'sample_rate_hz' => $sampleRate,
+                        'channels' => $channels,
+                        'payload_bytes' => strlen($payload),
+                    ], $payload);
+                })(),
+                'audio-write' => (static function () use ($driver, $req, $h): Frame {
+                    $deviceId = (string) ($h['device_id'] ?? '');
+                    $device = self::findAudioDevice($driver, $deviceId);
+                    if ($device === null) {
+                        return new Frame(['error' => "Unknown audio device '{$deviceId}'."]);
+                    }
+                    $sampleRate = max(8_000, min(384_000, (int) ($h['sample_rate_hz'] ?? $device->sampleRateHz)));
+                    $channels = max(1, min(16, (int) ($h['channels'] ?? $device->channels)));
+                    $codec = AudioSampleFormat::tryFrom((string) ($h['codec'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+                    $frameCount = max(0, (int) ($h['frame_count'] ?? 0));
+                    $rawPayload = $req->payload;
+                    if ($rawPayload === '' && isset($h['pcm_b64']) && is_string($h['pcm_b64']) && $h['pcm_b64'] !== '') {
+                        $decoded = base64_decode($h['pcm_b64'], true);
+                        if ($decoded === false) {
+                            throw new InvalidArgumentException('Invalid base64 pcm_b64 payload.');
+                        }
+                        $rawPayload = $decoded;
+                    }
+                    $pcm16 = self::decodeAudioToS16le($codec, $rawPayload, $channels, $frameCount);
+                    $ok = $driver->writePcm($device->deviceId, $pcm16, $sampleRate, $channels);
+
+                    return new Frame([
+                        'ok' => $ok,
+                        'device_id' => $device->deviceId,
+                        'written_bytes' => strlen($pcm16),
+                    ]);
+                })(),
+                'audio-panic-mute' => (function () use ($server, $mixer): Frame {
+                    $mixer->panicMuteAll();
+                    $recorder = $this->resolveAudioRecorder($server);
+                    if ($recorder !== null && $recorder->isActive()) {
+                        $recorder->stop();
+                    }
+                    $this->localAudioStreams = [];
+                    $this->policy->triggerEmergencyStop();
+
+                    return new Frame([
+                        'ok' => true,
+                        'master_muted' => true,
+                        'emergency_stopped' => true,
+                    ]);
+                })(),
+                default => new Frame(['error' => "unsupported audio op: {$op}"]),
+            };
+        } catch (Throwable $e) {
+            return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+        }
+    }
+
+    private function resolveAudioSceneManager(AudioServer $server): ?AudioSceneManager
+    {
+        if ($this->audioScenes !== null) {
+            return $this->audioScenes;
+        }
+        $prop = new ReflectionProperty(AudioServer::class, 'scenes');
+        $value = $prop->getValue($server);
+
+        return $value instanceof AudioSceneManager ? $value : null;
+    }
+
+    private function resolveAudioRecorder(AudioServer $server): ?WavRecorder
+    {
+        $prop = new ReflectionProperty(AudioServer::class, 'recorder');
+        $value = $prop->getValue($server);
+
+        return $value instanceof WavRecorder ? $value : null;
+    }
+
+    private static function findAudioDevice(AudioDriverInterface $driver, string $deviceId): ?AudioDeviceDescriptor
+    {
+        foreach ($driver->listDevices() as $dev) {
+            if ($dev->deviceId === $deviceId) {
+                return $dev;
+            }
+        }
+
+        return null;
+    }
+
+    private static function encodeAudioFromS16le(AudioSampleFormat $codec, string $pcm16, int $channels): string
+    {
+        return match ($codec) {
+            AudioSampleFormat::S16le => $pcm16,
+            AudioSampleFormat::F32le => PcmMath::floatsToF32le(PcmMath::s16leToFloats($pcm16)),
+            AudioSampleFormat::ImaAdpcm => $channels === 2
+                ? (new ImaAdpcmCodec())->encodeStereoBlock($pcm16)
+                : ($channels === 1
+                    ? (new ImaAdpcmCodec())->encodeMonoBlock($pcm16)
+                    : throw new InvalidArgumentException("IMA-ADPCM encoding supports 1 or 2 channels, got {$channels}.")),
+            AudioSampleFormat::Opus => throw new RuntimeException('Opus encoding requires an external libopus binding; use ima_adpcm, s16le, or f32le.'),
+        };
+    }
+
+    private static function decodeAudioToS16le(AudioSampleFormat $codec, string $payload, int $channels, int $frameCount): string
+    {
+        if ($payload === '') {
+            return '';
+        }
+
+        return match ($codec) {
+            AudioSampleFormat::S16le => $payload,
+            AudioSampleFormat::F32le => PcmMath::floatsToS16le(PcmMath::f32leToFloats($payload)),
+            AudioSampleFormat::ImaAdpcm => $channels === 2
+                ? ImaAdpcmCodec::decodeStereoBlock($payload)
+                : ($channels === 1
+                    ? ImaAdpcmCodec::decodeMonoBlock($payload, $frameCount > 0 ? $frameCount : null)
+                    : throw new InvalidArgumentException("IMA-ADPCM decoding supports 1 or 2 channels, got {$channels}.")),
+            AudioSampleFormat::Opus => throw new RuntimeException('Opus decoding requires an external libopus binding; use ima_adpcm, s16le, or f32le.'),
+        };
+    }
+
     public function stop(): void
     {
         if ($this->stopped) {
@@ -2281,6 +2718,12 @@ final class Node
         $this->stopped = true;
         $this->policy->triggerEmergencyStop();
         $this->guestSessions->kickAllGuests($this->trustStore);
+        $this->localAudioStreams = [];
+        if ($this->audioServer !== null) {
+            $this->audioServer->close();
+            $this->audioServer->driver->close();
+            $this->audioServer = null;
+        }
         if ($this->streamServer !== null) {
             $this->streamServer->close();
             $this->streamServer = null;

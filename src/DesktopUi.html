@@ -576,6 +576,564 @@
   }
   #reconnectBanner.visible { display: block; }
   .hidden { display: none !important; }
+  /* Audio Mixer */
+  .view.audio-view {
+    padding: 14px 16px;
+    overflow: hidden;
+  }
+  .view.audio-view.active {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .audio-toolbar {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .audio-toolbar-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .audio-toolbar-sep {
+    width: 1px;
+    height: 22px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+  .audio-toolbar-spacer {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .audio-toolbar input[type="text"] {
+    width: 138px;
+    height: 30px;
+  }
+  .audio-toolbar select {
+    height: 30px;
+    min-width: 130px;
+  }
+  .audio-toolbar button {
+    height: 30px;
+  }
+  .rec-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .pill.recording {
+    color: #fecaca;
+    border-color: rgba(239, 68, 68, 0.7);
+    background: rgba(185, 28, 28, 0.28);
+  }
+  .pill.recording .rec-dot {
+    background: #ef4444;
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.9);
+    animation: recPulse 1.1s ease-in-out infinite;
+  }
+  @keyframes recPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  #audioPanicMuteBtn {
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35);
+  }
+  #audioPanicMuteBtn:hover {
+    background: #dc2626;
+    border-color: #f87171;
+  }
+  .audio-banner {
+    flex-shrink: 0;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: rgba(251, 191, 36, 0.1);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    color: #fde68a;
+    font-size: 12px;
+  }
+  .audio-console {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 12px;
+    overflow: hidden;
+  }
+  .audio-rack-section {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: rgba(11, 17, 32, 0.65);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .audio-rack-section.inputs-section {
+    flex: 1.45;
+  }
+  .audio-rack-section.buses-section {
+    flex: 1;
+  }
+  .audio-rack-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .audio-rack-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .audio-strips-scroll {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px;
+    overflow-x: auto;
+    overflow-y: auto;
+  }
+  .mixer-strip {
+    flex: 0 0 176px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--accent);
+    border-radius: 10px;
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mixer-strip.bus-strip {
+    flex: 0 0 186px;
+    background: linear-gradient(180deg, rgba(22, 32, 56, 0.96), var(--surface));
+  }
+  .mixer-strip.role-hardware_input,
+  .mixer-strip.role-hardware_bus { border-top-color: var(--accent); }
+  .mixer-strip.role-virtual_input,
+  .mixer-strip.role-virtual_bus { border-top-color: var(--ok); }
+  .mixer-strip.role-network_input,
+  .mixer-strip.role-network_bus { border-top-color: var(--warn); }
+  .mixer-strip.role-soundboard { border-top-color: #c084fc; }
+  .mixer-strip.is-muted {
+    border-color: rgba(248, 113, 113, 0.55);
+  }
+  .mixer-strip.is-solo {
+    border-color: rgba(251, 191, 36, 0.65);
+  }
+  .strip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .strip-id {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    font-weight: 800;
+    color: #f8fafc;
+    letter-spacing: 0.02em;
+  }
+  .strip-role-badge {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .strip-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .strip-device-select {
+    width: 100%;
+    height: 26px;
+    font-size: 11px;
+    padding: 0 6px;
+    background: #091020;
+  }
+  .strip-fader-stage {
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    gap: 12px;
+    padding: 8px 6px;
+    border-radius: 8px;
+    background: #080d19;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .vu-column {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .clip-led {
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: rgba(148, 163, 184, 0.12);
+    color: rgba(148, 163, 184, 0.55);
+  }
+  .clip-led.clipping {
+    background: #dc2626;
+    color: #fff;
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.9);
+  }
+  .vu-pair {
+    display: flex;
+    gap: 4px;
+  }
+  .vu-bar {
+    position: relative;
+    width: 10px;
+    height: 118px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: linear-gradient(
+      to top,
+      #10b981 0%,
+      #34d399 58%,
+      #fbbf24 75%,
+      #f59e0b 86%,
+      #ef4444 100%
+    );
+    border: 1px solid rgba(148, 163, 184, 0.2);
+  }
+  .vu-bar::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: repeating-linear-gradient(
+      to top,
+      transparent 0px,
+      transparent 4px,
+      rgba(6, 10, 19, 0.7) 4px,
+      rgba(6, 10, 19, 0.7) 6px
+    );
+    pointer-events: none;
+  }
+  .vu-mask {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 100%;
+    background: #080d19;
+    transition: height 70ms linear;
+  }
+  .vu-labels {
+    display: flex;
+    gap: 10px;
+    font-size: 9px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .vu-peak-db {
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .fader-column {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .fader-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .fader-ticks {
+    height: 118px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-size: 9px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    text-align: right;
+  }
+  input[type="range"].fader-vertical {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 26px;
+    height: 118px;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    accent-color: var(--accent);
+  }
+  .fader-db-readout {
+    font-size: 11px;
+    font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #e0f2fe;
+    font-variant-numeric: tabular-nums;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 6px;
+    min-width: 60px;
+    text-align: center;
+  }
+  .strip-pan-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .strip-pan-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  input[type="range"].mini-slider {
+    width: 100%;
+    height: 18px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .strip-toggle-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+  }
+  .strip-toggle-row button {
+    height: 24px;
+    padding: 0 4px;
+    font-size: 10px;
+    font-weight: 700;
+    border-radius: 6px;
+    letter-spacing: 0.02em;
+  }
+  .strip-toggle-row button.is-mute.active {
+    background: #b91c1c;
+    border-color: #ef4444;
+    color: #fff;
+  }
+  .strip-toggle-row button.is-solo.active {
+    background: #b45309;
+    border-color: var(--warn);
+    color: #fffbeb;
+  }
+  .strip-toggle-row button.is-mono.active {
+    background: var(--accent-bg);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .strip-toggle-row button.is-limiter.active {
+    background: #047857;
+    border-color: var(--ok);
+    color: #fff;
+  }
+  .strip-section-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .route-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+  .route-btn {
+    height: 23px;
+    padding: 0 2px;
+    font-size: 10px;
+    font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    border-radius: 5px;
+    background: #0a1222;
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .route-btn.active {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: var(--accent);
+    color: #e0f2fe;
+  }
+  .route-btn.bus-b.active {
+    background: rgba(52, 211, 153, 0.22);
+    border-color: var(--ok);
+    color: #d1fae5;
+  }
+  .route-btn.bus-n.active {
+    background: rgba(251, 191, 36, 0.22);
+    border-color: var(--warn);
+    color: #fef3c7;
+  }
+  .route-btn.blocked {
+    text-decoration: line-through;
+    border-color: rgba(251, 191, 36, 0.4);
+    color: rgba(251, 191, 36, 0.65);
+    background: rgba(251, 191, 36, 0.06);
+  }
+  .drawer-toggle-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+  .drawer-toggle-row button {
+    height: 23px;
+    padding: 0 6px;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .strip-drawer {
+    background: #091020;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .dsp-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .dsp-item:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+  .dsp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .dsp-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .dsp-check-label input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .dsp-val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .send-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .send-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .mix-minus-box {
+    background: #091020;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .mix-minus-box.active {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(251, 191, 36, 0.06);
+  }
+  .mix-minus-badge {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .mix-minus-box.active .mix-minus-badge {
+    color: #fde68a;
+  }
+  .mix-minus-controls {
+    display: flex;
+    gap: 4px;
+  }
+  .mix-minus-controls select {
+    flex: 1;
+    min-width: 0;
+    height: 25px;
+    font-size: 10px;
+    padding: 0 5px;
+  }
+  .mix-minus-controls button {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 10px;
+  }
+  @media (max-width: 1120px) {
+    .audio-console {
+      flex-direction: column;
+      overflow-y: auto;
+    }
+    .audio-rack-section.inputs-section,
+    .audio-rack-section.buses-section {
+      flex: 0 0 auto;
+    }
+  }
 </style>
 </head>
 <body>
@@ -602,6 +1160,7 @@
     <nav class="nav">
       <button class="nav-btn active" data-tab="devices"><span class="nav-dot"></span>Devices</button>
       <button class="nav-btn" data-tab="viewer"><span class="nav-dot"></span>Remote Screen</button>
+      <button class="nav-btn" data-tab="audio"><span class="nav-dot"></span>Audio Mixer</button>
       <button class="nav-btn" data-tab="pair"><span class="nav-dot"></span>Pair Devices</button>
       <button class="nav-btn" data-tab="system"><span class="nav-dot"></span>System &amp; Lab</button>
     </nav>
@@ -708,6 +1267,65 @@
           <canvas id="videoCanvas" width="1280" height="720" tabindex="0"></canvas>
           <button id="showHudBtn">HUD (F9)</button>
           <div id="viewerBanner">Select a paired device and click Connect.</div>
+        </div>
+      </div>
+
+      <!-- TAB: AUDIO MIXER -->
+      <div class="view audio-view" id="view-audio">
+        <div class="audio-toolbar">
+          <div class="audio-toolbar-group">
+            <select id="audioSceneSelect" title="Select mixer scene preset">
+              <option value="streaming">streaming (built-in)</option>
+              <option value="gaming">gaming (built-in)</option>
+              <option value="podcast">podcast (built-in)</option>
+              <option value="discord-call">discord-call (built-in)</option>
+              <option value="privacy-mute">privacy-mute (built-in)</option>
+            </select>
+            <button id="audioLoadSceneBtn" class="primary small">Load Scene</button>
+          </div>
+          <span class="audio-toolbar-sep" aria-hidden="true"></span>
+          <div class="audio-toolbar-group">
+            <input id="audioSceneNameInput" type="text" placeholder="Save scene as..." maxlength="48" />
+            <button id="audioSaveSceneBtn" class="small">Save Scene</button>
+          </div>
+          <span class="audio-toolbar-sep" aria-hidden="true"></span>
+          <div class="audio-toolbar-group">
+            <button id="audioRefreshDevicesBtn" class="small">Refresh Devices</button>
+            <button id="audioRecordBtn" class="small">Record WAV</button>
+            <span class="pill" id="audioRecordStatus"><span class="rec-dot"></span><span id="audioRecordText">REC OFF</span></span>
+          </div>
+          <div class="audio-toolbar-spacer">
+            <span class="pill" id="audioStatusPill">Audio: waiting...</span>
+            <button id="audioPanicMuteBtn" class="danger-solid small" title="Immediately mute all strips, buses, and master output">PANIC MUTE ALL</button>
+          </div>
+        </div>
+
+        <div id="audioUnavailableBanner" class="audio-banner hidden">
+          Audio mixer backend is not attached or unavailable in this session.
+        </div>
+
+        <div class="audio-console">
+          <section class="audio-rack-section inputs-section">
+            <div class="audio-rack-header">
+              <div class="audio-rack-title">
+                <span>Input Strips</span>
+                <span class="chip muted" id="audioInputCount">0</span>
+              </div>
+              <span class="mono">IN1..3 HW • VIRT1..4 Virtual • NET1..2 Mesh • SFX1</span>
+            </div>
+            <div class="audio-strips-scroll" id="audioInputsRack"></div>
+          </section>
+
+          <section class="audio-rack-section buses-section">
+            <div class="audio-rack-header">
+              <div class="audio-rack-title">
+                <span>Output Buses / Master</span>
+                <span class="chip muted" id="audioBusCount">0</span>
+              </div>
+              <span class="mono">A1..A3 Out • B1..B3 Virtual • N1 Mesh</span>
+            </div>
+            <div class="audio-strips-scroll" id="audioBusesRack"></div>
+          </section>
         </div>
       </div>
 
@@ -860,6 +1478,7 @@
   const TAB_TITLES = {
     devices: 'Devices',
     viewer: 'Remote Screen',
+    audio: 'Audio Mixer',
     pair: 'Pair Devices',
     system: 'System & Lab',
   };
@@ -994,6 +1613,10 @@
     } else if (document.pointerLockElement === $('videoCanvas')) {
       document.exitPointerLock();
     }
+    if (tab === 'audio') {
+      requestAudioRefresh();
+    }
+    syncAudioMeterPolling();
   }
 
   function copyText(text, label) {
@@ -1956,9 +2579,28 @@
         break;
       case 'shutting_down':
         quitting = true;
+        syncAudioMeterPolling();
         $('reconnectBanner').textContent = 'Rigmesh Desktop stopped. You may close this window.';
         $('reconnectBanner').classList.add('visible');
         setTimeout(() => { try { window.close(); } catch (_) {} }, 500);
+        break;
+      case 'audio_devices_result':
+        handleAudioDevicesResult(msg);
+        break;
+      case 'audio_state':
+        handleAudioState(msg);
+        break;
+      case 'audio_meters':
+        handleAudioMeters(msg);
+        break;
+      case 'audio_scene_list':
+        handleAudioSceneList(msg);
+        break;
+      case 'audio_scene_result':
+        handleAudioSceneResult(msg);
+        break;
+      case 'audio_record_result':
+        handleAudioRecordResult(msg);
         break;
     }
   }
@@ -2125,6 +2767,10 @@
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      if (currentTab === 'audio') {
+        requestAudioRefresh();
+      }
+      syncAudioMeterPolling();
     };
 
     ws.onmessage = (ev) => {
@@ -2140,6 +2786,7 @@
     };
     ws.onclose = () => {
       viewerConnected = false;
+      syncAudioMeterPolling();
       if (window.__rigmeshStopAudio) window.__rigmeshStopAudio();
       if (quitting) return;
       $('reconnectBanner').classList.add('visible');
@@ -2556,6 +3203,1230 @@
       flushPendingAbs(true);
       sendJson({ type: 'release_all' });
     }
+  });
+
+  // Audio Mixer (VoiceMeeter Banana + RODE Unify style)
+  const AUDIO_METER_POLL_MS = 125; // ~8 Hz only while audio tab is active
+  const AUDIO_BUILTIN_SCENES = ['streaming', 'gaming', 'podcast', 'discord-call', 'privacy-mute'];
+  const AUDIO_INPUT_DIRECTIONS = new Set(['capture', 'loopback', 'duplex', 'virtual', 'network']);
+  const AUDIO_OUTPUT_DIRECTIONS = new Set(['render', 'duplex', 'virtual', 'network']);
+  const AUDIO_INPUT_KINDS = new Set(['microphone', 'headset', 'line_in', 'loopback', 'virtual_input', 'app_loopback', 'soundboard', 'network_stream', 'misc']);
+  const AUDIO_OUTPUT_KINDS = new Set(['speaker', 'headset', 'line_out', 'virtual_output', 'network_stream', 'misc']);
+  const AUDIO_SCENE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+
+  let audioMeterTimer = null;
+  let audioState = null;
+  let audioDevices = [];
+  let audioScenes = AUDIO_BUILTIN_SCENES.map((name) => ({ name, builtin: true }));
+  let audioInputTopologyKey = '';
+  let audioBusTopologyKey = '';
+  let audioDeviceListKey = '';
+  let audioSceneListKey = '';
+  let audioRecordingActive = false;
+  const audioOpenDspSet = new Set();
+  const audioOpenSendsSet = new Set();
+  const audioStripDomMap = new Map();
+  const audioBusDomMap = new Map();
+  const audioThrottleTimers = new Map();
+  const audioActiveSliders = new Set();
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function formatDb(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= -95.5) return '-inf';
+    const rounded = Math.round(n * 10) / 10;
+    return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)} dB`;
+  }
+
+  function formatPan(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || Math.abs(n) < 0.025) return 'C';
+    const pct = Math.round(Math.min(1, Math.abs(n)) * 100);
+    return n < 0 ? `L ${pct}%` : `R ${pct}%`;
+  }
+
+  function formatAudioRoleBadge(role) {
+    switch (String(role || '')) {
+      case 'hardware_input': return 'HW IN';
+      case 'virtual_input': return 'VIRT';
+      case 'network_input': return 'NET IN';
+      case 'soundboard': return 'SFX';
+      case 'hardware_bus': return 'HW OUT';
+      case 'virtual_bus': return 'VIRT OUT';
+      case 'network_bus': return 'NET OUT';
+      default: return String(role || 'CH').slice(0, 8).toUpperCase();
+    }
+  }
+
+  function dbToMeterPercent(db) {
+    const n = Number(db);
+    if (!Number.isFinite(n) || n <= -60) return 0;
+    if (n >= 0) return 100;
+    return Math.max(0, Math.min(100, ((n + 60) / 60) * 100));
+  }
+
+  function clampNum(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function normalizeAudioStatePayload(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    if (msg.state && typeof msg.state === 'object' && Array.isArray(msg.state.inputs)) {
+      return {
+        ...msg.state,
+        ok: msg.ok !== false,
+        available: msg.available !== false,
+        error: msg.error || msg.state.error || '',
+      };
+    }
+    return msg;
+  }
+
+  function normalizeAudioMetersPayload(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    if (msg.meters && typeof msg.meters === 'object') {
+      return msg.meters;
+    }
+    return msg;
+  }
+
+  function throttleSend(key, payloadFn, delayMs = 40, immediate = false) {
+    if (audioThrottleTimers.has(key)) {
+      clearTimeout(audioThrottleTimers.get(key));
+      audioThrottleTimers.delete(key);
+    }
+    if (immediate) {
+      sendJson(payloadFn());
+      return;
+    }
+    const tid = setTimeout(() => {
+      audioThrottleTimers.delete(key);
+      sendJson(payloadFn());
+    }, delayMs);
+    audioThrottleTimers.set(key, tid);
+  }
+
+  function syncAudioMeterPolling() {
+    const shouldPoll = currentTab === 'audio' && !quitting && ws && ws.readyState === WebSocket.OPEN;
+    if (shouldPoll && audioMeterTimer === null) {
+      sendJson({ type: 'audio_meters' });
+      audioMeterTimer = setInterval(() => {
+        if (currentTab !== 'audio' || quitting || !ws || ws.readyState !== WebSocket.OPEN) {
+          syncAudioMeterPolling();
+          return;
+        }
+        sendJson({ type: 'audio_meters' });
+      }, AUDIO_METER_POLL_MS);
+    } else if (!shouldPoll && audioMeterTimer !== null) {
+      clearInterval(audioMeterTimer);
+      audioMeterTimer = null;
+    }
+  }
+
+  function requestAudioRefresh() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    sendJson({ type: 'audio_devices' });
+    sendJson({ type: 'audio_state' });
+    sendJson({ type: 'audio_scene_list' });
+  }
+
+  function filterAudioDevices(forOutput) {
+    const dirs = forOutput ? AUDIO_OUTPUT_DIRECTIONS : AUDIO_INPUT_DIRECTIONS;
+    const kinds = forOutput ? AUDIO_OUTPUT_KINDS : AUDIO_INPUT_KINDS;
+    return audioDevices.filter((d) => {
+      if (!d || typeof d !== 'object' || !d.device_id) return false;
+      const dir = String(d.direction || '').toLowerCase();
+      const kind = String(d.kind || '').toLowerCase();
+      return dirs.has(dir) || kinds.has(kind);
+    });
+  }
+
+  function buildDeviceOptionLabel(dev) {
+    const name = String(dev.name || dev.device_id || 'Unknown device');
+    const tags = [];
+    const dir = String(dev.direction || '').toLowerCase();
+    const kind = String(dev.kind || '').toLowerCase();
+    if (dir === 'loopback' || kind === 'loopback' || kind === 'app_loopback') tags.push('loopback');
+    else if (dir === 'virtual' || kind === 'virtual_input' || kind === 'virtual_output') tags.push('virtual');
+    else if (dir === 'network' || kind === 'network_stream') tags.push('net');
+    else if (kind === 'misc') tags.push('misc');
+    if (dev.peer_id && dev.peer_id !== 'local') tags.push('peer');
+    return tags.length ? `${name} [${tags.join(', ')}]` : name;
+  }
+
+  function populateDeviceSelect(selectEl, forOutput, currentDeviceId) {
+    const desiredSig = `${forOutput ? 'out' : 'in'}|${audioDeviceListKey}|${currentDeviceId || ''}`;
+    if (selectEl.dataset.deviceSig === desiredSig) return;
+    if (document.activeElement === selectEl) return;
+    const filtered = filterAudioDevices(forOutput);
+    const seen = new Set();
+    selectEl.replaceChildren();
+
+    const noneOpt = el('option', '', '(Unassigned)');
+    noneOpt.value = '';
+    selectEl.appendChild(noneOpt);
+
+    for (const dev of filtered) {
+      const id = String(dev.device_id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const opt = el('option', '', buildDeviceOptionLabel(dev));
+      opt.value = id;
+      selectEl.appendChild(opt);
+    }
+
+    if (currentDeviceId && !seen.has(currentDeviceId)) {
+      const curOpt = el('option', '', `${currentDeviceId} (current)`);
+      curOpt.value = currentDeviceId;
+      selectEl.appendChild(curOpt);
+    }
+
+    selectEl.value = currentDeviceId || '';
+    selectEl.dataset.deviceSig = desiredSig;
+  }
+
+  function computeDeviceListKey(devices) {
+    return devices
+      .map((d) => `${d.device_id || ''}:${d.name || ''}:${d.direction || ''}:${d.kind || ''}:${d.peer_id || ''}`)
+      .join('|');
+  }
+
+  function buildRouteMap(state) {
+    const map = new Map();
+    const matrix = Array.isArray(state && state.matrix) ? state.matrix : [];
+    for (const r of matrix) {
+      if (r && r.strip_id && r.bus_id) {
+        map.set(`${r.strip_id}::${r.bus_id}`, {
+          enabled: Boolean(r.enabled),
+          send_gain_db: Number.isFinite(Number(r.send_gain_db)) ? Number(r.send_gain_db) : 0.0,
+          pre_fader: Boolean(r.pre_fader),
+        });
+      }
+    }
+    const inputs = Array.isArray(state && state.inputs) ? state.inputs : [];
+    for (const s of inputs) {
+      const sid = String(s.channel_id || s.strip_id || '');
+      const routes = Array.isArray(s.routes) ? s.routes : [];
+      for (const r of routes) {
+        if (r && r.bus_id) {
+          const key = `${sid}::${r.bus_id}`;
+          if (!map.has(key)) {
+            map.set(key, {
+              enabled: Boolean(r.enabled),
+              send_gain_db: Number.isFinite(Number(r.send_gain_db)) ? Number(r.send_gain_db) : 0.0,
+              pre_fader: Boolean(r.pre_fader),
+            });
+          }
+        }
+      }
+    }
+    return map;
+  }
+
+  function buildMixMinusMap(buses) {
+    const map = new Map();
+    for (const b of buses) {
+      const bid = String(b.channel_id || b.bus_id || '');
+      const ex = b.mix_minus_exclude_strip_id || (b.dsp && b.dsp.mix_minus_exclude_strip_id) || '';
+      if (bid && ex) map.set(bid, String(ex));
+    }
+    return map;
+  }
+
+  function renderAudioScenes() {
+    const sel = $('audioSceneSelect');
+    if (!sel) return;
+    const key = audioScenes.map((s) => `${s.name}:${s.builtin ? 1 : 0}`).join('|');
+    if (key !== audioSceneListKey && document.activeElement !== sel) {
+      const prev = sel.value;
+      sel.replaceChildren();
+      for (const s of audioScenes) {
+        const opt = el('option', '', s.builtin ? `${s.name} (built-in)` : s.name);
+        opt.value = s.name;
+        sel.appendChild(opt);
+      }
+      if (prev && audioScenes.some((s) => s.name === prev)) {
+        sel.value = prev;
+      } else if (audioState && audioState.active_scene && audioScenes.some((s) => s.name === audioState.active_scene)) {
+        sel.value = audioState.active_scene;
+      }
+      audioSceneListKey = key;
+    } else if (audioState && audioState.active_scene && document.activeElement !== sel) {
+      if (audioScenes.some((s) => s.name === audioState.active_scene)) {
+        sel.value = audioState.active_scene;
+      }
+    }
+  }
+
+  function updateAudioToolbarStatus(state) {
+    const pill = $('audioStatusPill');
+    const recBtn = $('audioRecordBtn');
+    const recPill = $('audioRecordStatus');
+    const recText = $('audioRecordText');
+    const banner = $('audioUnavailableBanner');
+
+    const unavailable = !state || state.available === false || (Array.isArray(state.inputs) && state.inputs.length === 0 && Array.isArray(state.buses) && state.buses.length === 0);
+    if (banner) {
+      banner.classList.toggle('hidden', !unavailable);
+      if (unavailable) {
+        banner.textContent = (state && state.error)
+          ? `Audio mixer unavailable: ${state.error}`
+          : 'Audio mixer backend is not attached or unavailable in this session.';
+      }
+    }
+
+    if (pill) {
+      if (!state || state.available === false) {
+        pill.className = 'pill warn';
+        pill.textContent = 'Audio: offline';
+      } else if (state.master_muted) {
+        pill.className = 'pill danger';
+        pill.textContent = 'MASTER MUTED';
+      } else {
+        const srKhz = Math.round(Number(state.sample_rate_hz || 48000) / 100) / 10;
+        const scene = state.active_scene || 'default';
+        const prov = state.provenance || 'untested';
+        pill.className = 'pill ok';
+        pill.textContent = `${srKhz} kHz • ${scene} • ${prov}`;
+      }
+    }
+
+    const rec = (state && (state.recorder_state || state.recorder)) || {};
+    audioRecordingActive = Boolean(rec.active);
+    if (recBtn) {
+      recBtn.textContent = audioRecordingActive ? 'Stop Recording' : 'Record WAV';
+      recBtn.className = audioRecordingActive ? 'danger small' : 'small';
+    }
+    if (recPill && recText) {
+      recPill.className = audioRecordingActive ? 'pill recording' : 'pill';
+      if (audioRecordingActive) {
+        const tracks = Array.isArray(rec.tracks) && rec.tracks.length ? rec.tracks.join(',') : 'B3';
+        recText.textContent = `REC ON • ${tracks}`;
+      } else {
+        recText.textContent = 'REC OFF';
+      }
+    }
+  }
+
+  function createVuMeterWidget() {
+    const col = el('div', 'vu-column');
+    const clip = el('div', 'clip-led', 'CLIP');
+    const pair = el('div', 'vu-pair');
+
+    const barL = el('div', 'vu-bar');
+    const maskL = el('div', 'vu-mask');
+    barL.appendChild(maskL);
+
+    const barR = el('div', 'vu-bar');
+    const maskR = el('div', 'vu-mask');
+    barR.appendChild(maskR);
+
+    pair.append(barL, barR);
+    const labels = el('div', 'vu-labels');
+    labels.append(el('span', '', 'L'), el('span', '', 'R'));
+    const peakReadout = el('div', 'vu-peak-db', '-inf');
+
+    col.append(clip, pair, labels, peakReadout);
+    return { col, clip, maskL, maskR, peakReadout };
+  }
+
+  function applyMeterToWidget(widget, meter) {
+    if (!widget) return;
+    const m = meter && typeof meter === 'object' ? meter : {};
+    const peakOverall = Number.isFinite(Number(m.peak_db)) ? Number(m.peak_db) : -96;
+    const peakL = Number.isFinite(Number(m.peak_left_db)) ? Number(m.peak_left_db) : peakOverall;
+    const peakR = Number.isFinite(Number(m.peak_right_db)) ? Number(m.peak_right_db) : peakOverall;
+    const clipping = Boolean(m.clipping) || peakL >= -0.05 || peakR >= -0.05;
+
+    widget.maskL.style.height = `${(100 - dbToMeterPercent(peakL)).toFixed(1)}%`;
+    widget.maskR.style.height = `${(100 - dbToMeterPercent(peakR)).toFixed(1)}%`;
+    widget.clip.classList.toggle('clipping', clipping);
+    const topDb = Math.max(peakOverall, peakL, peakR);
+    widget.peakReadout.textContent = topDb <= -95.5 ? '-inf' : `${topDb.toFixed(1)}`;
+  }
+
+  function bindSliderDragTracking(inputEl, trackKey) {
+    inputEl.addEventListener('pointerdown', () => audioActiveSliders.add(trackKey));
+    const end = () => audioActiveSliders.delete(trackKey);
+    inputEl.addEventListener('pointerup', end);
+    inputEl.addEventListener('pointercancel', end);
+    inputEl.addEventListener('blur', end);
+  }
+
+  function createDspSliderItem(stripId, label, checkKey, sliderKey, min, max, step, unit, formatFn, defaultVal) {
+    const item = el('div', 'dsp-item');
+    const head = el('div', 'dsp-head');
+    const lbl = el('label', 'dsp-check-label');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    lbl.append(cb, document.createTextNode(label));
+    const valSpan = el('span', 'dsp-val', formatFn(defaultVal));
+    head.append(lbl, valSpan);
+
+    const slider = el('input', 'mini-slider');
+    slider.type = 'range';
+    slider.min = String(min);
+    slider.max = String(max);
+    slider.step = String(step);
+    slider.value = String(defaultVal);
+
+    const trackKey = `dsp:${stripId}:${sliderKey}`;
+    bindSliderDragTracking(slider, trackKey);
+
+    cb.addEventListener('change', () => {
+      sendJson({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { dsp: { [checkKey]: cb.checked } },
+      });
+    });
+
+    slider.addEventListener('input', () => {
+      const v = parseFloat(slider.value);
+      valSpan.textContent = formatFn(v);
+      throttleSend(trackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { dsp: { [sliderKey]: v } },
+      }), 45, false);
+    });
+
+    slider.addEventListener('change', () => {
+      const v = parseFloat(slider.value);
+      valSpan.textContent = formatFn(v);
+      throttleSend(trackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { dsp: { [sliderKey]: v } },
+      }), 0, true);
+    });
+
+    item.append(head, slider);
+    return { item, cb, slider, valSpan, trackKey, formatFn, min, max, checkKey, sliderKey };
+  }
+
+  function createInputStripDom(strip, busIds) {
+    const stripId = String(strip.channel_id || strip.strip_id || '');
+    const role = String(strip.role || 'hardware_input');
+    const card = el('div', `mixer-strip role-${role}`);
+    card.dataset.stripId = stripId;
+
+    const head = el('div', 'strip-head');
+    const idEl = el('span', 'strip-id', stripId);
+    const roleBadge = el('span', 'strip-role-badge', formatAudioRoleBadge(role));
+    roleBadge.title = role;
+    head.append(idEl, roleBadge);
+
+    const labelEl = el('div', 'strip-label', strip.label || stripId);
+    labelEl.title = strip.label || stripId;
+
+    const devSelect = el('select', 'strip-device-select');
+    devSelect.title = `Input device for ${stripId}`;
+    devSelect.addEventListener('change', () => {
+      sendJson({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { source_device_id: devSelect.value || null },
+      });
+    });
+
+    const faderStage = el('div', 'strip-fader-stage');
+    const meter = createVuMeterWidget();
+
+    const faderCol = el('div', 'fader-column');
+    const faderRow = el('div', 'fader-row');
+    const ticks = el('div', 'fader-ticks');
+    ['+12', '0', '-12', '-24', '-48', '-60'].forEach((t) => ticks.appendChild(el('span', '', t)));
+
+    const fader = el('input', 'fader-vertical');
+    fader.type = 'range';
+    fader.min = '-60';
+    fader.max = '12';
+    fader.step = '0.5';
+    fader.title = `${stripId} gain fader (double-click to reset to 0 dB)`;
+
+    const gainReadout = el('div', 'fader-db-readout', '0.0 dB');
+    const gainTrackKey = `strip-gain:${stripId}`;
+    bindSliderDragTracking(fader, gainTrackKey);
+
+    fader.addEventListener('input', () => {
+      const v = parseFloat(fader.value);
+      gainReadout.textContent = formatDb(v);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { gain_db: v },
+      }), 35, false);
+    });
+    fader.addEventListener('change', () => {
+      const v = parseFloat(fader.value);
+      gainReadout.textContent = formatDb(v);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { gain_db: v },
+      }), 0, true);
+    });
+    fader.addEventListener('dblclick', () => {
+      fader.value = '0';
+      gainReadout.textContent = formatDb(0);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { gain_db: 0.0 },
+      }), 0, true);
+    });
+
+    faderRow.append(ticks, fader);
+    faderCol.append(faderRow, gainReadout);
+    faderStage.append(meter.col, faderCol);
+
+    const panWrap = el('div', 'strip-pan-row');
+    const panMeta = el('div', 'strip-pan-meta');
+    const panReadout = el('span', '', 'C');
+    panMeta.append(el('span', '', 'L'), panReadout, el('span', '', 'R'));
+    const panSlider = el('input', 'mini-slider');
+    panSlider.type = 'range';
+    panSlider.min = '-1';
+    panSlider.max = '1';
+    panSlider.step = '0.05';
+    panSlider.title = `${stripId} pan (double-click to center)`;
+    const panTrackKey = `strip-pan:${stripId}`;
+    bindSliderDragTracking(panSlider, panTrackKey);
+
+    panSlider.addEventListener('input', () => {
+      const v = parseFloat(panSlider.value);
+      panReadout.textContent = formatPan(v);
+      throttleSend(panTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { pan: v },
+      }), 40, false);
+    });
+    panSlider.addEventListener('change', () => {
+      const v = parseFloat(panSlider.value);
+      panReadout.textContent = formatPan(v);
+      throttleSend(panTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { pan: v },
+      }), 0, true);
+    });
+    panSlider.addEventListener('dblclick', () => {
+      panSlider.value = '0';
+      panReadout.textContent = 'C';
+      throttleSend(panTrackKey, () => ({
+        type: 'audio_strip_set',
+        channel_id: stripId,
+        updates: { pan: 0.0 },
+      }), 0, true);
+    });
+    panWrap.append(panMeta, panSlider);
+
+    const toggleRow = el('div', 'strip-toggle-row');
+    const muteBtn = el('button', 'is-mute', 'MUTE');
+    const soloBtn = el('button', 'is-solo', 'SOLO');
+    const monoBtn = el('button', 'is-mono', 'MONO');
+
+    muteBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_strip_set', channel_id: stripId, updates: { muted: !muteBtn.classList.contains('active') } });
+    });
+    soloBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_strip_set', channel_id: stripId, updates: { solo: !soloBtn.classList.contains('active') } });
+    });
+    monoBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_strip_set', channel_id: stripId, updates: { mono: !monoBtn.classList.contains('active') } });
+    });
+    toggleRow.append(muteBtn, soloBtn, monoBtn);
+
+    const routeLabel = el('div', 'strip-section-label');
+    routeLabel.append(el('span', '', 'Route To Buses'));
+    const routeGrid = el('div', 'route-grid');
+    const routeBtns = new Map();
+    const sendControls = new Map();
+
+    const sendsDrawer = el('div', 'strip-drawer hidden');
+    if (audioOpenSendsSet.has(stripId)) sendsDrawer.classList.remove('hidden');
+
+    for (const busId of busIds) {
+      const cls = busId.startsWith('B') ? 'route-btn bus-b' : (busId.startsWith('N') ? 'route-btn bus-n' : 'route-btn');
+      const rb = el('button', cls, busId);
+      rb.addEventListener('click', () => {
+        if (!audioState) return;
+        const rMap = buildRouteMap(audioState);
+        const existing = rMap.get(`${stripId}::${busId}`) || { enabled: false, send_gain_db: 0.0, pre_fader: false };
+        const mmMap = buildMixMinusMap(Array.isArray(audioState.buses) ? audioState.buses : []);
+        if (mmMap.get(busId) === stripId) {
+          showToast(`${stripId} is excluded from ${busId} by Mix-Minus.`);
+          return;
+        }
+        sendJson({
+          type: 'audio_route_set',
+          strip_id: stripId,
+          bus_id: busId,
+          enabled: !existing.enabled,
+          send_gain_db: existing.send_gain_db,
+          pre_fader: existing.pre_fader,
+        });
+      });
+      routeGrid.appendChild(rb);
+      routeBtns.set(busId, rb);
+
+      // Expandable per-bus send dB + pre-fader row
+      const sRow = el('div', 'send-row');
+      const sHead = el('div', 'send-head');
+      const sLbl = el('span', '', busId);
+      const preLabel = el('label', 'dsp-check-label');
+      const preCb = el('input');
+      preCb.type = 'checkbox';
+      preLabel.append(preCb, document.createTextNode('PRE'));
+      const sVal = el('span', 'dsp-val', '0.0 dB');
+      sHead.append(sLbl, preLabel, sVal);
+
+      const sSlider = el('input', 'mini-slider');
+      sSlider.type = 'range';
+      sSlider.min = '-36';
+      sSlider.max = '12';
+      sSlider.step = '0.5';
+      sSlider.value = '0';
+      const sTrackKey = `send:${stripId}:${busId}`;
+      bindSliderDragTracking(sSlider, sTrackKey);
+
+      const sendRouteUpdate = (immediate) => {
+        const rMap = buildRouteMap(audioState || {});
+        const existing = rMap.get(`${stripId}::${busId}`) || { enabled: false, send_gain_db: 0.0, pre_fader: false };
+        const gainVal = parseFloat(sSlider.value);
+        sVal.textContent = formatDb(gainVal);
+        throttleSend(sTrackKey, () => ({
+          type: 'audio_route_set',
+          strip_id: stripId,
+          bus_id: busId,
+          enabled: existing.enabled,
+          send_gain_db: gainVal,
+          pre_fader: preCb.checked,
+        }), 45, immediate);
+      };
+      sSlider.addEventListener('input', () => sendRouteUpdate(false));
+      sSlider.addEventListener('change', () => sendRouteUpdate(true));
+      preCb.addEventListener('change', () => sendRouteUpdate(true));
+
+      sRow.append(sHead, sSlider);
+      sendsDrawer.appendChild(sRow);
+      sendControls.set(busId, { sSlider, sVal, preCb, sTrackKey });
+    }
+
+    const drawerBtns = el('div', 'drawer-toggle-row');
+    const dspToggleBtn = el('button', audioOpenDspSet.has(stripId) ? 'active' : '', 'DSP');
+    const sendsToggleBtn = el('button', audioOpenSendsSet.has(stripId) ? 'active' : '', 'Sends dB');
+    drawerBtns.append(dspToggleBtn, sendsToggleBtn);
+
+    const dspDrawer = el('div', 'strip-drawer hidden');
+    if (audioOpenDspSet.has(stripId)) dspDrawer.classList.remove('hidden');
+
+    dspToggleBtn.addEventListener('click', () => {
+      if (audioOpenDspSet.has(stripId)) {
+        audioOpenDspSet.delete(stripId);
+        dspDrawer.classList.add('hidden');
+        dspToggleBtn.classList.remove('active');
+      } else {
+        audioOpenDspSet.add(stripId);
+        dspDrawer.classList.remove('hidden');
+        dspToggleBtn.classList.add('active');
+      }
+    });
+    sendsToggleBtn.addEventListener('click', () => {
+      if (audioOpenSendsSet.has(stripId)) {
+        audioOpenSendsSet.delete(stripId);
+        sendsDrawer.classList.add('hidden');
+        sendsToggleBtn.classList.remove('active');
+      } else {
+        audioOpenSendsSet.add(stripId);
+        sendsDrawer.classList.remove('hidden');
+        sendsToggleBtn.classList.add('active');
+      }
+    });
+
+    const hpfCtrl = createDspSliderItem(stripId, 'HPF', 'hpf_enabled', 'hpf_hz', 20, 500, 5, 'Hz', (v) => `${Math.round(v)} Hz`, 80);
+    const gateCtrl = createDspSliderItem(stripId, 'Gate', 'gate_enabled', 'gate_threshold_db', -96, 0, 1, 'dB', (v) => `${Math.round(v)} dB`, -42);
+
+    // 3-band EQ group
+    const eqItem = el('div', 'dsp-item');
+    const eqHead = el('div', 'dsp-head');
+    const eqLbl = el('label', 'dsp-check-label');
+    const eqCb = el('input');
+    eqCb.type = 'checkbox';
+    eqLbl.append(eqCb, document.createTextNode('3-Band EQ'));
+    const eqVal = el('span', 'dsp-val', '0/0/0');
+    eqHead.append(eqLbl, eqVal);
+    eqCb.addEventListener('change', () => {
+      sendJson({ type: 'audio_strip_set', channel_id: stripId, updates: { dsp: { eq_enabled: eqCb.checked } } });
+    });
+    eqItem.appendChild(eqHead);
+    const eqBands = {};
+    for (const [bName, bKey] of [['Low', 'low_gain_db'], ['Mid', 'mid_gain_db'], ['High', 'high_gain_db']]) {
+      const bRow = el('div', 'send-head');
+      const bText = el('span', 'dsp-val', `${bName}: 0.0 dB`);
+      const bSlider = el('input', 'mini-slider');
+      bSlider.type = 'range';
+      bSlider.min = '-24';
+      bSlider.max = '24';
+      bSlider.step = '0.5';
+      bSlider.value = '0';
+      const bTrack = `dsp:${stripId}:${bKey}`;
+      bindSliderDragTracking(bSlider, bTrack);
+      bSlider.addEventListener('input', () => {
+        const v = parseFloat(bSlider.value);
+        bText.textContent = `${bName}: ${formatDb(v)}`;
+        throttleSend(bTrack, () => ({ type: 'audio_strip_set', channel_id: stripId, updates: { dsp: { [bKey]: v } } }), 45, false);
+      });
+      bSlider.addEventListener('change', () => {
+        const v = parseFloat(bSlider.value);
+        bText.textContent = `${bName}: ${formatDb(v)}`;
+        throttleSend(bTrack, () => ({ type: 'audio_strip_set', channel_id: stripId, updates: { dsp: { [bKey]: v } } }), 0, true);
+      });
+      bRow.appendChild(bText);
+      eqItem.append(bRow, bSlider);
+      eqBands[bKey] = { bName, bText, bSlider, bTrack };
+    }
+
+    const compCtrl = createDspSliderItem(stripId, 'Comp', 'comp_enabled', 'comp_threshold_db', -60, 0, 1, 'dB', (v) => `${Math.round(v)} dB`, -18);
+    const compRatioRow = el('div', 'send-head');
+    const compRatioVal = el('span', 'dsp-val', 'Ratio: 3.0:1');
+    const compRatioSlider = el('input', 'mini-slider');
+    compRatioSlider.type = 'range';
+    compRatioSlider.min = '1';
+    compRatioSlider.max = '20';
+    compRatioSlider.step = '0.5';
+    compRatioSlider.value = '3';
+    const compRatioTrack = `dsp:${stripId}:comp_ratio`;
+    bindSliderDragTracking(compRatioSlider, compRatioTrack);
+    compRatioSlider.addEventListener('input', () => {
+      const v = parseFloat(compRatioSlider.value);
+      compRatioVal.textContent = `Ratio: ${v.toFixed(1)}:1`;
+      throttleSend(compRatioTrack, () => ({ type: 'audio_strip_set', channel_id: stripId, updates: { dsp: { comp_ratio: v } } }), 45, false);
+    });
+    compRatioSlider.addEventListener('change', () => {
+      const v = parseFloat(compRatioSlider.value);
+      compRatioVal.textContent = `Ratio: ${v.toFixed(1)}:1`;
+      throttleSend(compRatioTrack, () => ({ type: 'audio_strip_set', channel_id: stripId, updates: { dsp: { comp_ratio: v } } }), 0, true);
+    });
+    compRatioRow.appendChild(compRatioVal);
+    compCtrl.item.append(compRatioRow, compRatioSlider);
+
+    const limCtrl = createDspSliderItem(stripId, 'Limiter', 'limiter_enabled', 'limiter_ceiling_db', -24, 0, 0.5, 'dB', (v) => `${v.toFixed(1)} dB`, -1.0);
+
+    dspDrawer.append(hpfCtrl.item, gateCtrl.item, eqItem, compCtrl.item, limCtrl.item);
+
+    card.append(head, labelEl, devSelect, faderStage, panWrap, toggleRow, routeLabel, routeGrid, drawerBtns, sendsDrawer, dspDrawer);
+
+    return {
+      stripId,
+      card,
+      roleBadge,
+      labelEl,
+      devSelect,
+      meter,
+      fader,
+      gainReadout,
+      gainTrackKey,
+      panSlider,
+      panReadout,
+      panTrackKey,
+      muteBtn,
+      soloBtn,
+      monoBtn,
+      routeBtns,
+      sendControls,
+      dsp: {
+        hpfCtrl,
+        gateCtrl,
+        eqCb,
+        eqVal,
+        eqBands,
+        compCtrl,
+        compRatioVal,
+        compRatioSlider,
+        compRatioTrack,
+        limCtrl,
+      },
+    };
+  }
+
+  function updateDspSliderItem(ctrl, dsp) {
+    if (document.activeElement !== ctrl.cb) {
+      ctrl.cb.checked = Boolean(dsp[ctrl.checkKey]);
+    }
+    const raw = dsp[ctrl.sliderKey];
+    const num = clampNum(raw, ctrl.min, ctrl.max, parseFloat(ctrl.slider.value));
+    if (!audioActiveSliders.has(ctrl.trackKey) && document.activeElement !== ctrl.slider) {
+      ctrl.slider.value = String(num);
+      ctrl.valSpan.textContent = ctrl.formatFn(num);
+    }
+  }
+
+  function updateInputStripDom(dom, strip, routeMap, mixMinusMap, busIds, masterMuted) {
+    const stripId = dom.stripId;
+    const role = String(strip.role || 'hardware_input');
+    dom.card.className = `mixer-strip role-${role}${strip.muted || masterMuted ? ' is-muted' : ''}${strip.solo ? ' is-solo' : ''}`;
+    dom.roleBadge.textContent = formatAudioRoleBadge(role);
+    dom.roleBadge.title = role;
+    dom.labelEl.textContent = strip.label || stripId;
+    dom.labelEl.title = strip.label || stripId;
+    populateDeviceSelect(dom.devSelect, false, strip.source_device_id || '');
+
+    const gainDb = Number.isFinite(Number(strip.gain_db)) ? Number(strip.gain_db) : 0.0;
+    if (!audioActiveSliders.has(dom.gainTrackKey) && document.activeElement !== dom.fader) {
+      dom.fader.value = String(clampNum(gainDb, -60, 12, 0));
+      dom.gainReadout.textContent = formatDb(gainDb);
+    }
+
+    const pan = clampNum(strip.pan, -1, 1, 0);
+    if (!audioActiveSliders.has(dom.panTrackKey) && document.activeElement !== dom.panSlider) {
+      dom.panSlider.value = String(pan);
+      dom.panReadout.textContent = formatPan(pan);
+    }
+
+    dom.muteBtn.classList.toggle('active', Boolean(strip.muted));
+    dom.soloBtn.classList.toggle('active', Boolean(strip.solo));
+    dom.monoBtn.classList.toggle('active', Boolean(strip.mono));
+
+    applyMeterToWidget(dom.meter, {
+      peak_db: strip.peak_db,
+      peak_left_db: strip.peak_left_db,
+      peak_right_db: strip.peak_right_db,
+      clipping: strip.clipping,
+    });
+
+    for (const busId of busIds) {
+      const rb = dom.routeBtns.get(busId);
+      const rEntry = routeMap.get(`${stripId}::${busId}`) || { enabled: false, send_gain_db: 0.0, pre_fader: false };
+      const blockedByMm = mixMinusMap.get(busId) === stripId;
+      if (rb) {
+        rb.classList.toggle('active', Boolean(rEntry.enabled) && !blockedByMm);
+        rb.classList.toggle('blocked', blockedByMm);
+        rb.title = blockedByMm
+          ? `Blocked by Mix-Minus on ${busId}`
+          : `${stripId} -> ${busId}: ${rEntry.enabled ? 'ON' : 'OFF'} • Send ${formatDb(rEntry.send_gain_db)} (${rEntry.pre_fader ? 'PRE' : 'POST'}-fader)`;
+      }
+      const sc = dom.sendControls.get(busId);
+      if (sc) {
+        if (!audioActiveSliders.has(sc.sTrackKey) && document.activeElement !== sc.sSlider) {
+          sc.sSlider.value = String(clampNum(rEntry.send_gain_db, -36, 12, 0));
+          sc.sVal.textContent = formatDb(rEntry.send_gain_db);
+        }
+        if (document.activeElement !== sc.preCb) {
+          sc.preCb.checked = Boolean(rEntry.pre_fader);
+        }
+        sc.sSlider.disabled = blockedByMm;
+        sc.preCb.disabled = blockedByMm;
+      }
+    }
+
+    const dsp = (strip.dsp && typeof strip.dsp === 'object') ? strip.dsp : {};
+    updateDspSliderItem(dom.dsp.hpfCtrl, dsp);
+    updateDspSliderItem(dom.dsp.gateCtrl, dsp);
+    if (document.activeElement !== dom.dsp.eqCb) {
+      dom.dsp.eqCb.checked = Boolean(dsp.eq_enabled);
+    }
+    const lo = clampNum(dsp.low_gain_db, -24, 24, 0);
+    const mid = clampNum(dsp.mid_gain_db, -24, 24, 0);
+    const hi = clampNum(dsp.high_gain_db, -24, 24, 0);
+    dom.dsp.eqVal.textContent = `${lo.toFixed(0)}/${mid.toFixed(0)}/${hi.toFixed(0)}`;
+    for (const [bKey, bVal] of [['low_gain_db', lo], ['mid_gain_db', mid], ['high_gain_db', hi]]) {
+      const b = dom.dsp.eqBands[bKey];
+      if (!audioActiveSliders.has(b.bTrack) && document.activeElement !== b.bSlider) {
+        b.bSlider.value = String(bVal);
+        b.bText.textContent = `${b.bName}: ${formatDb(bVal)}`;
+      }
+    }
+    updateDspSliderItem(dom.dsp.compCtrl, dsp);
+    const ratio = clampNum(dsp.comp_ratio, 1, 20, 3);
+    if (!audioActiveSliders.has(dom.dsp.compRatioTrack) && document.activeElement !== dom.dsp.compRatioSlider) {
+      dom.dsp.compRatioSlider.value = String(ratio);
+      dom.dsp.compRatioVal.textContent = `Ratio: ${ratio.toFixed(1)}:1`;
+    }
+    updateDspSliderItem(dom.dsp.limCtrl, dsp);
+  }
+
+  function createBusStripDom(bus, stripIds) {
+    const busId = String(bus.channel_id || bus.bus_id || '');
+    const role = String(bus.role || 'hardware_bus');
+    const card = el('div', `mixer-strip bus-strip role-${role}`);
+    card.dataset.busId = busId;
+
+    const head = el('div', 'strip-head');
+    const idEl = el('span', 'strip-id', busId);
+    const roleBadge = el('span', 'strip-role-badge', formatAudioRoleBadge(role));
+    roleBadge.title = role;
+    head.append(idEl, roleBadge);
+
+    const labelEl = el('div', 'strip-label', bus.label || busId);
+    labelEl.title = bus.label || busId;
+
+    const devSelect = el('select', 'strip-device-select');
+    devSelect.title = `Output device for ${busId}`;
+    devSelect.addEventListener('change', () => {
+      sendJson({
+        type: 'audio_bus_set',
+        bus_id: busId,
+        updates: { output_device_id: devSelect.value || null },
+      });
+    });
+
+    const faderStage = el('div', 'strip-fader-stage');
+    const meter = createVuMeterWidget();
+
+    const faderCol = el('div', 'fader-column');
+    const faderRow = el('div', 'fader-row');
+    const ticks = el('div', 'fader-ticks');
+    ['+12', '0', '-12', '-24', '-48', '-60'].forEach((t) => ticks.appendChild(el('span', '', t)));
+
+    const fader = el('input', 'fader-vertical');
+    fader.type = 'range';
+    fader.min = '-60';
+    fader.max = '12';
+    fader.step = '0.5';
+    fader.title = `${busId} master gain fader (double-click to reset to 0 dB)`;
+    const gainReadout = el('div', 'fader-db-readout', '0.0 dB');
+    const gainTrackKey = `bus-gain:${busId}`;
+    bindSliderDragTracking(fader, gainTrackKey);
+
+    fader.addEventListener('input', () => {
+      const v = parseFloat(fader.value);
+      gainReadout.textContent = formatDb(v);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_bus_set',
+        bus_id: busId,
+        updates: { gain_db: v },
+      }), 35, false);
+    });
+    fader.addEventListener('change', () => {
+      const v = parseFloat(fader.value);
+      gainReadout.textContent = formatDb(v);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_bus_set',
+        bus_id: busId,
+        updates: { gain_db: v },
+      }), 0, true);
+    });
+    fader.addEventListener('dblclick', () => {
+      fader.value = '0';
+      gainReadout.textContent = formatDb(0);
+      throttleSend(gainTrackKey, () => ({
+        type: 'audio_bus_set',
+        bus_id: busId,
+        updates: { gain_db: 0.0 },
+      }), 0, true);
+    });
+
+    faderRow.append(ticks, fader);
+    faderCol.append(faderRow, gainReadout);
+    faderStage.append(meter.col, faderCol);
+
+    const toggleRow = el('div', 'strip-toggle-row');
+    const muteBtn = el('button', 'is-mute', 'MUTE');
+    const monoBtn = el('button', 'is-mono', 'MONO');
+    const limBtn = el('button', 'is-limiter', 'LIMITER');
+
+    muteBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_bus_set', bus_id: busId, updates: { muted: !muteBtn.classList.contains('active') } });
+    });
+    monoBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_bus_set', bus_id: busId, updates: { mono: !monoBtn.classList.contains('active') } });
+    });
+    limBtn.addEventListener('click', () => {
+      sendJson({ type: 'audio_bus_set', bus_id: busId, updates: { limiter_enabled: !limBtn.classList.contains('active') } });
+    });
+    toggleRow.append(muteBtn, monoBtn, limBtn);
+
+    const mmBox = el('div', 'mix-minus-box');
+    const mmBadge = el('div', 'mix-minus-badge', 'Mix-Minus: Off');
+    const mmControls = el('div', 'mix-minus-controls');
+    const mmSelect = el('select');
+    mmSelect.title = `Exclude a strip from ${busId} (Mix-Minus)`;
+    const noneOpt = el('option', '', 'None (all strips)');
+    noneOpt.value = '';
+    mmSelect.appendChild(noneOpt);
+    for (const sid of stripIds) {
+      const opt = el('option', '', sid);
+      opt.value = sid;
+      mmSelect.appendChild(opt);
+    }
+    mmSelect.addEventListener('change', () => {
+      mmSelect.dataset.pending = '1';
+    });
+
+    const mmApplyBtn = el('button', 'small', 'Apply');
+    mmApplyBtn.addEventListener('click', () => {
+      delete mmSelect.dataset.pending;
+      sendJson({
+        type: 'audio_mix_minus',
+        bus_id: busId,
+        exclude_strip_id: mmSelect.value || null,
+      });
+    });
+    mmControls.append(mmSelect, mmApplyBtn);
+    mmBox.append(mmBadge, mmControls);
+
+    card.append(head, labelEl, devSelect, faderStage, toggleRow, mmBox);
+
+    return {
+      busId,
+      card,
+      roleBadge,
+      labelEl,
+      devSelect,
+      meter,
+      fader,
+      gainReadout,
+      gainTrackKey,
+      muteBtn,
+      monoBtn,
+      limBtn,
+      mmBox,
+      mmBadge,
+      mmSelect,
+    };
+  }
+
+  function updateBusStripDom(dom, bus, masterMuted) {
+    const busId = dom.busId;
+    const role = String(bus.role || 'hardware_bus');
+    dom.card.className = `mixer-strip bus-strip role-${role}${bus.muted || masterMuted ? ' is-muted' : ''}${bus.solo ? ' is-solo' : ''}`;
+    dom.roleBadge.textContent = formatAudioRoleBadge(role);
+    dom.roleBadge.title = role;
+    dom.labelEl.textContent = bus.label || busId;
+    dom.labelEl.title = bus.label || busId;
+    const outDev = bus.output_device_id ?? bus.source_device_id ?? '';
+    populateDeviceSelect(dom.devSelect, true, outDev);
+
+    const gainDb = Number.isFinite(Number(bus.gain_db)) ? Number(bus.gain_db) : 0.0;
+    if (!audioActiveSliders.has(dom.gainTrackKey) && document.activeElement !== dom.fader) {
+      dom.fader.value = String(clampNum(gainDb, -60, 12, 0));
+      dom.gainReadout.textContent = formatDb(gainDb);
+    }
+
+    const dsp = (bus.dsp && typeof bus.dsp === 'object') ? bus.dsp : {};
+    const limiterOn = typeof bus.limiter_enabled === 'boolean' ? bus.limiter_enabled : Boolean(dsp.limiter_enabled);
+    dom.muteBtn.classList.toggle('active', Boolean(bus.muted));
+    dom.monoBtn.classList.toggle('active', Boolean(bus.mono));
+    dom.limBtn.classList.toggle('active', limiterOn);
+
+    applyMeterToWidget(dom.meter, {
+      peak_db: bus.peak_db,
+      peak_left_db: bus.peak_left_db,
+      peak_right_db: bus.peak_right_db,
+      clipping: bus.clipping,
+    });
+
+    const excluded = String(bus.mix_minus_exclude_strip_id || dsp.mix_minus_exclude_strip_id || '');
+    dom.mmBox.classList.toggle('active', excluded !== '');
+    dom.mmBadge.textContent = excluded ? `${busId} excl. ${excluded}` : 'Mix-Minus: Off';
+    if (document.activeElement !== dom.mmSelect && dom.mmSelect.dataset.pending !== '1') {
+      dom.mmSelect.value = excluded;
+    } else if (dom.mmSelect.value === excluded) {
+      delete dom.mmSelect.dataset.pending;
+    }
+  }
+
+  function renderAudioMixer(state) {
+    const inputsRack = $('audioInputsRack');
+    const busesRack = $('audioBusesRack');
+    if (!inputsRack || !busesRack) return;
+
+    const inputs = Array.isArray(state && state.inputs) ? state.inputs : [];
+    const buses = Array.isArray(state && state.buses) ? state.buses : [];
+    const masterMuted = Boolean(state && state.master_muted);
+
+    $('audioInputCount').textContent = String(inputs.length);
+    $('audioBusCount').textContent = String(buses.length);
+
+    if (inputs.length === 0 && buses.length === 0) {
+      audioInputTopologyKey = '';
+      audioBusTopologyKey = '';
+      audioStripDomMap.clear();
+      audioBusDomMap.clear();
+      inputsRack.replaceChildren(el('div', 'mono', 'No input strips reported yet.'));
+      busesRack.replaceChildren(el('div', 'mono', 'No output buses reported yet.'));
+      return;
+    }
+
+    const inputIds = inputs.map((s) => String(s.channel_id || s.strip_id || ''));
+    const busIds = buses.map((b) => String(b.channel_id || b.bus_id || ''));
+    const nextInputKey = `${inputIds.join(',')}|buses:${busIds.join(',')}`;
+    const nextBusKey = `${busIds.join(',')}|inputs:${inputIds.join(',')}`;
+    const routeMap = buildRouteMap(state);
+    const mixMinusMap = buildMixMinusMap(buses);
+
+    if (nextInputKey !== audioInputTopologyKey) {
+      audioInputTopologyKey = nextInputKey;
+      audioStripDomMap.clear();
+      const frag = document.createDocumentFragment();
+      for (const s of inputs) {
+        const dom = createInputStripDom(s, busIds);
+        audioStripDomMap.set(dom.stripId, dom);
+        frag.appendChild(dom.card);
+      }
+      inputsRack.replaceChildren(frag);
+    }
+
+    for (const s of inputs) {
+      const sid = String(s.channel_id || s.strip_id || '');
+      const dom = audioStripDomMap.get(sid);
+      if (dom) updateInputStripDom(dom, s, routeMap, mixMinusMap, busIds, masterMuted);
+    }
+
+    if (nextBusKey !== audioBusTopologyKey) {
+      audioBusTopologyKey = nextBusKey;
+      audioBusDomMap.clear();
+      const frag = document.createDocumentFragment();
+      for (const b of buses) {
+        const dom = createBusStripDom(b, inputIds);
+        audioBusDomMap.set(dom.busId, dom);
+        frag.appendChild(dom.card);
+      }
+      busesRack.replaceChildren(frag);
+    }
+
+    for (const b of buses) {
+      const bid = String(b.channel_id || b.bus_id || '');
+      const dom = audioBusDomMap.get(bid);
+      if (dom) updateBusStripDom(dom, b, masterMuted);
+    }
+  }
+
+  function handleAudioDevicesResult(msg) {
+    if (msg && Array.isArray(msg.devices)) {
+      audioDevices = msg.devices;
+      audioDeviceListKey = computeDeviceListKey(audioDevices);
+      if (audioState) renderAudioMixer(audioState);
+    }
+  }
+
+  function handleAudioState(msg) {
+    const normalized = normalizeAudioStatePayload(msg);
+    if (!normalized) return;
+    audioState = normalized;
+    if (Array.isArray(normalized.devices) && (normalized.devices.length > 0 || audioDevices.length === 0)) {
+      audioDevices = normalized.devices;
+      audioDeviceListKey = computeDeviceListKey(audioDevices);
+    }
+    updateAudioToolbarStatus(normalized);
+    renderAudioScenes();
+    renderAudioMixer(normalized);
+  }
+
+  function handleAudioMeters(msg) {
+    const m = normalizeAudioMetersPayload(msg);
+    if (!m) return;
+    const stripMeters = (m.strips && typeof m.strips === 'object') ? m.strips : ((m.inputs && typeof m.inputs === 'object') ? m.inputs : {});
+    for (const [sid, dom] of audioStripDomMap.entries()) {
+      if (Object.prototype.hasOwnProperty.call(stripMeters, sid)) {
+        applyMeterToWidget(dom.meter, stripMeters[sid]);
+      }
+    }
+    const busMeters = (m.buses && typeof m.buses === 'object') ? m.buses : {};
+    for (const [bid, dom] of audioBusDomMap.entries()) {
+      if (Object.prototype.hasOwnProperty.call(busMeters, bid)) {
+        applyMeterToWidget(dom.meter, busMeters[bid]);
+      }
+    }
+    if (typeof m.master_muted === 'boolean' && audioState && audioState.master_muted !== m.master_muted) {
+      audioState.master_muted = m.master_muted;
+      updateAudioToolbarStatus(audioState);
+    }
+  }
+
+  function handleAudioSceneList(msg) {
+    if (!msg || !Array.isArray(msg.scenes)) return;
+    const next = [];
+    const seen = new Set();
+    for (const name of AUDIO_BUILTIN_SCENES) {
+      next.push({ name, builtin: true });
+      seen.add(name);
+    }
+    for (const item of msg.scenes) {
+      const name = typeof item === 'string' ? item : String((item && item.name) || '');
+      const builtin = Boolean(item && typeof item === 'object' && item.builtin);
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      next.push({ name, builtin });
+    }
+    audioScenes = next;
+    renderAudioScenes();
+  }
+
+  function handleAudioSceneResult(msg) {
+    if (!msg || msg.ok === false) {
+      showToast(`Audio scene error: ${(msg && msg.error) || 'unknown error'}`);
+      return;
+    }
+    if (msg.scene && msg.scene.name) {
+      showToast(`Saved audio scene "${msg.scene.name}".`);
+      $('audioSceneNameInput').value = '';
+      sendJson({ type: 'audio_scene_list' });
+    } else if (msg.applied && msg.applied.scene) {
+      showToast(`Loaded audio scene "${msg.applied.scene}".`);
+    } else {
+      showToast('Audio scene updated.');
+      sendJson({ type: 'audio_scene_list' });
+    }
+  }
+
+  function handleAudioRecordResult(msg) {
+    if (!msg || msg.ok === false) {
+      showToast(`Audio recording error: ${(msg && msg.error) || 'unknown error'}`);
+      return;
+    }
+    const rec = msg.recorder || {};
+    if (rec.active) {
+      showToast(`WAV recording started (${Array.isArray(rec.tracks) ? rec.tracks.join(', ') : 'B3'}).`);
+    } else {
+      showToast('WAV recording stopped.');
+    }
+  }
+
+  // Audio toolbar bindings
+  $('audioLoadSceneBtn').addEventListener('click', () => {
+    const name = ($('audioSceneSelect').value || '').trim();
+    if (!name) return;
+    sendJson({ type: 'audio_scene_load', name });
+  });
+  $('audioSaveSceneBtn').addEventListener('click', () => {
+    const name = ($('audioSceneNameInput').value || '').trim();
+    if (!AUDIO_SCENE_NAME_RE.test(name)) {
+      showToast('Enter a valid scene name (1-48 chars: letters, digits, dot, underscore, hyphen).');
+      return;
+    }
+    if (AUDIO_BUILTIN_SCENES.includes(name)) {
+      showToast(`Cannot overwrite built-in scene "${name}". Choose a custom name.`);
+      return;
+    }
+    sendJson({ type: 'audio_scene_save', name });
+  });
+  $('audioRefreshDevicesBtn').addEventListener('click', () => {
+    requestAudioRefresh();
+    showToast('Refreshing audio devices and mixer state...');
+  });
+  $('audioRecordBtn').addEventListener('click', () => {
+    if (audioRecordingActive) {
+      sendJson({ type: 'audio_record_stop' });
+    } else {
+      const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
+      sendJson({ type: 'audio_record_start', session_name: `studio-${stamp}`, tracks: ['B3'] });
+    }
+  });
+  $('audioPanicMuteBtn').addEventListener('click', () => {
+    sendJson({ type: 'audio_panic_mute' });
+    showToast('PANIC MUTE sent — muting all strips, buses, and master output.');
   });
 
   setInputMode(inputMode);

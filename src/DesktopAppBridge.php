@@ -347,6 +347,21 @@ final class DesktopAppBridge
                 return;
             }
 
+            if ($path === '/api/audio') {
+                $audioState = $this->invokeSync('audio_state', [], [
+                    'ok' => true,
+                    'available' => false,
+                    'inputs' => [],
+                    'buses' => [],
+                    'devices' => [],
+                    'matrix' => [],
+                ]);
+                $body = json_encode($audioState, JSON_UNESCAPED_SLASHES) ?: '{"ok":false}';
+                $this->sendHttpResponse($conn, 200, 'OK', 'application/json', $body, ['Cache-Control' => 'no-store']);
+
+                return;
+            }
+
             if ($path === '/ws') {
                 $origin = $headers['origin'] ?? '';
                 if ($origin !== '') {
@@ -801,6 +816,73 @@ final class DesktopAppBridge
             return;
         }
 
+        if ($type === 'audio_devices') {
+            $res = $this->invokeSync('audio_devices', [], ['ok' => true, 'available' => false, 'devices' => []]);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_devices_result']);
+
+            return;
+        }
+
+        if ($type === 'audio_state') {
+            $res = $this->invokeSync('audio_state', [], $this->audioStateFallback());
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_state']);
+
+            return;
+        }
+
+        if ($type === 'audio_meters') {
+            $res = $this->invokeSync('audio_meters', [], ['ok' => true, 'available' => false, 'strips' => [], 'buses' => [], 'master_muted' => false]);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_meters']);
+
+            return;
+        }
+
+        if (in_array($type, ['audio_strip_set', 'audio_bus_set', 'audio_route_set', 'audio_mix_minus'], true)) {
+            $res = $this->invokeSync($type, [$msg], ['ok' => false, 'error' => 'Audio mixer unavailable.']);
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
+        if ($type === 'audio_scene_list') {
+            $res = $this->invokeSync('audio_scene_list', [], ['ok' => true, 'scenes' => []]);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_scene_list']);
+
+            return;
+        }
+
+        if ($type === 'audio_scene_save' || $type === 'audio_scene_load') {
+            $res = $this->invokeSync($type, [$msg], ['ok' => false, 'error' => 'Audio scene storage unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_scene_result']);
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
+        if ($type === 'audio_record_start') {
+            $res = $this->invokeSync('audio_record_start', [$msg], ['ok' => false, 'error' => 'Audio recorder unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_record_result']);
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
+        if ($type === 'audio_record_stop') {
+            $res = $this->invokeSync('audio_record_stop', [], ['ok' => false, 'error' => 'Audio recorder unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'audio_record_result']);
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
+        if ($type === 'audio_panic_mute') {
+            $res = $this->invokeSync('audio_panic_mute', [], ['ok' => false, 'error' => 'Audio mixer unavailable.']);
+            $this->pushLog('warn', 'Audio PANIC MUTE activated — all strips, buses, and master output muted.');
+            $this->broadcastAudioState($res);
+
+            return;
+        }
+
         if ($type === 'shutdown_app') {
             $this->pushLog('info', 'Shutting down Rigmesh Desktop...');
             $this->broadcastNotice('shutting_down', ['message' => 'Shutting down Rigmesh Desktop...']);
@@ -1016,6 +1098,34 @@ final class DesktopAppBridge
         if ($entry !== null) {
             $this->sendWsJson($entry['conn'], $payload);
         }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function audioStateFallback(): array
+    {
+        return [
+            'ok' => true,
+            'available' => false,
+            'inputs' => [],
+            'buses' => [],
+            'devices' => [],
+            'matrix' => [],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $res
+     */
+    private function broadcastAudioState(array $res): void
+    {
+        $hasInputs = array_key_exists('inputs', $res)
+            || (isset($res['state']) && is_array($res['state']) && array_key_exists('inputs', $res['state']));
+        $state = $hasInputs
+            ? $res
+            : $this->invokeSync('audio_state', [], $this->audioStateFallback());
+        $this->broadcastJson([...$state, 'type' => 'audio_state']);
     }
 
     private function dropWsClient(int $connId): void

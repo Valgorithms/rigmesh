@@ -12,6 +12,19 @@ foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php
 
 use React\Datagram\Socket as DatagramSocket;
 use React\EventLoop\Loop;
+use Valgorithms\Rigmesh\Audio\AudioServer;
+use Valgorithms\Rigmesh\Audio\Codec\AudioJitterBuffer;
+use Valgorithms\Rigmesh\Audio\Codec\AudioPacketCodec;
+use Valgorithms\Rigmesh\Audio\Driver\AudioDriverInterface;
+use Valgorithms\Rigmesh\Audio\Driver\NativeAudioBridgeDriver;
+use Valgorithms\Rigmesh\Audio\Driver\VirtualAudioDriver;
+use Valgorithms\Rigmesh\Audio\Dsp\AudioMixerEngine;
+use Valgorithms\Rigmesh\Audio\Dsp\ImaAdpcmCodec;
+use Valgorithms\Rigmesh\Audio\Dsp\PcmMath;
+use Valgorithms\Rigmesh\Audio\Model\AudioFrame;
+use Valgorithms\Rigmesh\Audio\Model\AudioSampleFormat;
+use Valgorithms\Rigmesh\Audio\Recording\WavRecorder;
+use Valgorithms\Rigmesh\Audio\Scene\AudioSceneManager;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Toolchain\ComposerToolchainProvider;
@@ -204,6 +217,31 @@ function findStreamHostBinary(string $root): ?string
     }
 
     return null;
+}
+
+function findAudioEngineBinary(string $root): ?string
+{
+    foreach ([
+        $root . '/components/rigmesh-audio/native/audio_engine/build/Release/rigmesh_audio_engine.exe',
+        $root . '/components/rigmesh-audio/native/audio_engine/build/rigmesh_audio_engine.exe',
+        $root . '/components/rigmesh-audio/native/audio_engine/build/rigmesh_audio_engine',
+    ] as $candidate) {
+        if (is_file($candidate)) {
+            return $candidate;
+        }
+    }
+
+    return null;
+}
+
+function createAudioDriver(string $root, string $peerId, OsEnvironment $osEnv): AudioDriverInterface
+{
+    $virtualDriver = new VirtualAudioDriver($peerId, $osEnv);
+    $audioBin = findAudioEngineBinary($root);
+
+    return $audioBin !== null
+        ? new NativeAudioBridgeDriver($audioBin, [], $virtualDriver)
+        : $virtualDriver;
 }
 
 // Extract global --state-dir before subcommand parsing.
@@ -738,6 +776,11 @@ if ($cmd === 'serve') {
         $hidMode = 'virtual-simulated';
     }
 
+    $audioDriver = createAudioDriver($root, $identity->peerId, $osEnv);
+    $audioMixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+    $audioScenes = new AudioSceneManager($state->stateDir . DIRECTORY_SEPARATOR . 'audio-scenes');
+    $audioRecorder = new WavRecorder($state->stateDir . DIRECTORY_SEPARATOR . 'audio-recordings');
+
     $servePolicy = new SharePolicy(
         networkEnabled: true,
         enabledScopes: [
@@ -747,10 +790,25 @@ if ($cmd === 'serve') {
             CapabilityScope::InputPointer,
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
+            CapabilityScope::AudioObserve,
+            CapabilityScope::AudioRead,
+            CapabilityScope::AudioWrite,
+            CapabilityScope::AudioControl,
         ],
         maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
+    );
+
+    $audioServer = new AudioServer(
+        driver: $audioDriver,
+        mixer: $audioMixer,
+        policy: $servePolicy,
+        trustStore: $trustStore,
+        recorder: $audioRecorder,
+        scenes: $audioScenes,
+        localPeerId: $identity->peerId,
+        osEnv: $osEnv,
     );
 
     $streamEncoder = new SyntheticCaptureEncoder();
@@ -778,6 +836,7 @@ if ($cmd === 'serve') {
         streamServer: $streamServer,
         localFeatures: $verifiedFeatures,
         metricsDiskPath: ($ipcState !== null && $ipcState !== '') ? $ipcState : ($stateDirOverride ?? $root),
+        audioServer: $audioServer,
     );
 
     $loop = Loop::get();
@@ -965,6 +1024,7 @@ if ($cmd === 'serve') {
         $componentVersions,
         $updateWatcher,
         $workers,
+        $audioServer,
         &$activeStreamSessions,
         $triggerUpdateRestart,
         $loop,
@@ -972,6 +1032,9 @@ if ($cmd === 'serve') {
         $op = (string) ($frame->header['op'] ?? '');
         if ($op === 'ping') {
             return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
+        }
+        if (str_starts_with($op, 'audio_')) {
+            return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::Lan);
         }
         if ($op === 'trigger_update') {
             $res = $updateWatcher->check(force: true, isBusy: $activeStreamSessions !== []);
@@ -1077,6 +1140,7 @@ if ($cmd === 'serve') {
             $servePolicy,
             $streamServer,
             $peripheralServer,
+            $audioServer,
             $serveNode,
             $rpcHandler,
             $matcher,
@@ -1213,6 +1277,9 @@ if ($cmd === 'serve') {
             if (str_starts_with($op, 'peripheral_')) {
                 return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
             }
+            if (str_starts_with($op, 'audio_')) {
+                return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+            }
             if ($op === 'capabilities') {
                 return $serveNode->localCapabilityProfile()->then(
                     static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
@@ -1246,12 +1313,27 @@ if ($cmd === 'serve') {
             handler: $udpHandler,
             loop: $loop,
             codec: null,
-            datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer): void {
+            datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer, $audioServer): void {
+                if (AudioPacketCodec::isRmadPacket($payload)) {
+                    $audioServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
+
+                    return;
+                }
                 $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
             },
             enableStunResponder: true,
-            datagramBatchHandler: static function (array $batch) use ($peripheralServer): void {
-                $peripheralServer->handleDatagramBatch($batch, NetworkScope::WanDirect);
+            datagramBatchHandler: static function (array $batch) use ($peripheralServer, $audioServer): void {
+                $peripheralBatch = [];
+                foreach ($batch as $item) {
+                    if (AudioPacketCodec::isRmadPacket($item['payload'])) {
+                        $audioServer->handleDatagram($item['payload'], $item['peer_id'], NetworkScope::WanDirect);
+                        continue;
+                    }
+                    $peripheralBatch[] = $item;
+                }
+                if ($peripheralBatch !== []) {
+                    $peripheralServer->handleDatagramBatch($peripheralBatch, NetworkScope::WanDirect);
+                }
             },
         );
         $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
@@ -1719,6 +1801,11 @@ if ($cmd === 'desktop') {
     $hidBin = findHidBridgeBinary($root);
     $injector = new \Valgorithms\Rigmesh\SwitchableInputInjector($hidBin, liveMode: $liveHid);
 
+    $audioDriver = createAudioDriver($root, $identity->peerId, $osEnv);
+    $audioMixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+    $audioScenes = new AudioSceneManager($state->stateDir . DIRECTORY_SEPARATOR . 'audio-scenes');
+    $audioRecorder = new WavRecorder($state->stateDir . DIRECTORY_SEPARATOR . 'audio-recordings');
+
     $servePolicy = new SharePolicy(
         networkEnabled: true,
         enabledScopes: [
@@ -1728,10 +1815,25 @@ if ($cmd === 'desktop') {
             CapabilityScope::InputPointer,
             CapabilityScope::InputGamepad,
             CapabilityScope::InputKeyboard,
+            CapabilityScope::AudioObserve,
+            CapabilityScope::AudioRead,
+            CapabilityScope::AudioWrite,
+            CapabilityScope::AudioControl,
         ],
         maxWanBitrateKbps: 50_000,
         wanEnabled: true,
         allowGuestSharing: true,
+    );
+
+    $audioServer = new AudioServer(
+        driver: $audioDriver,
+        mixer: $audioMixer,
+        policy: $servePolicy,
+        trustStore: $trustStore,
+        recorder: $audioRecorder,
+        scenes: $audioScenes,
+        localPeerId: $identity->peerId,
+        osEnv: $osEnv,
     );
 
     $streamEncoder = new SyntheticCaptureEncoder();
@@ -1758,6 +1860,7 @@ if ($cmd === 'desktop') {
         streamEncoder: $streamEncoder,
         streamServer: $streamServer,
         localFeatures: $verifiedFeatures,
+        audioServer: $audioServer,
     );
 
     $loop = Loop::get();
@@ -1895,6 +1998,8 @@ if ($cmd === 'desktop') {
         &$udpServer,
         &$discoverySocket,
         &$desktopBridge,
+        $audioServer,
+        $audioDriver,
         $injector,
         $state,
         $loop,
@@ -1912,6 +2017,8 @@ if ($cmd === 'desktop') {
         $discoverySocket = null;
         $udpServer?->close();
         $udpServer = null;
+        $audioServer->close();
+        $audioDriver->close();
         $injector->close();
         $desktopBridge?->close();
         $state->clearDesktopSession();
@@ -1938,6 +2045,7 @@ if ($cmd === 'desktop') {
         $pool,
         $componentVersions,
         $updateWatcher,
+        $audioServer,
         &$activeStreamSessions,
         $viewerBridge,
         $triggerUpdateRestart,
@@ -1946,6 +2054,9 @@ if ($cmd === 'desktop') {
         $op = (string) ($frame->header['op'] ?? '');
         if ($op === 'ping') {
             return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
+        }
+        if (str_starts_with($op, 'audio_')) {
+            return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::Lan);
         }
         if ($op === 'trigger_update') {
             $busy = $activeStreamSessions !== [] || $viewerBridge->isConnected();
@@ -2048,6 +2159,7 @@ if ($cmd === 'desktop') {
                 $servePolicy,
                 $streamServer,
                 $peripheralServer,
+                $audioServer,
                 $serveNode,
                 $rpcHandler,
                 $matcher,
@@ -2189,6 +2301,9 @@ if ($cmd === 'desktop') {
                 if (str_starts_with($op, 'peripheral_')) {
                     return $peripheralServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
                 }
+                if (str_starts_with($op, 'audio_')) {
+                    return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
+                }
                 if ($op === 'capabilities') {
                     return $serveNode->localCapabilityProfile()->then(
                         static fn (NodeCapabilityProfile $profile): Frame => new Frame(['ok' => true, 'profile' => $profile->toArray()])
@@ -2223,12 +2338,27 @@ if ($cmd === 'desktop') {
                     handler: $udpHandler,
                     loop: $loop,
                     codec: null,
-                    datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer): void {
+                    datagramHandler: static function (string $payload, string $remotePeerId) use ($peripheralServer, $audioServer): void {
+                        if (AudioPacketCodec::isRmadPacket($payload)) {
+                            $audioServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
+
+                            return;
+                        }
                         $peripheralServer->handleDatagram($payload, $remotePeerId, NetworkScope::WanDirect);
                     },
                     enableStunResponder: true,
-                    datagramBatchHandler: static function (array $batch) use ($peripheralServer): void {
-                        $peripheralServer->handleDatagramBatch($batch, NetworkScope::WanDirect);
+                    datagramBatchHandler: static function (array $batch) use ($peripheralServer, $audioServer): void {
+                        $peripheralBatch = [];
+                        foreach ($batch as $item) {
+                            if (AudioPacketCodec::isRmadPacket($item['payload'])) {
+                                $audioServer->handleDatagram($item['payload'], $item['peer_id'], NetworkScope::WanDirect);
+                                continue;
+                            }
+                            $peripheralBatch[] = $item;
+                        }
+                        if ($peripheralBatch !== []) {
+                            $peripheralServer->handleDatagramBatch($peripheralBatch, NetworkScope::WanDirect);
+                        }
                     },
                 );
                 $udpListen = str_ends_with($listen, ':0') ? '127.0.0.1:0' : $listen;
@@ -2607,6 +2737,132 @@ if ($cmd === 'desktop') {
                 $shutdownRuntime(0, 'User requested shutdown.');
             });
         },
+        'audio_devices' => static function () use ($audioDriver): array {
+            return [
+                'ok' => true,
+                'available' => true,
+                'driver' => $audioDriver->driverName(),
+                'provenance' => $audioDriver->provenance()->value,
+                'devices' => array_map(
+                    static fn ($d): array => $d->toArray(),
+                    $audioDriver->listDevices(),
+                ),
+            ];
+        },
+        'audio_state' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $audioScenes, $osEnv): array {
+            $stateDesc = $audioMixer->stateDescriptor(
+                devices: $audioDriver->listDevices(),
+                recorderState: $audioRecorder->status(),
+                provenance: $audioDriver->provenance(),
+                osEnv: $osEnv,
+            );
+
+            return [
+                'ok' => true,
+                'available' => true,
+                'driver' => $audioDriver->driverName(),
+                'scenes' => $audioScenes->listScenes(),
+                ...$stateDesc->toArray(),
+            ];
+        },
+        'audio_meters' => static function () use ($audioMixer): array {
+            return [
+                'ok' => true,
+                'available' => true,
+                ...$audioMixer->meters(),
+            ];
+        },
+        'audio_strip_set' => static function (array $msg) use ($audioMixer): array {
+            $channelId = (string) ($msg['channel_id'] ?? '');
+            if ($audioMixer->getStrip($channelId) === null) {
+                return ['ok' => false, 'error' => "Unknown strip '{$channelId}'."];
+            }
+            $updates = is_array($msg['updates'] ?? null)
+                ? $msg['updates']
+                : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'source_device_id', 'dsp']));
+            $updated = $audioMixer->updateStrip($channelId, $updates);
+
+            return ['ok' => true, 'strip' => $updated->toArray()];
+        },
+        'audio_bus_set' => static function (array $msg) use ($audioMixer): array {
+            $busId = (string) ($msg['bus_id'] ?? '');
+            if ($audioMixer->getBus($busId) === null) {
+                return ['ok' => false, 'error' => "Unknown bus '{$busId}'."];
+            }
+            $updates = is_array($msg['updates'] ?? null)
+                ? $msg['updates']
+                : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'output_device_id', 'limiter_enabled', 'mix_minus_exclude_strip_id', 'dsp']));
+            $updated = $audioMixer->updateBus($busId, $updates);
+
+            return ['ok' => true, 'bus' => $updated->toArray()];
+        },
+        'audio_route_set' => static function (array $msg) use ($audioMixer): array {
+            $route = $audioMixer->setRoute(
+                (string) ($msg['strip_id'] ?? ''),
+                (string) ($msg['bus_id'] ?? ''),
+                (bool) ($msg['enabled'] ?? true),
+                (float) ($msg['send_gain_db'] ?? 0.0),
+                (bool) ($msg['pre_fader'] ?? false),
+            );
+
+            return ['ok' => true, 'route' => $route->toArray()];
+        },
+        'audio_mix_minus' => static function (array $msg) use ($audioMixer): array {
+            $busId = (string) ($msg['bus_id'] ?? '');
+            $exclude = isset($msg['exclude_strip_id']) && is_string($msg['exclude_strip_id'])
+                ? $msg['exclude_strip_id']
+                : null;
+            $audioMixer->applyMixMinus($busId, $exclude);
+
+            return ['ok' => true, 'bus' => $audioMixer->getBus($busId)?->toArray()];
+        },
+        'audio_scene_list' => static function () use ($audioMixer, $audioScenes): array {
+            return [
+                'ok' => true,
+                'active_scene' => $audioMixer->activeScene(),
+                'scenes' => $audioScenes->listScenes(),
+            ];
+        },
+        'audio_scene_save' => static function (array $msg) use ($audioMixer, $audioScenes): array {
+            $saved = $audioScenes->saveScene((string) ($msg['name'] ?? ''), $audioMixer);
+
+            return [
+                'ok' => true,
+                'scene' => $saved,
+                'scenes' => $audioScenes->listScenes(),
+            ];
+        },
+        'audio_scene_load' => static function (array $msg) use ($audioMixer, $audioScenes): array {
+            $applied = $audioScenes->applyScene((string) ($msg['name'] ?? ''), $audioMixer);
+
+            return [
+                'ok' => true,
+                'applied' => $applied,
+                'active_scene' => $audioMixer->activeScene(),
+            ];
+        },
+        'audio_record_start' => static function (array $msg) use ($audioMixer, $audioRecorder): array {
+            $session = (string) ($msg['session_name'] ?? 'session');
+            $rawTracks = is_array($msg['tracks'] ?? null) ? $msg['tracks'] : ['B3'];
+            $tracks = array_values(array_map('strval', $rawTracks));
+            $sampleRate = (int) ($msg['sample_rate_hz'] ?? $audioMixer->sampleRateHz());
+            $channels = (int) ($msg['channels'] ?? 2);
+            $format = AudioSampleFormat::tryFrom((string) ($msg['format'] ?? 's16le')) ?? AudioSampleFormat::S16le;
+
+            return ['ok' => true, 'recorder' => $audioRecorder->start($session, $tracks, $sampleRate, $channels, $format)];
+        },
+        'audio_record_stop' => static function () use ($audioRecorder): array {
+            return ['ok' => true, 'recorder' => $audioRecorder->stop()];
+        },
+        'audio_panic_mute' => static function () use ($audioMixer, $audioRecorder, $servePolicy): array {
+            $audioMixer->panicMuteAll();
+            if ($audioRecorder->isActive()) {
+                $audioRecorder->stop();
+            }
+            $servePolicy->triggerEmergencyStop();
+
+            return ['ok' => true, 'master_muted' => true, 'emergency_stopped' => true];
+        },
     ];
 
     $repoHead = detectRepoHead($root);
@@ -2828,6 +3084,104 @@ if ($cmd === 'validate-hardware') {
     exit(0);
 }
 
+if ($cmd === 'audio-selftest') {
+    $driver = createAudioDriver($root, $identity->peerId, $osEnv);
+    $mixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+    $checks = [];
+    $tmpBase = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-audio-selftest-' . bin2hex(random_bytes(4));
+    try {
+        $devices = $driver->listDevices();
+        $checks['driver_devices'] = $devices !== [];
+
+        // Mix-minus test on isolated studio instance (VIRT3 audible on B1, blocked on B2).
+        $frames = 480;
+        $sr = 48_000;
+        $toneSamples = [];
+        for ($i = 0; $i < $frames; $i++) {
+            $v = 0.35 * sin(2.0 * M_PI * 1_000.0 * $i / $sr);
+            $toneSamples[] = $v;
+            $toneSamples[] = $v;
+        }
+        $tonePcm = PcmMath::floatsToS16le($toneSamples);
+        $mixOut = $mixer->processBlock(['VIRT3' => $toneSamples], $frames);
+        $b1Meter = PcmMath::measureInterleavedStereo($mixOut['B1']);
+        $b2Meter = PcmMath::measureInterleavedStereo($mixOut['B2']);
+        $checks['mix_minus'] = $b2Meter->peakDb <= -95.0 && $b1Meter->peakDb > -30.0;
+
+        // IMA-ADPCM + RMAD v1 encode/decode round-trip.
+        $b1Pcm = PcmMath::floatsToS16le($mixOut['B1']);
+        $adpcm = (new ImaAdpcmCodec())->encodeStereoBlock($b1Pcm);
+        $rmad = AudioPacketCodec::encode(new AudioFrame(
+            streamId: 1,
+            seq: 0,
+            codec: AudioSampleFormat::ImaAdpcm,
+            sampleRateHz: $sr,
+            channels: 2,
+            frameCount: $frames,
+            ptsUs: 0,
+            flags: 0,
+            payload: $adpcm,
+        ));
+        $checks['rmad_magic'] = AudioPacketCodec::isRmadPacket($rmad);
+        $decodedFrame = AudioPacketCodec::decode($rmad);
+        $decodedPcm = ImaAdpcmCodec::decodeStereoBlock($decodedFrame->payload);
+        $checks['ima_adpcm_rmad'] = strlen($decodedPcm) === strlen($b1Pcm) && strlen($tonePcm) === strlen($b1Pcm);
+
+        // Jitter buffer PLC gap check.
+        $jb = new AudioJitterBuffer(capacity: 16, targetDepth: 1);
+        $jb->push(new AudioFrame(1, 2, AudioSampleFormat::S16le, $sr, 2, 4, 83, 0, str_repeat("\x00\x20", 8)));
+        $jb->push(new AudioFrame(1, 0, AudioSampleFormat::S16le, $sr, 2, 4, 0, 0, str_repeat("\x00\x10", 8)));
+        $p0 = $jb->pop();
+        $p1 = $jb->pop();
+        $p2 = $jb->pop();
+        $checks['jitter_buffer_plc'] = ($p0?->seq === 0 && $p1?->seq === 1 && $p1->isDiscontinuity() && $p2?->seq === 2);
+
+        // Recorder + scene manager smoke test in temporary jail.
+        $rec = new WavRecorder($tmpBase . DIRECTORY_SEPARATOR . 'rec');
+        $rec->start('check', ['B3'], $sr, 2, AudioSampleFormat::S16le);
+        $rec->writeTrack('B3', str_repeat("\x00\x00\x00\x00", $frames));
+        $summary = $rec->stop();
+        $checks['wav_recorder'] = ($summary['total_frames'] === $frames && $summary['tracks']['B3']['file_bytes'] === 44 + ($frames * 4));
+
+        $scenes = new AudioSceneManager($tmpBase . DIRECTORY_SEPARATOR . 'scenes');
+        $scenes->applyScene('privacy-mute', $mixer);
+        $checks['scene_privacy_mute'] = $mixer->isMasterMuted() === true;
+
+        $mixer->panicMuteAll();
+        $checks['panic_mute'] = $mixer->isMasterMuted()
+            && ($mixer->getStrip('IN1')?->muted ?? false)
+            && ($mixer->getBus('A1')?->muted ?? false);
+    } finally {
+        $driver->close();
+        if (is_dir($tmpBase)) {
+            $it = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($tmpBase, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($it as $entry) {
+                if ($entry->isDir() && !$entry->isLink()) {
+                    @rmdir($entry->getPathname());
+                } else {
+                    @unlink($entry->getPathname());
+                }
+            }
+            @rmdir($tmpBase);
+        }
+    }
+
+    $allOk = !in_array(false, $checks, true);
+    echo json_encode([
+        'schema' => 'rigmesh.audio.selftest.v1',
+        'ok' => $allOk,
+        'driver' => $driver->driverName(),
+        'provenance' => Provenance::Measured->value,
+        'driver_provenance' => $driver->provenance()->value,
+        'hardware_io' => Provenance::Untested->value,
+        'checks' => $checks,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit($allOk ? 0 : 1);
+}
+
 $promise = match ($cmd) {
     'inventory' => $node->inventory(),
     'doctor' => React\Promise\resolve($node->doctorReport()),
@@ -2839,6 +3193,38 @@ $promise = match ($cmd) {
     'ram-pool' => React\Promise\resolve($node->ramPoolDescriptor()?->toArray() ?? ['available' => false]),
     'peripherals-status' => React\Promise\resolve($node->peripheralStatus()),
     'stream-status' => React\Promise\resolve($node->streamStatus()),
+    'audio-devices' => (static function () use ($root, $identity, $osEnv): React\Promise\PromiseInterface {
+        $driver = createAudioDriver($root, $identity->peerId, $osEnv);
+        try {
+            return React\Promise\resolve([
+                'schema' => 'rigmesh.audio.devices.v1',
+                'driver' => $driver->driverName(),
+                'provenance' => $driver->provenance()->value,
+                'devices' => array_map(static fn ($d): array => $d->toArray(), $driver->listDevices()),
+            ]);
+        } finally {
+            $driver->close();
+        }
+    })(),
+    'audio-state' => (static function () use ($root, $identity, $osEnv): React\Promise\PromiseInterface {
+        $driver = createAudioDriver($root, $identity->peerId, $osEnv);
+        try {
+            $mixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+            $stateDesc = $mixer->stateDescriptor(
+                devices: $driver->listDevices(),
+                recorderState: ['active' => false],
+                provenance: $driver->provenance(),
+                osEnv: $osEnv,
+            );
+
+            return React\Promise\resolve([
+                'driver' => $driver->driverName(),
+                ...$stateDesc->toArray(),
+            ]);
+        } finally {
+            $driver->close();
+        }
+    })(),
     'capabilities' => (static function () use ($node, $osEnv, $cmdArgs, $state): React\Promise\PromiseInterface {
         $verifyEncoders = in_array('--verify-encoders', $cmdArgs, true);
         $verifiedEncoders = [];
