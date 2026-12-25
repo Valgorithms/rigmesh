@@ -42,6 +42,8 @@ use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Jobs\JobDispatcher;
 use Valgorithms\Rigmesh\Jobs\JobManager;
+use Valgorithms\Rigmesh\Network\NetworkClient;
+use Valgorithms\Rigmesh\Network\NetworkServer;
 use Valgorithms\Rigmesh\Peripherals\Driver\InputInjectorInterface;
 use Valgorithms\Rigmesh\Peripherals\FocusRouter;
 use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
@@ -65,10 +67,13 @@ use Valgorithms\Rigmesh\Protocol\Dto\StorageShareDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\VirtualGpuPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\ProxyProtocol;
+use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
@@ -127,6 +132,8 @@ final class Node
         'audio-write', 'audio-panic-mute', 'audio-engine-start', 'audio-engine-stop',
         'audio-auto-bind',
         'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
+        'net-status', 'net-routes', 'net-tunnel-open', 'net-tunnel-close',
+        'net-proxy-start', 'net-proxy-stop', 'net-panic-close',
         'capabilities', 'delegate', 'shutdown',
     ];
     public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
@@ -158,6 +165,8 @@ final class Node
     /** @var array<int, ConnectionInterface> */
     private array $ipcConnections = [];
     private ?TunnelServer $tunnelServer = null;
+    private ?NetworkServer $netShareServer = null;
+    private ?NetworkClient $netShareClient = null;
     /** @var array<string, callable(Frame): (Frame|PromiseInterface<Frame>)> */
     private array $ipcOps = [];
     /** @var array<string, array{scope: CapabilityScope|callable, handler: callable(Frame, string): (Frame|PromiseInterface<Frame>)}> */
@@ -919,6 +928,11 @@ final class Node
                     'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
                 ], true)) {
                     $send($codec->encode($this->handleLocalVoiceRouterIpc($op, $req)));
+                } elseif (in_array($op, [
+                    'net-status', 'net-routes', 'net-tunnel-open', 'net-tunnel-close',
+                    'net-proxy-start', 'net-proxy-stop', 'net-panic-close',
+                ], true)) {
+                    $send($codec->encode($this->handleLocalNetworkShareIpc($op, $req)));
                 } elseif ($op === 'capabilities') {
                     $this->localCapabilityProfile()->then(function (NodeCapabilityProfile $profile) use ($send, $codec): void {
                         $send($codec->encode(new Frame([
@@ -1087,6 +1101,150 @@ final class Node
     public function tunnelServerAddress(): ?string
     {
         return $this->tunnelServer?->address();
+    }
+
+    /**
+     * Start the scoped multiplexed rigmesh-network server (port forwarding, LAN forwarding,
+     * and SSRF-guarded exit proxy) ONLY when SharePolicy enables networking.
+     *
+     * @return array{tcp_address: string, tls_address: ?string}
+     */
+    public function startNetworkShareServer(
+        string $uri = '127.0.0.1:0',
+        bool $enableTls = false,
+        string $tlsUri = '127.0.0.1:0',
+        TrafficProfile $defaultProfile = TrafficProfile::Auto,
+        NetworkScope $incomingScope = NetworkScope::Lan,
+    ): array {
+        if (!$this->policy->networkEnabled) {
+            throw new RuntimeException('Cannot start network share server: SharePolicy disables network sharing.');
+        }
+        $server = $this->netShareServer ?? new NetworkServer(
+            identity: $this->identity,
+            trustStore: $this->trustStore,
+            policy: $this->policy,
+            loop: $this->loop,
+            defaultProfile: $defaultProfile,
+            incomingScope: $incomingScope,
+            osEnv: $this->osEnv,
+        );
+        $this->netShareServer = $server;
+        $tcpAddr = $server->listen($uri);
+        $tlsAddr = $enableTls ? $server->listenTls($tlsUri) : $server->tlsAddress();
+
+        return [
+            'tcp_address' => $tcpAddr,
+            'tls_address' => $tlsAddr,
+        ];
+    }
+
+    public function networkShareServer(): ?NetworkServer
+    {
+        return $this->netShareServer;
+    }
+
+    public function networkShareClient(): NetworkClient
+    {
+        return $this->netShareClient ??= new NetworkClient(
+            identity: $this->identity,
+            trustStore: $this->trustStore,
+            loop: $this->loop,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function networkShareStatus(): array
+    {
+        return [
+            'server' => $this->netShareServer?->status() ?? ['listening_tcp' => false, 'listening_tls' => false, 'active_peers' => 0, 'active_streams' => 0, 'routes' => []],
+            'client' => $this->netShareClient?->status() ?? ['tunnels' => [], 'exit_pool' => ['active_peer_id' => null, 'failover_count' => 0, 'peer_count' => 0, 'peers' => [], 'history' => []]],
+            'emergency_stopped' => $this->policy->isEmergencyStopped(),
+        ];
+    }
+
+    public function panicCloseNetworkSharing(): void
+    {
+        $this->netShareServer?->panicCloseAllStreams();
+        $this->netShareClient?->closeAll();
+    }
+
+    private function handleLocalNetworkShareIpc(string $op, Frame $req): Frame
+    {
+        try {
+            return match ($op) {
+                'net-status' => new Frame(['ok' => true, ...$this->networkShareStatus()]),
+                'net-routes' => new Frame([
+                    'ok' => true,
+                    'routes' => $this->netShareServer !== null
+                        ? array_map(static fn ($r): array => $r->toArray(), $this->netShareServer->routes())
+                        : [],
+                ]),
+                'net-tunnel-open' => (function () use ($req): Frame {
+                    $peerId = trim((string) ($req->header['peer_id'] ?? ''));
+                    if ($peerId === '') {
+                        return new Frame(['error' => 'peer_id is required']);
+                    }
+                    $rawKind = (string) ($req->header['kind'] ?? 'loopback');
+                    $kind = NetworkRouteKind::tryFrom($rawKind);
+                    if ($kind === null) {
+                        return new Frame(['error' => "Invalid kind: {$rawKind}"]);
+                    }
+                    $rawProfile = (string) ($req->header['profile'] ?? 'auto');
+                    $profile = TrafficProfile::tryFrom($rawProfile);
+                    if ($profile === null) {
+                        return new Frame(['error' => "Invalid profile: {$rawProfile}"]);
+                    }
+                    $desc = $this->networkShareClient()->openPortForward(
+                        peerId: $peerId,
+                        localPort: (int) ($req->header['local_port'] ?? 0),
+                        kind: $kind,
+                        remoteHost: (string) ($req->header['remote_host'] ?? '127.0.0.1'),
+                        remotePort: (int) ($req->header['remote_port'] ?? 0),
+                        routeId: isset($req->header['route_id']) ? (string) $req->header['route_id'] : null,
+                        profile: $profile,
+                    );
+
+                    return new Frame(['ok' => true, 'tunnel' => $desc->toArray()]);
+                })(),
+                'net-tunnel-close', 'net-proxy-stop' => new Frame([
+                    'ok' => true,
+                    'closed' => $this->networkShareClient()->closeListener((string) ($req->header['tunnel_id'] ?? '')),
+                ]),
+                'net-proxy-start' => (function () use ($req): Frame {
+                    $rawProto = (string) ($req->header['protocol'] ?? 'socks5');
+                    $proto = ProxyProtocol::tryFrom($rawProto);
+                    if ($proto === null) {
+                        return new Frame(['error' => "Invalid protocol: {$rawProto}"]);
+                    }
+                    $rawProfile = (string) ($req->header['profile'] ?? 'auto');
+                    $profile = TrafficProfile::tryFrom($rawProfile);
+                    if ($profile === null) {
+                        return new Frame(['error' => "Invalid profile: {$rawProfile}"]);
+                    }
+                    $pinned = isset($req->header['peer_id']) && trim((string) $req->header['peer_id']) !== ''
+                        ? trim((string) $req->header['peer_id'])
+                        : null;
+                    $desc = $this->networkShareClient()->startProxy(
+                        protocol: $proto,
+                        localPort: (int) ($req->header['local_port'] ?? 0),
+                        pinnedPeerId: $pinned,
+                        profile: $profile,
+                    );
+
+                    return new Frame(['ok' => true, 'tunnel' => $desc->toArray()]);
+                })(),
+                'net-panic-close' => (function (): Frame {
+                    $this->panicCloseNetworkSharing();
+
+                    return new Frame(['ok' => true, 'closed' => true]);
+                })(),
+                default => new Frame(['error' => "unsupported network IPC op: {$op}"]),
+            };
+        } catch (Throwable $e) {
+            return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+        }
     }
 
     /**
@@ -3236,6 +3394,14 @@ final class Node
             $this->tunnelServer->close();
             $this->tunnelServer = null;
         }
+        if ($this->netShareServer !== null) {
+            $this->netShareServer->close();
+            $this->netShareServer = null;
+        }
+        if ($this->netShareClient !== null) {
+            $this->netShareClient->closeAll();
+            $this->netShareClient = null;
+        }
         if ($this->vgpuBridgeServer !== null) {
             $this->vgpuBridgeServer->close();
             $this->vgpuBridgeServer = null;
@@ -3282,6 +3448,7 @@ final class Node
     public function panicKill(): array
     {
         $this->policy->triggerEmergencyStop();
+        $this->panicCloseNetworkSharing();
         $releasedInputs = $this->releaseAllPeripherals();
         $closedStreams = 0;
         if ($this->streamServer !== null) {
@@ -3466,6 +3633,7 @@ final class Node
             throw new RuntimeException("Unsupported input-lease action: '{$verb}'.");
         });
         $this->commands->registerHandler('node.panic-kill', fn (ControlAction $a): PromiseInterface => resolve($this->panicKill()));
+        $this->commands->registerHandler('node.net-status', fn (ControlAction $a): PromiseInterface => resolve($this->networkShareStatus()));
         $this->commands->registerHandler('node.stop', function (ControlAction $a): PromiseInterface {
             $this->stop();
 

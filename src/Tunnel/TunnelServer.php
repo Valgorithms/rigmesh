@@ -254,7 +254,14 @@ final class TunnelServer
 
                         return;
                     }
-                    $decision = $this->policy->authorize($peer, CapabilityScope::Control, ['network_scope' => NetworkScope::Lan]);
+                    $decision = $this->policy->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                        'network_scope' => NetworkScope::Lan,
+                        'target_port' => $targetPort,
+                    ]);
+                    if (!$decision->allowed) {
+                        // Backward-compatible fallback for legacy peers using CapabilityScope::Control.
+                        $decision = $this->policy->authorize($peer, CapabilityScope::Control, ['network_scope' => NetworkScope::Lan]);
+                    }
                     if (!$decision->allowed) {
                         $sendErrorAndEnd($decision->reason);
 
