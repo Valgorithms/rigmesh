@@ -23,6 +23,7 @@ use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\Jobs\JobManager;
 use Valgorithms\Rigmesh\Peripherals\Driver\InputInjectorInterface;
 use Valgorithms\Rigmesh\Peripherals\FocusRouter;
 use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
@@ -138,6 +139,12 @@ final class Node
     private ?StorageServer $storageServer = null;
     private ?CheckpointSyncService $checkpointSync = null;
     private bool $checkpointSyncOpsRegistered = false;
+    private ?JobManager $jobManager = null;
+    private bool $jobOpsRegistered = false;
+    /** @var (callable(array<string, mixed>): void)|null */
+    private $auditLogger = null;
+    /** @var (callable(string, string, string, array<string, mixed>): (bool|array<string, mixed>))|null */
+    private $guestQuotaChecker = null;
     private ?RamServer $ramServer = null;
     private ?NbdBlockServer $ramNbdServer = null;
     private ?IscsiBlockServer $ramIscsiServer = null;
@@ -182,6 +189,7 @@ final class Node
         ?CapabilityDelegationPlanner $delegationPlanner = null,
         ?array $localFeatures = null,
         private readonly ?string $metricsDiskPath = null,
+        ?JobManager $jobManager = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -229,6 +237,9 @@ final class Node
 
         $this->commands = new CommandRouter($gate ?? new AuthorizationGate());
         $this->registerDefaultControlActions();
+        if ($jobManager !== null) {
+            $this->configureJobManager($jobManager);
+        }
     }
 
     public static function localOnly(EnvDoctor $doctor, ?LoopInterface $loop = null): self
@@ -317,13 +328,38 @@ final class Node
                 }
                 $req = $frames[0];
                 $provided = (string) ($req->header['token'] ?? '');
+                $op = (string) ($req->header['op'] ?? '');
                 if (!hash_equals($authToken, $provided)) {
+                    $this->emitAudit('ipc', $op, 'unauthorized', false, 'unauthorized');
                     $conn->end($codec->encode(new Frame(['error' => 'unauthorized'])));
 
                     return;
                 }
 
-                $op = (string) ($req->header['op'] ?? '');
+                $ipcQuotaClamp = [];
+                if ($this->guestQuotaChecker !== null && ($op === 'guest-invite' || $op === 'guest-kick' || $op === 'job.cancel')) {
+                    $quotaScope = $op === 'job.cancel' ? CapabilityScope::Control->value : 'guest';
+                    $quotaResult = $this->checkGuestQuota('local-ipc', $op, $quotaScope, [
+                        'network_scope' => NetworkScope::Loopback->value,
+                        'active_guest_count' => count($this->guestSessions->activeSessions()),
+                    ]);
+                    if (!$quotaResult['allowed']) {
+                        $this->emitAudit('ipc', $op, 'local-ipc', false, $quotaResult['reason'], ['quota_denied' => true]);
+                        $errHeader = [
+                            'error' => $quotaResult['reason'],
+                            'quota_denied' => true,
+                        ];
+                        if ($quotaResult['clamp'] !== []) {
+                            $errHeader['quota_clamp'] = $quotaResult['clamp'];
+                        }
+                        $conn->end($codec->encode(new Frame($errHeader)));
+
+                        return;
+                    }
+                    $ipcQuotaClamp = $quotaResult['clamp'];
+                }
+
+                $this->emitAudit('ipc', $op, 'local-ipc', true, 'authorized', $ipcQuotaClamp !== [] ? ['quota_clamp' => $ipcQuotaClamp] : []);
                 if ($op === 'status') {
                     $this->status()->then(static function (array $s) use ($conn, $codec): void {
                         $conn->end($codec->encode(new Frame(['ok' => true, ...$s])));
@@ -625,13 +661,21 @@ final class Node
                                 $apps[] = (string) $app;
                             }
                         }
+                        $reqTtl = (int) ($req->header['ttl_seconds'] ?? 3_600);
+                        if (isset($ipcQuotaClamp['ttl_seconds']) && is_int($ipcQuotaClamp['ttl_seconds']) && $ipcQuotaClamp['ttl_seconds'] > 0) {
+                            $reqTtl = min($reqTtl, $ipcQuotaClamp['ttl_seconds']);
+                        }
+                        $reqBitrate = (int) ($req->header['max_bitrate_kbps'] ?? $this->policy->maxWanBitrateKbps);
+                        if (isset($ipcQuotaClamp['max_bitrate_kbps']) && is_int($ipcQuotaClamp['max_bitrate_kbps']) && $ipcQuotaClamp['max_bitrate_kbps'] > 0) {
+                            $reqBitrate = min($reqBitrate, $ipcQuotaClamp['max_bitrate_kbps']);
+                        }
                         $grant = $this->issueGuestInvite(
                             trustTier: $tier,
                             requestedScopes: $scopes,
                             allowedApplications: $apps,
-                            ttlSeconds: (int) ($req->header['ttl_seconds'] ?? 3_600),
+                            ttlSeconds: $reqTtl,
                             idleTimeoutSeconds: (int) ($req->header['idle_timeout_seconds'] ?? 900),
-                            maxBitrateKbps: (int) ($req->header['max_bitrate_kbps'] ?? $this->policy->maxWanBitrateKbps),
+                            maxBitrateKbps: $reqBitrate,
                             wanAllowed: (bool) ($req->header['wan_allowed'] ?? false),
                         );
                         $conn->end($codec->encode(new Frame([
@@ -1059,6 +1103,7 @@ final class Node
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
             'checkpoint_sync_attached' => $this->checkpointSync !== null,
+            'jobs_attached' => $this->jobManager !== null,
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
@@ -1089,6 +1134,9 @@ final class Node
      *   free_memory_mb: ?float,
      *   total_memory_mb: ?float,
      *   free_disk_mb: ?float,
+     *   cpu_utilization_pct: ?float,
+     *   free_cores: ?float,
+     *   thermal_celsius: ?float,
      *   os_env: string,
      *   provenance: string
      * }
@@ -1289,6 +1337,148 @@ final class Node
         }
 
         return new Frame($this->checkpointSync->commitCheckpoint($rootName, $relPath, $checkpointId, $manifest, $marker));
+    }
+
+    /**
+     * Attach an optional audit sink invoked on IPC and network operations with sanitized metadata.
+     *
+     * @param (callable(array<string, mixed>): void)|null $logger
+     */
+    public function setAuditLogger(?callable $logger): void
+    {
+        $this->auditLogger = $logger;
+    }
+
+    /**
+     * Attach an optional guest/control quota checker invoked on guest/control operations.
+     * May return bool or array{allowed: bool, reason?: string, clamp?: array<string, mixed>}.
+     *
+     * @param (callable(string, string, string, array<string, mixed>): (bool|array<string, mixed>))|null $checker
+     */
+    public function setGuestQuotaChecker(?callable $checker): void
+    {
+        $this->guestQuotaChecker = $checker;
+    }
+
+    public function jobManager(): ?JobManager
+    {
+        return $this->jobManager;
+    }
+
+    /**
+     * Attach a JobManager and register opt-in local IPC and scoped R3 network ops:
+     *   - job.submit (Compute)
+     *   - job.status (Observe)
+     *   - job.logs (Observe)
+     *   - job.cancel (Control)
+     *   - job.artifacts (Observe)
+     */
+    public function configureJobManager(JobManager $jobManager): void
+    {
+        $this->jobManager = $jobManager;
+        if ($this->jobOpsRegistered) {
+            return;
+        }
+
+        $this->registerIpcOp('job.submit', fn (Frame $frame): Frame => $this->handleJobSubmit($frame, 'local-ipc'));
+        $this->registerIpcOp('job.status', fn (Frame $frame): Frame => $this->handleJobStatus($frame));
+        $this->registerIpcOp('job.logs', fn (Frame $frame): Frame => $this->handleJobLogs($frame));
+        $this->registerIpcOp('job.cancel', fn (Frame $frame): Frame => $this->handleJobCancel($frame));
+        $this->registerIpcOp('job.artifacts', fn (Frame $frame): Frame => $this->handleJobArtifacts($frame));
+
+        $this->registerNetworkOp('job.submit', CapabilityScope::Compute, fn (Frame $frame, string $peerId): Frame => $this->handleJobSubmit($frame, $peerId));
+        $this->registerNetworkOp('job.status', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleJobStatus($frame));
+        $this->registerNetworkOp('job.logs', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleJobLogs($frame));
+        $this->registerNetworkOp('job.cancel', CapabilityScope::Control, fn (Frame $frame): Frame => $this->handleJobCancel($frame));
+        $this->registerNetworkOp('job.artifacts', CapabilityScope::Observe, fn (Frame $frame): Frame => $this->handleJobArtifacts($frame));
+
+        $this->jobOpsRegistered = true;
+    }
+
+    private function handleJobSubmit(Frame $frame, string $submittedByPeer): Frame
+    {
+        if ($this->jobManager === null) {
+            return new Frame(['error' => 'no job manager configured']);
+        }
+        $h = $frame->header;
+        $workloadId = (string) ($h['workload_id'] ?? '');
+        $params = isset($h['params']) && is_array($h['params']) ? $h['params'] : [];
+        $jobId = isset($h['job_id']) && is_string($h['job_id']) && $h['job_id'] !== '' ? $h['job_id'] : null;
+        $timeout = isset($h['timeout_seconds']) && is_int($h['timeout_seconds']) ? $h['timeout_seconds'] : null;
+        $hbTimeout = isset($h['heartbeat_timeout_seconds']) && is_int($h['heartbeat_timeout_seconds']) ? $h['heartbeat_timeout_seconds'] : null;
+        $initialLog = isset($h['initial_log']) && is_string($h['initial_log']) ? $h['initial_log'] : null;
+        $prov = isset($h['provenance']) && is_string($h['provenance']) ? $h['provenance'] : null;
+
+        $job = $this->jobManager->submit(
+            workloadId: $workloadId,
+            params: $params,
+            jobId: $jobId,
+            timeoutSeconds: $timeout,
+            heartbeatTimeoutSeconds: $hbTimeout,
+            submittedByPeer: $submittedByPeer,
+            initialLog: $initialLog,
+            provenance: $prov,
+        );
+
+        return new Frame(['ok' => true, 'job' => $job]);
+    }
+
+    private function handleJobStatus(Frame $frame): Frame
+    {
+        if ($this->jobManager === null) {
+            return new Frame(['error' => 'no job manager configured']);
+        }
+        $h = $frame->header;
+        if (isset($h['job_id']) && is_string($h['job_id']) && $h['job_id'] !== '') {
+            $job = $this->jobManager->status($h['job_id']);
+            if ($job === null) {
+                return new Frame(['error' => 'job not found']);
+            }
+
+            return new Frame(['ok' => true, 'job' => $job]);
+        }
+
+        $state = isset($h['state']) && is_string($h['state']) && $h['state'] !== '' ? $h['state'] : null;
+        $limit = isset($h['limit']) && is_int($h['limit']) ? $h['limit'] : 100;
+        $jobs = $this->jobManager->list($state, $limit);
+
+        return new Frame(['ok' => true, 'jobs' => $jobs, 'count' => count($jobs)]);
+    }
+
+    private function handleJobLogs(Frame $frame): Frame
+    {
+        if ($this->jobManager === null) {
+            return new Frame(['error' => 'no job manager configured']);
+        }
+        $h = $frame->header;
+        $jobId = (string) ($h['job_id'] ?? '');
+        $limit = isset($h['limit']) && is_int($h['limit']) ? $h['limit'] : JobManager::DEFAULT_MAX_LOG_LINES;
+        $offset = isset($h['offset']) && is_int($h['offset']) ? $h['offset'] : 0;
+
+        return new Frame($this->jobManager->logs($jobId, $limit, $offset));
+    }
+
+    private function handleJobCancel(Frame $frame): Frame
+    {
+        if ($this->jobManager === null) {
+            return new Frame(['error' => 'no job manager configured']);
+        }
+        $h = $frame->header;
+        $jobId = (string) ($h['job_id'] ?? '');
+        $reason = isset($h['reason']) && is_string($h['reason']) ? $h['reason'] : 'canceled';
+
+        return new Frame(['ok' => true, 'job' => $this->jobManager->cancel($jobId, $reason)]);
+    }
+
+    private function handleJobArtifacts(Frame $frame): Frame
+    {
+        if ($this->jobManager === null) {
+            return new Frame(['error' => 'no job manager configured']);
+        }
+        $h = $frame->header;
+        $jobId = (string) ($h['job_id'] ?? '');
+
+        return new Frame($this->jobManager->artifacts($jobId));
     }
 
     public function ramPoolDescriptor(): ?RamPoolDescriptor
@@ -1865,12 +2055,14 @@ final class Node
         NetworkScope $networkScope,
         CapabilityScope $requiredScope,
     ): Frame|PromiseInterface {
+        $op = (string) ($frame->header['op'] ?? '');
         $peer = $this->trustStore->get($remotePeerId);
         if ($peer === null) {
+            $this->emitAudit('network', $op, $remotePeerId, false, 'untrusted peer', ['network_scope' => $networkScope->value]);
+
             return new Frame(['error' => 'untrusted peer']);
         }
 
-        $op = (string) ($frame->header['op'] ?? '');
         if (in_array($op, ['capabilities', 'pool_status', 'ping', 'metrics'], true)) {
             $effectiveScope = CapabilityScope::Observe;
         } elseif (isset($this->networkOps[$op])) {
@@ -1878,9 +2070,14 @@ final class Node
             try {
                 $effectiveScope = $spec instanceof CapabilityScope ? $spec : $spec($frame);
             } catch (Throwable $e) {
-                return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+                $err = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->emitAudit('network', $op, $remotePeerId, false, $err, ['network_scope' => $networkScope->value]);
+
+                return new Frame(['error' => $err]);
             }
             if (!$effectiveScope instanceof CapabilityScope) {
+                $this->emitAudit('network', $op, $remotePeerId, false, 'invalid scope resolver', ['network_scope' => $networkScope->value]);
+
                 return new Frame(['error' => 'invalid scope resolver']);
             }
         } else {
@@ -1898,8 +2095,49 @@ final class Node
         }
         $decision = $this->policy->authorize($peer, $effectiveScope, $context);
         if (!$decision->allowed) {
+            $this->emitAudit('network', $op, $remotePeerId, false, $decision->reason, [
+                'scope' => $effectiveScope->value,
+                'network_scope' => $networkScope->value,
+            ]);
+
             return new Frame(['error' => $decision->reason]);
         }
+
+        $quotaClamp = [];
+        if (
+            $this->guestQuotaChecker !== null
+            && ($peer->trustTier !== PeerTrustTier::OwnerDevice || $effectiveScope === CapabilityScope::Control)
+        ) {
+            $quotaResult = $this->checkGuestQuota($remotePeerId, $op, $effectiveScope->value, [
+                'trust_tier' => $peer->trustTier->value,
+                'network_scope' => $networkScope->value,
+                'active_guest_count' => $context['active_guest_count'],
+                ...array_intersect_key($context, ['workload_id' => true, 'application_id' => true]),
+            ]);
+            if (!$quotaResult['allowed']) {
+                $this->emitAudit('network', $op, $remotePeerId, false, $quotaResult['reason'], [
+                    'scope' => $effectiveScope->value,
+                    'network_scope' => $networkScope->value,
+                    'quota_denied' => true,
+                ]);
+                $errHeader = [
+                    'error' => $quotaResult['reason'],
+                    'quota_denied' => true,
+                ];
+                if ($quotaResult['clamp'] !== []) {
+                    $errHeader['quota_clamp'] = $quotaResult['clamp'];
+                }
+
+                return new Frame($errHeader);
+            }
+            $quotaClamp = $quotaResult['clamp'];
+        }
+
+        $this->emitAudit('network', $op, $remotePeerId, true, $decision->reason, [
+            'scope' => $effectiveScope->value,
+            'network_scope' => $networkScope->value,
+            ...($quotaClamp !== [] ? ['quota_clamp' => $quotaClamp] : []),
+        ]);
 
         if (isset($this->networkOps[$op])) {
             try {
@@ -2311,5 +2549,74 @@ final class Node
 
             return resolve(['stopped' => true]);
         });
+    }
+
+    /**
+     * @param array<string, mixed> $meta
+     */
+    private function emitAudit(string $channel, string $op, string $actor, bool $allowed, string $reason = '', array $meta = []): void
+    {
+        if ($this->auditLogger === null) {
+            return;
+        }
+        $entry = PrivacySanitizer::sanitizeArray([
+            'schema' => 'rigmesh.audit.entry.v1',
+            'timestamp_unix' => time(),
+            'channel' => $channel,
+            'op' => $op,
+            'actor' => $actor,
+            'allowed' => $allowed,
+            'reason' => $reason,
+            'meta' => $meta,
+        ]);
+        try {
+            ($this->auditLogger)($entry);
+        } catch (Throwable $e) {
+            $this->logger->warning('Audit logger callback failed.', [
+                'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     * @return array{allowed: bool, reason: string, clamp: array<string, mixed>}
+     */
+    private function checkGuestQuota(string $peerId, string $op, string $scope, array $context): array
+    {
+        if ($this->guestQuotaChecker === null) {
+            return ['allowed' => true, 'reason' => 'no quota checker', 'clamp' => []];
+        }
+        try {
+            $res = ($this->guestQuotaChecker)($peerId, $op, $scope, PrivacySanitizer::sanitizeArray($context));
+        } catch (Throwable $e) {
+            return [
+                'allowed' => false,
+                'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                'clamp' => [],
+            ];
+        }
+
+        if (is_bool($res)) {
+            return [
+                'allowed' => $res,
+                'reason' => $res ? 'quota allowed' : 'guest quota exceeded',
+                'clamp' => [],
+            ];
+        }
+
+        $allowed = (bool) ($res['allowed'] ?? false);
+        $reason = isset($res['reason']) && is_string($res['reason']) && $res['reason'] !== ''
+            ? PrivacySanitizer::sanitizeString($res['reason'])
+            : ($allowed ? 'quota allowed' : 'guest quota exceeded');
+        $clamp = isset($res['clamp']) && is_array($res['clamp'])
+            ? PrivacySanitizer::sanitizeArray($res['clamp'])
+            : [];
+
+        return [
+            'allowed' => $allowed,
+            'reason' => $reason,
+            'clamp' => $clamp,
+        ];
     }
 }

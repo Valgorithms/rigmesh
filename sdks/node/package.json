@@ -1,0 +1,17 @@
+{
+  "name": "@valgorithms/rigmesh-sdk",
+  "version": "0.1.0",
+  "description": "Canonical zero-dependency Node.js ESM SDK for Rigmesh RM01 framing, IPC discovery, bsm.*, and job.* operations.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/conformance.test.mjs"
+  }
+}
