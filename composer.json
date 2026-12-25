@@ -183,6 +183,16 @@
                                                               "valgorithms/rigmesh-byond":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-network",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-network":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -201,6 +211,7 @@
                     "valgorithms/rigmesh-env":  "@dev",
                     "valgorithms/rigmesh-hardware":  "@dev",
                     "valgorithms/rigmesh-jobs":  "@dev",
+                    "valgorithms/rigmesh-network":  "@dev",
                     "valgorithms/rigmesh-peripherals":  "@dev",
                     "valgorithms/rigmesh-placement":  "@dev",
                     "valgorithms/rigmesh-protocol":  "@dev",
