@@ -2,7 +2,7 @@
 
 OS-agnostic distributed hardware-sharing and remote-control framework built on **PHP 8.6 + ReactPHP**, **DiscordPHP**, a native **C11 Vulkan ICD proxy**, an **Android Kotlin APK**, and pluggable **Python ML workers**, organized as independently reusable `git submodule` repositories.
 
-## Architecture (10 Modular Submodules)
+## Architecture (Modular Submodules)
 
 | Layer | Submodule | Role |
 |---|---|---|
@@ -16,6 +16,8 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 | **3** | `components/rigmesh-bench` | Synthetic workload archetypes, load stressors, WSL2 `tc netem` profiles, accuracy gate, provenance-labeled contributor benchmarks |
 | **3** | `components/rigmesh-vgpu` | `VirtualGpuPool` coordinator, host-mirrored shadow resources, live frame-boundary backend hot-switching, native C11 Vulkan ICD proxy, and anti-cheat remote-stream fallback planner |
 | **3** | `components/rigmesh-android` | Kotlin/Gradle Android APK worker & pool client with wire-compatible RM01 + AEAD crypto, Vulkan/GLES/NNAPI discovery, battery/thermal guardrails, and verified GitHub Releases APK self-updater |
+| **3** | `components/rigmesh-jobs` | Durable job queue (`JobManager`), strict allowlisted `CommandSpec`/`JobManifestLoader`, cross-OS non-blocking `AllowlistedProcessRunner`, `TcpRemoteJobForwarder`, and bounded-concurrency `JobDispatcher` |
+| **3** | `components/rigmesh-client-php` | Reusable **PHP 8.2+** async RM01 loopback IPC client SDK (`RigmeshIpcClient`, `IpcDiscovery`, `PrivacyRedactor`, `HashChainAuditTrail`, `JsonStateBackup`, `ClientSelfTest`) shared across PHP 8.2–8.6 apps and bots |
 
 ## Virtual Pooled GPU: Honest Boundaries
 

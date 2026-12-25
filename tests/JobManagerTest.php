@@ -104,12 +104,18 @@ final class JobManagerTest extends TestCase
 
         $logs = $reloaded->logs('job_life_1');
         self::assertStringContainsString('[REDACTED_IP]', $logs['lines'][0]['message']);
+    }
 
-        // Symlink refusal.
+    public function testSymlinkRefusal(): void
+    {
+        $dir = $this->makeTempDir();
         $realTarget = $dir . DIRECTORY_SEPARATOR . 'real.json';
         file_put_contents($realTarget, '{}');
         $linkFile = $dir . DIRECTORY_SEPARATOR . 'link-jobs.json';
-        symlink($realTarget, $linkFile);
+        if (!@symlink($realTarget, $linkFile)) {
+            self::markTestSkipped('Symlink creation is not permitted in this environment.');
+        }
+
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('symlink');
         new JobManager($linkFile);

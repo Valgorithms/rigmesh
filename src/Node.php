@@ -38,6 +38,7 @@ use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\Jobs\JobDispatcher;
 use Valgorithms\Rigmesh\Jobs\JobManager;
 use Valgorithms\Rigmesh\Peripherals\Driver\InputInjectorInterface;
 use Valgorithms\Rigmesh\Peripherals\FocusRouter;
@@ -163,6 +164,8 @@ final class Node
     private bool $checkpointSyncOpsRegistered = false;
     private ?JobManager $jobManager = null;
     private bool $jobOpsRegistered = false;
+    private ?JobDispatcher $jobDispatcher = null;
+    private bool $jobWorkloadsOpRegistered = false;
     /** @var (callable(array<string, mixed>): void)|null */
     private $auditLogger = null;
     /** @var (callable(string, string, string, array<string, mixed>): (bool|array<string, mixed>))|null */
@@ -221,6 +224,7 @@ final class Node
         ?AudioDriverInterface $audioDriver = null,
         ?AudioMixerEngine $audioMixer = null,
         ?AudioServer $audioServer = null,
+        ?JobDispatcher $jobDispatcher = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -286,6 +290,9 @@ final class Node
         $this->registerDefaultControlActions();
         if ($jobManager !== null) {
             $this->configureJobManager($jobManager);
+        }
+        if ($jobDispatcher !== null) {
+            $this->configureJobDispatcher($jobDispatcher);
         }
     }
 
@@ -1160,6 +1167,8 @@ final class Node
             'storage_pool_attached' => $this->storagePool !== null,
             'checkpoint_sync_attached' => $this->checkpointSync !== null,
             'jobs_attached' => $this->jobManager !== null,
+            'jobs_dispatcher_running' => $this->jobDispatcher?->isRunning() ?? false,
+            'registered_job_workloads' => $this->jobDispatcher?->registeredWorkloads() ?? [],
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
@@ -1424,6 +1433,36 @@ final class Node
         return $this->jobManager;
     }
 
+    public function jobDispatcher(): ?JobDispatcher
+    {
+        return $this->jobDispatcher;
+    }
+
+    /**
+     * Attach a JobDispatcher, ensure its JobManager is wired, and register `job.workloads`
+     * over local IPC and R3 network ops (scope: Observe).
+     */
+    public function configureJobDispatcher(JobDispatcher $dispatcher): void
+    {
+        $this->jobDispatcher = $dispatcher;
+        if ($this->jobManager !== $dispatcher->jobManager()) {
+            $this->configureJobManager($dispatcher->jobManager());
+        }
+        if ($this->jobWorkloadsOpRegistered) {
+            return;
+        }
+
+        $handler = fn (): Frame => new Frame([
+            'ok' => true,
+            'workloads' => $this->jobDispatcher?->registeredWorkloads() ?? [],
+            'running' => $this->jobDispatcher?->isRunning() ?? false,
+        ]);
+
+        $this->registerIpcOp('job.workloads', $handler);
+        $this->registerNetworkOp('job.workloads', CapabilityScope::Observe, $handler);
+        $this->jobWorkloadsOpRegistered = true;
+    }
+
     /**
      * Attach a JobManager and register opt-in local IPC and scoped R3 network ops:
      *   - job.submit (Compute)
@@ -1467,6 +1506,7 @@ final class Node
         $hbTimeout = isset($h['heartbeat_timeout_seconds']) && is_int($h['heartbeat_timeout_seconds']) ? $h['heartbeat_timeout_seconds'] : null;
         $initialLog = isset($h['initial_log']) && is_string($h['initial_log']) ? $h['initial_log'] : null;
         $prov = isset($h['provenance']) && is_string($h['provenance']) ? $h['provenance'] : null;
+        $targetPeer = isset($h['target_peer']) && is_string($h['target_peer']) && $h['target_peer'] !== '' ? $h['target_peer'] : null;
 
         $job = $this->jobManager->submit(
             workloadId: $workloadId,
@@ -1477,6 +1517,7 @@ final class Node
             submittedByPeer: $submittedByPeer,
             initialLog: $initialLog,
             provenance: $prov,
+            targetPeer: $targetPeer,
         );
 
         return new Frame(['ok' => true, 'job' => $job]);
@@ -2846,6 +2887,7 @@ final class Node
             return;
         }
         $this->stopped = true;
+        $this->jobDispatcher?->stop('node stopped');
         $this->policy->triggerEmergencyStop();
         $this->guestSessions->kickAllGuests($this->trustStore);
         $this->localAudioStreams = [];

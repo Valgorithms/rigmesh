@@ -58,3 +58,11 @@
 	path = components/rigmesh-audio
 	url = https://github.com/Valgorithms/rigmesh-audio.git
 	branch = master
+[submodule "components/rigmesh-jobs"]
+	path = components/rigmesh-jobs
+	url = https://github.com/Valgorithms/rigmesh-jobs.git
+	branch = master
+[submodule "components/rigmesh-client-php"]
+	path = components/rigmesh-client-php
+	url = https://github.com/Valgorithms/rigmesh-client-php.git
+	branch = master
