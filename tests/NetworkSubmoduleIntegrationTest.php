@@ -14,6 +14,8 @@ use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Network\Failover\PathCandidate;
+use Valgorithms\Rigmesh\Network\Vpn\InMemoryTunAdapter;
+use Valgorithms\Rigmesh\Network\Vpn\IpPacketInspector;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
@@ -71,9 +73,13 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
                 CapabilityScope::NetObserve,
                 CapabilityScope::NetTunnelLoopback,
                 CapabilityScope::NetLanForward,
+                CapabilityScope::NetVpnExit,
             ],
             allowedTunnelPorts: [$echoPort],
             allowedLanTargets: ["127.0.0.1:{$echoPort}"],
+            allowInternetProxy: true,
+            allowedProxyPorts: [80, 443],
+            allowVpnExit: true,
         );
 
         $hostGate = new AuthorizationGate(['owner-1'], [CapabilityScope::Observe, CapabilityScope::NetObserve]);
@@ -84,6 +90,7 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
             CapabilityScope::NetObserve,
             CapabilityScope::NetTunnelLoopback,
             CapabilityScope::NetLanForward,
+            CapabilityScope::NetVpnExit,
         ]);
         $clientNode->trustStore->trust($hostNode->identity->publicKey, 'host-pc', [
             CapabilityScope::NetObserve,
@@ -222,6 +229,62 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
 
         $stopProxyResp = $sendIpc($ipcAddr, $ipcToken, ['op' => 'net-proxy-stop', 'tunnel_id' => $proxyId]);
         self::assertTrue((bool) ($stopProxyResp['closed'] ?? false));
+
+        // Phase 2: Register peripheral route preset via host IPC.
+        $periphResp = $sendIpc($hostIpcAddr, $hostIpcToken, [
+            'op' => 'net-peripheral-register',
+            'route_id' => 'desk-ipp',
+            'preset' => 'ipp_printer',
+            'target_host' => '192.168.1.50',
+        ]);
+        self::assertTrue((bool) ($periphResp['ok'] ?? false));
+        self::assertSame(631, $periphResp['route']['port']);
+
+        // Phase 2: End-to-end L3 VPN exit tunnel with InMemoryTunAdapter + SSRF drop.
+        $hostTun = new InMemoryTunAdapter();
+        $hostTun->open('rigmesh-host0', 1420);
+        $hostNode->attachVpnTunAdapter($hostTun);
+
+        $cliTun = new InMemoryTunAdapter();
+        $cliTun->open('rigmesh-cli0', 1420);
+        $clientNode->attachClientVpnTunAdapter($cliTun);
+
+        $makeV4Tcp = static function (string $src, string $dst, int $sp, int $dp, string $payload): string {
+            $len = 40 + strlen($payload);
+
+            return pack('CCnnnCCn', 0x45, 0, $len, 1, 0, 64, IpPacketInspector::PROTO_TCP, 0)
+                . inet_pton($src)
+                . inet_pton($dst)
+                . pack('nnNNCCnnn', $sp, $dp, 1, 0, 0x50, 0x02, 65535, 0, 0)
+                . $payload;
+        };
+
+        $ssrfPkt = $makeV4Tcp('10.8.0.2', '169.254.169.254', 52000, 80, 'blocked');
+        $pubPkt = $makeV4Tcp('10.8.0.2', '93.184.216.34', 52001, 443, 'vpn-ok');
+
+        $vpnStarted = null;
+        $vpnTimer = $loop->addTimer(5.0, static fn () => $loop->stop());
+        $clientNode->networkShareClient()->startVpnTunnel($cliTun, $hostNode->identity->peerId, TrafficProfile::PublicWifi)->then(
+            static function ($desc) use (&$vpnStarted, $cliTun, $hostTun, $ssrfPkt, $pubPkt, $loop): void {
+                $vpnStarted = $desc;
+                $cliTun->injectOutboundPacket($ssrfPkt);
+                $cliTun->injectOutboundPacket($pubPkt);
+                $loop->addTimer(0.15, static function () use ($hostTun, $loop): void {
+                    foreach ($hostTun->drainWrittenPackets() as $p) {
+                        $hostTun->injectOutboundPacket($p);
+                    }
+                    $loop->addTimer(0.15, static fn () => $loop->stop());
+                });
+            },
+            static fn () => $loop->stop(),
+        );
+        $loop->run();
+        $loop->cancelTimer($vpnTimer);
+
+        self::assertNotNull($vpnStarted);
+        self::assertSame(NetworkRouteKind::VpnExit, $vpnStarted->kind);
+        self::assertSame([$pubPkt], $cliTun->drainWrittenPackets());
+        self::assertSame(1, $hostNode->networkShareServer()?->status()['vpn_dropped_packets']);
 
         // Legacy TunnelServer also accepts CapabilityScope::NetTunnelLoopback without CapabilityScope::Control!
         $legacyTunnelAddr = $hostNode->startTunnelServer([$echoPort]);

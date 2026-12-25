@@ -24,6 +24,8 @@ use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 
 /**
+ * @deprecated Use Valgorithms\Rigmesh\Network\NetworkServer from components/rigmesh-network.
+ *
  * Authenticated, encrypted TCP stream tunnel server.
  *
  * Accepts mutual X25519+Ed25519 handshakes from paired peers, verifies CapabilityScope::Control

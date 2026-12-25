@@ -44,6 +44,7 @@ use Valgorithms\Rigmesh\Jobs\JobDispatcher;
 use Valgorithms\Rigmesh\Jobs\JobManager;
 use Valgorithms\Rigmesh\Network\NetworkClient;
 use Valgorithms\Rigmesh\Network\NetworkServer;
+use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
 use Valgorithms\Rigmesh\Peripherals\Driver\InputInjectorInterface;
 use Valgorithms\Rigmesh\Peripherals\FocusRouter;
 use Valgorithms\Rigmesh\Peripherals\Model\HidEvent;
@@ -133,7 +134,8 @@ final class Node
         'audio-auto-bind',
         'voice_router_roster', 'voice_router_grant', 'voice_router_revoke', 'voice_router_status',
         'net-status', 'net-routes', 'net-tunnel-open', 'net-tunnel-close',
-        'net-proxy-start', 'net-proxy-stop', 'net-panic-close',
+        'net-proxy-start', 'net-proxy-stop', 'net-vpn-start', 'net-vpn-stop',
+        'net-peripheral-register', 'net-panic-close',
         'capabilities', 'delegate', 'shutdown',
     ];
     public const array BUILTIN_NETWORK_OPS = ['capabilities', 'pool_status', 'ping', 'metrics', 'run'];
@@ -167,6 +169,7 @@ final class Node
     private ?TunnelServer $tunnelServer = null;
     private ?NetworkServer $netShareServer = null;
     private ?NetworkClient $netShareClient = null;
+    private ?TunAdapterInterface $clientVpnTunAdapter = null;
     /** @var array<string, callable(Frame): (Frame|PromiseInterface<Frame>)> */
     private array $ipcOps = [];
     /** @var array<string, array{scope: CapabilityScope|callable, handler: callable(Frame, string): (Frame|PromiseInterface<Frame>)}> */
@@ -930,7 +933,8 @@ final class Node
                     $send($codec->encode($this->handleLocalVoiceRouterIpc($op, $req)));
                 } elseif (in_array($op, [
                     'net-status', 'net-routes', 'net-tunnel-open', 'net-tunnel-close',
-                    'net-proxy-start', 'net-proxy-stop', 'net-panic-close',
+                    'net-proxy-start', 'net-proxy-stop', 'net-vpn-start', 'net-vpn-stop',
+                    'net-peripheral-register', 'net-panic-close',
                 ], true)) {
                     $send($codec->encode($this->handleLocalNetworkShareIpc($op, $req)));
                 } elseif ($op === 'capabilities') {
@@ -1152,6 +1156,39 @@ final class Node
         );
     }
 
+    public function attachVpnTunAdapter(TunAdapterInterface $adapter): void
+    {
+        if ($this->netShareServer === null) {
+            throw new RuntimeException('Start network share server before attaching a VPN TUN adapter.');
+        }
+        $this->netShareServer->attachTunAdapter($adapter);
+    }
+
+    public function attachClientVpnTunAdapter(TunAdapterInterface $adapter): void
+    {
+        $this->clientVpnTunAdapter = $adapter;
+    }
+
+    public function registerPeripheralRoute(
+        string $routeId,
+        string $presetName,
+        string $targetHost = '127.0.0.1',
+        ?int $portOverride = null,
+        ?string $displayName = null,
+    ): \Valgorithms\Rigmesh\Protocol\Dto\NetworkRouteDescriptor {
+        if ($this->netShareServer === null) {
+            throw new RuntimeException('Start network share server before registering peripheral routes.');
+        }
+
+        return $this->netShareServer->registerPeripheralRoute(
+            $routeId,
+            $presetName,
+            $targetHost,
+            $portOverride,
+            $displayName,
+        );
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -1208,10 +1245,63 @@ final class Node
 
                     return new Frame(['ok' => true, 'tunnel' => $desc->toArray()]);
                 })(),
-                'net-tunnel-close', 'net-proxy-stop' => new Frame([
+                'net-tunnel-close', 'net-proxy-stop', 'net-vpn-stop' => new Frame([
                     'ok' => true,
                     'closed' => $this->networkShareClient()->closeListener((string) ($req->header['tunnel_id'] ?? '')),
                 ]),
+                'net-vpn-start' => (function () use ($req): Frame {
+                    if ($this->clientVpnTunAdapter === null) {
+                        return new Frame(['error' => 'No client VPN TUN adapter attached.']);
+                    }
+                    $rawProfile = (string) ($req->header['profile'] ?? 'auto');
+                    $profile = TrafficProfile::tryFrom($rawProfile);
+                    if ($profile === null) {
+                        return new Frame(['error' => "Invalid profile: {$rawProfile}"]);
+                    }
+                    $pinned = isset($req->header['peer_id']) && trim((string) $req->header['peer_id']) !== ''
+                        ? trim((string) $req->header['peer_id'])
+                        : null;
+                    $desc = null;
+                    $err = null;
+                    $this->networkShareClient()->startVpnTunnel($this->clientVpnTunAdapter, $pinned, $profile)->then(
+                        static function ($d) use (&$desc): void {
+                            $desc = $d;
+                        },
+                        static function (Throwable $e) use (&$err): void {
+                            $err = $e;
+                        },
+                    );
+                    if ($err !== null) {
+                        return new Frame(['error' => PrivacySanitizer::sanitizeString($err->getMessage())]);
+                    }
+                    if ($desc === null) {
+                        return new Frame(['ok' => true, 'pending' => true]);
+                    }
+
+                    return new Frame(['ok' => true, 'tunnel' => $desc->toArray()]);
+                })(),
+                'net-peripheral-register' => (function () use ($req): Frame {
+                    if ($this->netShareServer === null) {
+                        return new Frame(['error' => 'No network share server configured.']);
+                    }
+                    $routeId = trim((string) ($req->header['route_id'] ?? ''));
+                    $preset = trim((string) ($req->header['preset'] ?? ''));
+                    if ($routeId === '' || $preset === '') {
+                        return new Frame(['error' => 'route_id and preset are required.']);
+                    }
+                    $targetHost = (string) ($req->header['target_host'] ?? '127.0.0.1');
+                    $portOverride = isset($req->header['port']) ? (int) $req->header['port'] : null;
+                    $displayName = isset($req->header['display_name']) ? (string) $req->header['display_name'] : null;
+                    $desc = $this->netShareServer->registerPeripheralRoute(
+                        $routeId,
+                        $preset,
+                        $targetHost,
+                        $portOverride,
+                        $displayName,
+                    );
+
+                    return new Frame(['ok' => true, 'route' => $desc->toArray()]);
+                })(),
                 'net-proxy-start' => (function () use ($req): Frame {
                     $rawProto = (string) ($req->header['protocol'] ?? 'socks5');
                     $proto = ProxyProtocol::tryFrom($rawProto);
@@ -3401,6 +3491,10 @@ final class Node
         if ($this->netShareClient !== null) {
             $this->netShareClient->closeAll();
             $this->netShareClient = null;
+        }
+        if ($this->clientVpnTunAdapter !== null) {
+            $this->clientVpnTunAdapter->close();
+            $this->clientVpnTunAdapter = null;
         }
         if ($this->vgpuBridgeServer !== null) {
             $this->vgpuBridgeServer->close();
