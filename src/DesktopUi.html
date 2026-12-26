@@ -2892,17 +2892,40 @@
         if (!peers.length) {
           list.innerHTML = `<div class="mono" style="margin-top:8px;">${esc(msg.error || 'No Rigmesh hosts discovered on LAN.')}</div>`;
         } else {
-          list.innerHTML = peers.map((p) => `
+          const pairedPeers = Array.isArray(desktopState?.peers) ? desktopState.peers : [];
+          const pairedIds = new Set(pairedPeers.filter((dp) => dp && !dp.revoked && dp.peer_id).map((dp) => dp.peer_id));
+          list.innerHTML = peers.map((p) => {
+            const isPaired = pairedIds.has(p.peer_id);
+            const open = Boolean(p.pairing_open);
+            const badges = [];
+            if (isPaired) badges.push('<span class="chip" style="border-color:#34d399;color:#6ee7b7">PAIRED</span>');
+            if (open) badges.push('<span class="chip" style="border-color:#34d399;color:#6ee7b7">PAIRING OPEN</span>');
+            else if (!isPaired) badges.push('<span class="chip muted">closed</span>');
+            let controls = '';
+            if (isPaired && !open) {
+              controls = `<button class="primary small" data-disc-connect="${esc(p.peer_id)}">Connect</button>`;
+            } else if (isPaired && open) {
+              controls = `<button class="primary small" data-disc-connect="${esc(p.peer_id)}">Connect</button>
+              <input type="text" maxlength="7" placeholder="6-digit PIN" style="width:105px" data-disc-pin="${esc(p.peer_id)}" />
+              <button class="small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}">Pair</button>`;
+            } else if (open) {
+              controls = `<input type="text" maxlength="7" placeholder="6-digit PIN" style="width:105px" data-disc-pin="${esc(p.peer_id)}" />
+              <button class="primary small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}">Pair</button>`;
+            } else {
+              controls = `<input type="text" maxlength="7" placeholder="Pairing closed" style="width:105px" data-disc-pin="${esc(p.peer_id)}" disabled />
+              <button class="primary small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}" disabled>Pair</button>`;
+            }
+            return `
             <div class="disc-item">
               <div class="disc-info">
                 <strong>${esc(p.label)}</strong>
                 <span class="chip">${esc(p.os_env || 'unknown')}</span>
-                ${p.pairing_open ? '<span class="chip" style="border-color:#34d399;color:#6ee7b7">PAIRING OPEN</span>' : '<span class="chip muted">closed</span>'}
+                ${badges.join(' ')}
                 <div class="mono">${esc(p.host)} • ${(esc(p.peer_id)).slice(0, 14)}</div>
               </div>
-              <input type="text" maxlength="7" placeholder="6-digit PIN" style="width:105px" data-disc-pin="${esc(p.peer_id)}" />
-              <button class="primary small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}">Pair</button>
-            </div>`).join('');
+              ${controls}
+            </div>`;
+          }).join('');
         }
         if (pendingLanRefreshBeforeReconnect) {
           pendingLanRefreshBeforeReconnect = false;
@@ -3339,8 +3362,14 @@
     sendJson({ type: 'lan_discover' });
   });
   $('discoveredList').addEventListener('click', (ev) => {
+    const connectBtn = ev.target.closest('button[data-disc-connect]');
+    if (connectBtn) {
+      const pid = connectBtn.dataset.discConnect;
+      if (pid) connectToPeer(pid);
+      return;
+    }
     const btn = ev.target.closest('button[data-disc-pair]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const pid = btn.dataset.discPair;
     const pinInput = $('discoveredList').querySelector(`input[data-disc-pin="${CSS.escape(pid)}"]`);
     const pin = pinInput ? pinInput.value.trim() : '';
