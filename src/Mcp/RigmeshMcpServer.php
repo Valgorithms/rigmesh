@@ -349,17 +349,27 @@ final class RigmeshMcpServer
                     'provenance' => $localProfile->provenance->value,
                 ];
             },
-            'rigmesh_job_submit' => static function (array $args) use ($jobs): array {
+            'rigmesh_job_submit' => static function (array $args) use ($node, $jobs): array {
                 if ($jobs === null) {
                     throw new RuntimeException('Job manager is not configured.');
                 }
-                $job = $jobs->submit(
-                    workloadId: (string) $args['workload_id'],
-                    params: is_array($args['params'] ?? null) ? $args['params'] : [],
-                    jobId: isset($args['job_id']) ? (string) $args['job_id'] : null,
-                    timeoutSeconds: isset($args['timeout_seconds']) ? (int) $args['timeout_seconds'] : null,
-                    submittedByPeer: 'mcp-stdio',
-                );
+                if ($node->jobManager() === $jobs) {
+                    $job = $node->submitJob(
+                        workloadId: (string) $args['workload_id'],
+                        params: is_array($args['params'] ?? null) ? $args['params'] : [],
+                        jobId: isset($args['job_id']) ? (string) $args['job_id'] : null,
+                        timeoutSeconds: isset($args['timeout_seconds']) ? (int) $args['timeout_seconds'] : null,
+                        submittedByPeer: 'mcp-stdio',
+                    );
+                } else {
+                    $job = $jobs->submit(
+                        workloadId: (string) $args['workload_id'],
+                        params: is_array($args['params'] ?? null) ? $args['params'] : [],
+                        jobId: isset($args['job_id']) ? (string) $args['job_id'] : null,
+                        timeoutSeconds: isset($args['timeout_seconds']) ? (int) $args['timeout_seconds'] : null,
+                        submittedByPeer: 'mcp-stdio',
+                    );
+                }
 
                 return ['ok' => true, 'job' => $job];
             },

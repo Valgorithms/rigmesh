@@ -277,13 +277,490 @@ $cmdArgs = array_slice($filteredArgv, 1);
 
 $root = dirname(__DIR__);
 
+/**
+ * @param array<string, mixed> $params
+ * @return array<string, mixed>
+ */
+function runSingleRunnerJob(
+    \Valgorithms\Rigmesh\Jobs\JobRunnerInterface $runner,
+    string $workloadId,
+    array $params,
+    ?\React\EventLoop\LoopInterface $loop = null,
+): array {
+    $jobs = new JobManager();
+    $job = $jobs->submit(
+        workloadId: $workloadId,
+        params: $params,
+        jobId: 'cli_job_1',
+        submittedByPeer: 'local-ipc',
+    );
+    $jobs->start('cli_job_1', 'local');
+    $ctx = new \Valgorithms\Rigmesh\Jobs\JobExecutionContext(
+        jobId: 'cli_job_1',
+        workloadId: $workloadId,
+        params: $params,
+        timeoutSeconds: (int) ($job['timeout_seconds'] ?? JobManager::DEFAULT_TIMEOUT_SECONDS),
+        heartbeatTimeoutSeconds: 0,
+        submittedByPeer: 'local-ipc',
+        jobs: $jobs,
+    );
+
+    $activeLoop = $loop ?? new \React\EventLoop\StreamSelectLoop();
+    $settled = false;
+    $result = null;
+    $error = null;
+    $runner->execute($ctx)->then(
+        static function (mixed $res) use (&$settled, &$result, $activeLoop): void {
+            $settled = true;
+            $result = is_array($res) ? $res : ['result' => $res];
+            $activeLoop->stop();
+        },
+        static function (Throwable $e) use (&$settled, &$error, $activeLoop): void {
+            $settled = true;
+            $error = $e;
+            $activeLoop->stop();
+        },
+    );
+    if (!$settled) {
+        $activeLoop->run();
+    }
+    if ($error !== null) {
+        throw $error;
+    }
+
+    return $result ?? [];
+}
+
+/**
+ * @return array<mixed>
+ */
+function parseJsonArg(string $rawOrPath, string $label): array
+{
+    $raw = is_file($rawOrPath) ? (string) file_get_contents($rawOrPath) : $rawOrPath;
+    try {
+        $decoded = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+    } catch (JsonException $e) {
+        throw new InvalidArgumentException("Invalid {$label} JSON: " . $e->getMessage(), 0, $e);
+    }
+    if (!is_array($decoded)) {
+        throw new InvalidArgumentException("{$label} must decode to a JSON array or object.");
+    }
+
+    return $decoded;
+}
+
+/**
+ * @return list<string>
+ */
+function domainRunnerValueOptions(): array
+{
+    return [
+        'video-root',
+        'video-ffmpeg',
+        'video-ffprobe',
+        'ml-root',
+        'ml-manifest',
+        'build-workspace-root',
+        'build-cache-dir',
+        'build-toolchains',
+    ];
+}
+
+/**
+ * Build and validate optional domain runner configurations from CLI flags without mutating Node.
+ *
+ * @param array{flags: array<string, bool>, values: array<string, string>, multi: array<string, list<string>>, positionals: list<string>} $opts
+ * @return array{
+ *   video?: array{policy: \Valgorithms\Rigmesh\Video\Policy\VideoPolicy, ffmpeg: string, ffprobe: string},
+ *   ml?: array{models: \Valgorithms\Rigmesh\Ml\Model\ModelRegistry, policy: \Valgorithms\Rigmesh\Ml\Policy\MlPolicy},
+ *   build?: array{cache: \Valgorithms\Rigmesh\Build\Cache\BuildArtifactCache, policy: \Valgorithms\Rigmesh\Build\Policy\BuildPolicy}
+ * }
+ */
+function buildOptionalDomainRunnerConfigs(array $opts): array
+{
+    $configs = [];
+
+    if (isset($opts['flags']['enable-video'])) {
+        $videoRoot = trim((string) ($opts['values']['video-root'] ?? ''));
+        if ($videoRoot === '' || is_link($videoRoot) || !is_dir($videoRoot)) {
+            throw new RuntimeException('--enable-video requires --video-root pointing to an existing non-symlink directory.');
+        }
+        $configs['video'] = [
+            'policy' => new \Valgorithms\Rigmesh\Video\Policy\VideoPolicy(
+                allowedRootDir: $videoRoot,
+                allowRemoteProcessing: isset($opts['flags']['video-allow-remote']),
+                allowForensicAnalysis: isset($opts['flags']['video-allow-forensic']),
+            ),
+            'ffmpeg' => trim((string) ($opts['values']['video-ffmpeg'] ?? '')) ?: 'ffmpeg',
+            'ffprobe' => trim((string) ($opts['values']['video-ffprobe'] ?? '')) ?: 'ffprobe',
+        ];
+    }
+
+    if (isset($opts['flags']['enable-ml'])) {
+        $mlRoot = trim((string) ($opts['values']['ml-root'] ?? ''));
+        if ($mlRoot === '' || is_link($mlRoot) || !is_dir($mlRoot)) {
+            throw new RuntimeException('--enable-ml requires --ml-root pointing to an existing non-symlink directory.');
+        }
+        $models = new \Valgorithms\Rigmesh\Ml\Model\ModelRegistry();
+        $manifestPath = trim((string) ($opts['values']['ml-manifest'] ?? ''));
+        if ($manifestPath !== '') {
+            $models->loadManifest($manifestPath);
+        }
+        $configs['ml'] = [
+            'models' => $models,
+            'policy' => new \Valgorithms\Rigmesh\Ml\Policy\MlPolicy(
+                modelRootDir: $mlRoot,
+                allowRemoteInference: isset($opts['flags']['ml-allow-remote']),
+                allowUntrustedPickleFormats: isset($opts['flags']['ml-allow-unsafe-pickle']),
+            ),
+        ];
+    }
+
+    if (isset($opts['flags']['enable-build'])) {
+        $wsRoot = trim((string) ($opts['values']['build-workspace-root'] ?? ''));
+        $cacheDir = trim((string) ($opts['values']['build-cache-dir'] ?? ''));
+        if ($wsRoot === '' || is_link($wsRoot) || !is_dir($wsRoot)) {
+            throw new RuntimeException('--enable-build requires --build-workspace-root pointing to an existing non-symlink directory.');
+        }
+        if ($cacheDir === '' || is_link($cacheDir)) {
+            throw new RuntimeException('--enable-build requires --build-cache-dir pointing to a non-symlink directory path.');
+        }
+        $toolchains = isset($opts['values']['build-toolchains']) ? splitCsv($opts['values']['build-toolchains']) : [];
+        $configs['build'] = [
+            'cache' => new \Valgorithms\Rigmesh\Build\Cache\BuildArtifactCache($cacheDir),
+            'policy' => new \Valgorithms\Rigmesh\Build\Policy\BuildPolicy(
+                workspaceRootDir: $wsRoot,
+                cacheRootDir: $cacheDir,
+                allowRemoteBuild: isset($opts['flags']['build-allow-remote']),
+                allowedToolchains: $toolchains,
+            ),
+        ];
+    }
+
+    return $configs;
+}
+
+/**
+ * @param array{
+ *   video?: array{policy: \Valgorithms\Rigmesh\Video\Policy\VideoPolicy, ffmpeg: string, ffprobe: string},
+ *   ml?: array{models: \Valgorithms\Rigmesh\Ml\Model\ModelRegistry, policy: \Valgorithms\Rigmesh\Ml\Policy\MlPolicy},
+ *   build?: array{cache: \Valgorithms\Rigmesh\Build\Cache\BuildArtifactCache, policy: \Valgorithms\Rigmesh\Build\Policy\BuildPolicy}
+ * } $configs
+ */
+function applyDomainRunnerConfigs(Node $node, array $configs): void
+{
+    if (isset($configs['video'])) {
+        $v = $configs['video'];
+        $node->configureVideoRunner($v['policy'], $v['ffmpeg'], $v['ffprobe']);
+    }
+    if (isset($configs['ml'])) {
+        $m = $configs['ml'];
+        $node->configureMlRunner($m['models'], $m['policy']);
+    }
+    if (isset($configs['build'])) {
+        $b = $configs['build'];
+        $node->configureBuildRunner($b['cache'], $b['policy']);
+    }
+}
+
+/**
+ * @param array{flags: array<string, bool>, values: array<string, string>, multi: array<string, list<string>>, positionals: list<string>} $opts
+ */
+function configureOptionalDomainRunners(Node $node, array $opts): void
+{
+    applyDomainRunnerConfigs($node, buildOptionalDomainRunnerConfigs($opts));
+}
+
+if ($cmd === 'video') {
+    $action = $cmdArgs[0] ?? '';
+    $actionArgs = array_slice($cmdArgs, 1);
+    $opts = parseCliArgs($actionArgs, ['input', 'root', 'ffmpeg', 'ffprobe', 'duration', 'chunk-seconds', 'keyframes', 'peers', 'analyzer', 'mode', 'row-rate-hz']);
+    if ($action === '' || $action === '--help' || $action === '-h' || isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh video <codecs|probe|chunk-plan|analyze> [options]\n");
+        fwrite(STDOUT, "  codecs     [--ffmpeg <bin>]\n");
+        fwrite(STDOUT, "  probe      --input <path> [--root <dir>] [--ffprobe <bin>]\n");
+        fwrite(STDOUT, "  chunk-plan --duration <sec> [--chunk-seconds <sec>] [--keyframes <csv>] [--peers <csv>]\n");
+        fwrite(STDOUT, "  analyze    --analyzer <scene_cut|frame_quality|optical_vibration> --input <path> [--root <dir>] [--allow-forensic] [--mode <rolling_shutter|ois_motion>] [--row-rate-hz <hz>] [--ffmpeg <bin>]\n");
+        exit(0);
+    }
+
+    try {
+        $ffmpegBin = trim((string) ($opts['values']['ffmpeg'] ?? '')) ?: 'ffmpeg';
+        $ffprobeBin = trim((string) ($opts['values']['ffprobe'] ?? '')) ?: 'ffprobe';
+        $rootDir = isset($opts['values']['root']) && trim($opts['values']['root']) !== '' ? trim($opts['values']['root']) : null;
+        $allowForensic = isset($opts['flags']['allow-forensic']);
+        $policy = new \Valgorithms\Rigmesh\Video\Policy\VideoPolicy(
+            allowedRootDir: $rootDir,
+            allowForensicAnalysis: $allowForensic,
+        );
+        $osEnv = HostOsDetector::detect();
+        $runner = new \Valgorithms\Rigmesh\Video\Job\VideoJobRunner($ffmpegBin, $ffprobeBin, $policy, null, $osEnv);
+
+        $output = match ($action) {
+            'codecs' => runSingleRunnerJob($runner, 'video.codecs', []),
+            'probe' => (static function () use ($runner, $opts): array {
+                $input = trim((string) ($opts['values']['input'] ?? ''));
+                if ($input === '') {
+                    throw new InvalidArgumentException('video probe requires --input <path>.');
+                }
+
+                return runSingleRunnerJob($runner, 'video.probe', ['input_path' => $input]);
+            })(),
+            'chunk-plan' => (static function () use ($runner, $opts): array {
+                if (!isset($opts['values']['duration'])) {
+                    throw new InvalidArgumentException('video chunk-plan requires --duration <sec>.');
+                }
+                $params = [
+                    'total_duration_seconds' => (float) $opts['values']['duration'],
+                    'chunk_seconds' => (float) ($opts['values']['chunk-seconds'] ?? 10.0),
+                ];
+                if (isset($opts['values']['keyframes']) && trim($opts['values']['keyframes']) !== '') {
+                    $params['keyframe_timestamps'] = array_map('floatval', splitCsv($opts['values']['keyframes']));
+                }
+                if (isset($opts['values']['peers']) && trim($opts['values']['peers']) !== '') {
+                    $params['peer_ids'] = splitCsv($opts['values']['peers']);
+                }
+
+                return runSingleRunnerJob($runner, 'video.chunk_plan', $params);
+            })(),
+            'analyze' => (static function () use ($runner, $opts): array {
+                $analyzer = trim((string) ($opts['values']['analyzer'] ?? ''));
+                $input = trim((string) ($opts['values']['input'] ?? ''));
+                if ($analyzer === '' || $input === '') {
+                    throw new InvalidArgumentException('video analyze requires --analyzer <id> and --input <path>.');
+                }
+                $options = [];
+                if (isset($opts['values']['mode']) && trim($opts['values']['mode']) !== '') {
+                    $options['mode'] = trim($opts['values']['mode']);
+                }
+                if (isset($opts['values']['row-rate-hz']) && trim($opts['values']['row-rate-hz']) !== '') {
+                    $options['row_rate_hz'] = (float) $opts['values']['row-rate-hz'];
+                }
+
+                return runSingleRunnerJob($runner, 'video.analyze', [
+                    'analyzer' => $analyzer,
+                    'input_path' => $input,
+                    'options' => $options,
+                ]);
+            })(),
+            default => throw new InvalidArgumentException("Unknown video action '{$action}'. Use --help for usage."),
+        };
+
+        echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(0);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'video error: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+}
+
+if ($cmd === 'ml') {
+    $action = $cmdArgs[0] ?? '';
+    $actionArgs = array_slice($cmdArgs, 1);
+    $opts = parseCliArgs($actionArgs, ['manifest', 'model', 'root', 'inputs', 'runtime', 'device', 'iterations', 'worker-uri', 'worker-token']);
+    if ($action === '' || $action === '--help' || $action === '-h' || isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh ml <runtimes|models|verify|infer|benchmark> [options]\n");
+        fwrite(STDOUT, "  runtimes\n");
+        fwrite(STDOUT, "  models    --manifest <path>\n");
+        fwrite(STDOUT, "  verify    --manifest <path> --model <id> [--root <dir>] [--allow-unsafe-pickle]\n");
+        fwrite(STDOUT, "  infer     --manifest <path> --model <id> --inputs <json-or-file> [--root <dir>] [--runtime <rt>] [--device <dev>] [--worker-uri <uri> --worker-token <tok>] [--allow-unsafe-pickle]\n");
+        fwrite(STDOUT, "  benchmark --manifest <path> --model <id> --inputs <json-or-file> [--root <dir>] [--iterations <n>] [--worker-uri <uri> --worker-token <tok>] [--allow-unsafe-pickle]\n");
+        exit(0);
+    }
+
+    try {
+        $rootDir = isset($opts['values']['root']) && trim($opts['values']['root']) !== '' ? trim($opts['values']['root']) : null;
+        $allowPickle = isset($opts['flags']['allow-unsafe-pickle']);
+        $policy = new \Valgorithms\Rigmesh\Ml\Policy\MlPolicy(
+            modelRootDir: $rootDir,
+            allowUntrustedPickleFormats: $allowPickle,
+        );
+        $models = new \Valgorithms\Rigmesh\Ml\Model\ModelRegistry();
+        $manifestPath = trim((string) ($opts['values']['manifest'] ?? ''));
+        if ($manifestPath !== '') {
+            $models->loadManifest($manifestPath);
+        }
+
+        $backend = null;
+        $workerUri = trim((string) ($opts['values']['worker-uri'] ?? ''));
+        $workerToken = trim((string) ($opts['values']['worker-token'] ?? ''));
+        $cliLoop = new \React\EventLoop\StreamSelectLoop();
+        if ($workerUri !== '' || $workerToken !== '') {
+            if ($workerUri === '' || $workerToken === '') {
+                throw new InvalidArgumentException('Both --worker-uri and --worker-token are required together.');
+            }
+            $backend = new \Valgorithms\Rigmesh\Ml\Runtime\LoopbackMlWorkerClient($workerUri, $workerToken, 15.0, $policy->maxTensorBytes, $cliLoop);
+        }
+        $runner = new \Valgorithms\Rigmesh\Ml\Job\MlJobRunner($models, $policy, $backend);
+
+        $output = match ($action) {
+            'runtimes' => runSingleRunnerJob($runner, 'ml.runtimes', [], $cliLoop),
+            'models' => (static function () use ($runner, $manifestPath): array {
+                if ($manifestPath === '') {
+                    throw new InvalidArgumentException('ml models requires --manifest <path>.');
+                }
+
+                return runSingleRunnerJob($runner, 'ml.models.list', []);
+            })(),
+            'verify' => (static function () use ($runner, $manifestPath, $opts): array {
+                $modelId = trim((string) ($opts['values']['model'] ?? ''));
+                if ($manifestPath === '' || $modelId === '') {
+                    throw new InvalidArgumentException('ml verify requires --manifest <path> and --model <id>.');
+                }
+
+                return runSingleRunnerJob($runner, 'ml.model.verify', ['model_id' => $modelId]);
+            })(),
+            'infer' => (static function () use ($runner, $manifestPath, $opts, $cliLoop, $backend): array {
+                $modelId = trim((string) ($opts['values']['model'] ?? ''));
+                $inputsRaw = trim((string) ($opts['values']['inputs'] ?? ''));
+                if ($manifestPath === '' || $modelId === '' || $inputsRaw === '') {
+                    throw new InvalidArgumentException('ml infer requires --manifest <path>, --model <id>, and --inputs <json-or-file>.');
+                }
+                $runtime = trim((string) ($opts['values']['runtime'] ?? ''));
+                if ($runtime !== '' && $runtime !== 'php_cpu' && $backend === null) {
+                    throw new InvalidArgumentException("Runtime '{$runtime}' requires --worker-uri and --worker-token.");
+                }
+                $params = [
+                    'model_id' => $modelId,
+                    'inputs' => parseJsonArg($inputsRaw, 'inputs'),
+                ];
+                if ($runtime !== '') {
+                    $params['preferred_runtime'] = $runtime;
+                }
+                $device = trim((string) ($opts['values']['device'] ?? ''));
+                if ($device !== '') {
+                    $params['preferred_device'] = $device;
+                }
+
+                return runSingleRunnerJob($runner, 'ml.infer', $params, $cliLoop);
+            })(),
+            'benchmark' => (static function () use ($runner, $manifestPath, $opts, $cliLoop): array {
+                $modelId = trim((string) ($opts['values']['model'] ?? ''));
+                $inputsRaw = trim((string) ($opts['values']['inputs'] ?? ''));
+                if ($manifestPath === '' || $modelId === '' || $inputsRaw === '') {
+                    throw new InvalidArgumentException('ml benchmark requires --manifest <path>, --model <id>, and --inputs <json-or-file>.');
+                }
+                $iterations = isset($opts['values']['iterations']) ? max(1, min(200, (int) $opts['values']['iterations'])) : 10;
+
+                return runSingleRunnerJob($runner, 'ml.benchmark', [
+                    'model_id' => $modelId,
+                    'inputs' => parseJsonArg($inputsRaw, 'inputs'),
+                    'iterations' => $iterations,
+                ], $cliLoop);
+            })(),
+            default => throw new InvalidArgumentException("Unknown ml action '{$action}'. Use --help for usage."),
+        };
+
+        echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(0);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'ml error: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+}
+
+if ($cmd === 'build') {
+    $action = $cmdArgs[0] ?? '';
+    $actionArgs = array_slice($cmdArgs, 1);
+    $opts = parseCliArgs($actionArgs, ['workspace', 'target', 'adapter', 'params', 'workspace-root', 'cache-dir', 'toolchains', 'key', 'max-entries']);
+    if ($action === '' || $action === '--help' || $action === '-h' || isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh build <key|run|cache-list|cache-verify|cache-prune> [options]\n");
+        fwrite(STDOUT, "  key          --workspace <dir> --target <name> [--adapter <generic|cmake|godot|byond>] [--params <json-or-file>] [--workspace-root <dir>] [--cache-dir <dir>] [--toolchains <csv>]\n");
+        fwrite(STDOUT, "  run          --workspace <dir> --target <name> --cache-dir <dir> [--adapter <generic|cmake|godot|byond>] [--params <json-or-file>] [--workspace-root <dir>] [--toolchains <csv>]\n");
+        fwrite(STDOUT, "  cache-list   --cache-dir <dir>\n");
+        fwrite(STDOUT, "  cache-verify --cache-dir <dir> --key <cache_key>\n");
+        fwrite(STDOUT, "  cache-prune  --cache-dir <dir> [--max-entries <n>]\n");
+        exit(0);
+    }
+
+    try {
+        $wsRoot = isset($opts['values']['workspace-root']) && trim($opts['values']['workspace-root']) !== '' ? trim($opts['values']['workspace-root']) : null;
+        $cacheDir = trim((string) ($opts['values']['cache-dir'] ?? ''));
+        $toolchains = isset($opts['values']['toolchains']) ? splitCsv($opts['values']['toolchains']) : [];
+        $policy = new \Valgorithms\Rigmesh\Build\Policy\BuildPolicy(
+            workspaceRootDir: $wsRoot,
+            cacheRootDir: $cacheDir !== '' ? $cacheDir : null,
+            allowedToolchains: $toolchains,
+        );
+        $effectiveCacheDir = $cacheDir !== '' ? $cacheDir : (sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-build-key-noop');
+        $cache = new \Valgorithms\Rigmesh\Build\Cache\BuildArtifactCache($effectiveCacheDir);
+        $builder = new \Valgorithms\Rigmesh\Build\Builder\HermeticBuilder($cache);
+        $runner = new \Valgorithms\Rigmesh\Build\Job\BuildJobRunner($builder, $cache, $policy);
+
+        $buildParams = static function () use ($opts): array {
+            $params = [];
+            if (isset($opts['values']['params']) && trim($opts['values']['params']) !== '') {
+                $params = parseJsonArg(trim($opts['values']['params']), 'params');
+            }
+            if (isset($opts['values']['workspace']) && trim($opts['values']['workspace']) !== '') {
+                $params['workspace_path'] = trim($opts['values']['workspace']);
+            }
+            if (isset($opts['values']['target']) && trim($opts['values']['target']) !== '') {
+                $params['target'] = trim($opts['values']['target']);
+            }
+            if (isset($opts['values']['adapter']) && trim($opts['values']['adapter']) !== '') {
+                $params['adapter'] = trim($opts['values']['adapter']);
+            }
+            if (!isset($params['workspace_path']) || !isset($params['target'])) {
+                throw new InvalidArgumentException('build requires --workspace <dir> and --target <name> (or matching keys in --params).');
+            }
+
+            return $params;
+        };
+
+        $output = match ($action) {
+            'key' => runSingleRunnerJob($runner, 'build.key', $buildParams()),
+            'run' => (static function () use ($runner, $cacheDir, $buildParams): array {
+                if ($cacheDir === '') {
+                    throw new InvalidArgumentException('build run requires --cache-dir <dir>.');
+                }
+
+                return runSingleRunnerJob($runner, 'build.run', $buildParams());
+            })(),
+            'cache-list' => (static function () use ($runner, $cacheDir): array {
+                if ($cacheDir === '') {
+                    throw new InvalidArgumentException('build cache-list requires --cache-dir <dir>.');
+                }
+
+                return runSingleRunnerJob($runner, 'build.cache.list', []);
+            })(),
+            'cache-verify' => (static function () use ($runner, $cacheDir, $opts): array {
+                $key = trim((string) ($opts['values']['key'] ?? ''));
+                if ($cacheDir === '' || $key === '') {
+                    throw new InvalidArgumentException('build cache-verify requires --cache-dir <dir> and --key <cache_key>.');
+                }
+
+                return runSingleRunnerJob($runner, 'build.cache.verify', ['cache_key' => $key]);
+            })(),
+            'cache-prune' => (static function () use ($runner, $cacheDir, $opts): array {
+                if ($cacheDir === '') {
+                    throw new InvalidArgumentException('build cache-prune requires --cache-dir <dir>.');
+                }
+                $maxEntries = isset($opts['values']['max-entries']) ? (int) $opts['values']['max-entries'] : 10;
+
+                return runSingleRunnerJob($runner, 'build.cache.prune', ['max_entries' => $maxEntries]);
+            })(),
+            default => throw new InvalidArgumentException("Unknown build action '{$action}'. Use --help for usage."),
+        };
+
+        echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(0);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'build error: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+}
+
 if ($cmd === 'mcp') {
-    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file']);
+    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file', ...domainRunnerValueOptions()]);
     if (isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
         $toolNames = implode(', ', array_keys(\Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::TOOL_DEFINITIONS));
-        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] mcp [--jobs-file <path>] [--audit-file <path>]\n");
+        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] mcp [--jobs-file <path>] [--audit-file <path>] [runner options]\n");
         fwrite(STDOUT, "Runs the line-delimited JSON-RPC 2.0 Rigmesh MCP server over stdio.\n");
         fwrite(STDOUT, "Allowlisted tools: {$toolNames}\n");
+        fwrite(STDOUT, "Opt-in runner flags: --enable-video --video-root <dir> [--video-allow-forensic] [--video-allow-remote]\n");
+        fwrite(STDOUT, "                     --enable-ml --ml-root <dir> [--ml-manifest <path>] [--ml-allow-remote] [--ml-allow-unsafe-pickle]\n");
+        fwrite(STDOUT, "                     --enable-build --build-workspace-root <dir> --build-cache-dir <dir> [--build-allow-remote] [--build-toolchains <csv>]\n");
         exit(0);
     }
 
@@ -311,6 +788,12 @@ if ($cmd === 'mcp') {
         metricsDiskPath: $stateDirOverride ?? $root,
         jobManager: $jobManager,
     );
+    try {
+        configureOptionalDomainRunners($mcpNode, $opts);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Invalid MCP runner configuration: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
     $mcpServer = \Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::fromNode(
         node: $mcpNode,
         jobManager: $jobManager,
@@ -339,6 +822,17 @@ foreach ([
     'rigmesh-peripherals',
     'rigmesh-stream',
     'rigmesh-network',
+    'rigmesh-audio',
+    'rigmesh-jobs',
+    'rigmesh-client',
+    'rigmesh-capture',
+    'rigmesh-byond',
+    'rigmesh-video',
+    'rigmesh-ml',
+    'rigmesh-build',
+    'rigmesh-mcp',
+    'rigmesh-web',
+    'rigmesh-stream-avatar',
 ] as $component) {
     $componentVersions["Valgorithms/{$component}"] = detectRepoVersion($root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . $component, '0.1.0');
 }
@@ -737,6 +1231,7 @@ if ($cmd === 'serve') {
         'jobs-file',
         'jobs-config',
         'jobs-concurrency',
+        ...domainRunnerValueOptions(),
     ], ['worker']);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
@@ -768,6 +1263,14 @@ if ($cmd === 'serve') {
         : null;
     $jobsConcurrency = max(1, min(32, (int) ($opts['values']['jobs-concurrency'] ?? 2)));
     $workerSpecs = $opts['multi']['worker'] ?? [];
+
+    // Validate opt-in domain runner flags before starting native audio/HID/stream helpers.
+    try {
+        $domainRunnerConfigs = buildOptionalDomainRunnerConfigs($opts);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Invalid runner configuration: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
 
     if ($verifyEncoders) {
         $bench = (new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv))->probeAndBenchmarkEncoders(executeRealBench: true);
@@ -889,14 +1392,14 @@ if ($cmd === 'serve') {
             exit(1);
         }
     }
-    $remoteJobForwarder = new TcpRemoteJobForwarder(
+    $remoteJobForwarder = $serveNode->createPlacementAwareForwarder(new TcpRemoteJobForwarder(
         identity: $identity,
         trustStore: $trustStore,
         endpointProvider: static fn (): array => $state->loadPeerEndpoints(),
         loop: $loop,
         defaultPeerId: ($delegatePeerOpt !== null && $delegatePeerOpt !== '') ? $delegatePeerOpt : null,
         rpcTimeoutSeconds: max(2.0, $workerTimeout),
-    );
+    ));
     $jobDispatcher = new JobDispatcher(
         jobs: $jobManager,
         registry: $runnerRegistry,
@@ -906,6 +1409,7 @@ if ($cmd === 'serve') {
         maxConcurrency: $jobsConcurrency,
     );
     $serveNode->configureJobDispatcher($jobDispatcher);
+    applyDomainRunnerConfigs($serveNode, $domainRunnerConfigs);
     $jobDispatcher->start();
     /** @var LanPairingService|null $lanPairing */
     $lanPairing = null;
