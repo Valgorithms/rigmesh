@@ -518,7 +518,81 @@ final class DesktopAppBridge
             'key',
             'android_nav',
         ], true)) {
+            if ($type === 'connect') {
+                $target = (string) ($msg['target'] ?? '');
+                try {
+                    $resolved = $this->viewer->resolveTarget($target);
+                    $resolvedPeerId = is_string($resolved['peer_id']) && $resolved['peer_id'] !== '' ? $resolved['peer_id'] : null;
+                    if ($resolvedPeerId === null && $resolved['endpoint'] !== '') {
+                        foreach ($this->state->loadPeerEndpoints() as $pid => $ep) {
+                            if ($ep === $resolved['endpoint']) {
+                                $resolvedPeerId = $pid;
+                                break;
+                            }
+                        }
+                    }
+                    if ($resolvedPeerId !== null) {
+                        $this->state->saveDesktopPrefs(['last_connected_peer_id' => $resolvedPeerId]);
+                    }
+                } catch (Throwable) {
+                    // Let ViewerWebBridge emit the connection validation error.
+                }
+            }
             $this->viewer->handleControlMessage($msg);
+
+            return;
+        }
+
+        if ($type === 'save_prefs') {
+            $toSave = [];
+            if (array_key_exists('lan_discovery_mode', $msg)) {
+                $toSave['lan_discovery_mode'] = LanPairingService::normalizeDiscoveryMode((string) $msg['lan_discovery_mode']);
+            }
+            if (array_key_exists('auto_refresh_lan_endpoints', $msg)) {
+                $toSave['auto_refresh_lan_endpoints'] = (bool) $msg['auto_refresh_lan_endpoints'];
+            }
+            if (array_key_exists('auto_reconnect', $msg)) {
+                $toSave['auto_reconnect'] = (bool) $msg['auto_reconnect'];
+            }
+            if (array_key_exists('auto_reconnect_peer_id', $msg)) {
+                $toSave['auto_reconnect_peer_id'] = substr(trim((string) $msg['auto_reconnect_peer_id']), 0, 64);
+            }
+            if (array_key_exists('unattended_control', $msg)) {
+                $toSave['unattended_control'] = (bool) $msg['unattended_control'];
+            }
+            if (array_key_exists('last_connected_peer_id', $msg)) {
+                $toSave['last_connected_peer_id'] = substr(trim((string) $msg['last_connected_peer_id']), 0, 64);
+            }
+
+            if ($toSave !== []) {
+                $this->state->saveDesktopPrefs($toSave);
+            }
+            if (array_key_exists('lan_discovery_mode', $toSave)) {
+                $this->invokeSync('set_discovery_mode', [$toSave['lan_discovery_mode']], ['ok' => true]);
+                $this->pushLog('info', 'LAN discovery policy set to ' . $toSave['lan_discovery_mode'] . '.');
+            }
+            if (($toSave['unattended_control'] ?? false) === true) {
+                $result = $this->invokeSync('toggle_live_hid', [true], ['ok' => false, 'error' => 'Not supported in this mode.']);
+                if (($result['ok'] ?? false) === true) {
+                    $effectiveLive = (bool) ($result['live'] ?? false);
+                    $this->state->saveDesktopPrefs([
+                        'live_hid' => $effectiveLive,
+                        'unattended_control' => $effectiveLive,
+                    ]);
+                    $this->pushLog('info', $effectiveLive
+                        ? 'Unattended remote control enabled (Live OS input active; Emergency Stop still overrides).'
+                        : 'Unattended remote control unavailable because Live OS input did not activate.');
+                } else {
+                    $this->state->saveDesktopPrefs(['unattended_control' => false]);
+                    $this->pushLog('warn', 'Could not enable unattended remote control: ' . (string) ($result['error'] ?? 'unknown error'));
+                }
+            }
+            $this->sendWsJson($conn, [
+                'type' => 'prefs_saved',
+                'ok' => true,
+                'prefs' => $this->state->loadDesktopPrefs(),
+            ]);
+            $this->broadcastDesktopStatus();
 
             return;
         }
@@ -587,7 +661,11 @@ final class DesktopAppBridge
             $result = $this->invokeSync('toggle_live_hid', [$live], ['ok' => false, 'error' => 'Not supported in this mode.']);
             if (($result['ok'] ?? false) === true) {
                 $effectiveLive = (bool) ($result['live'] ?? false);
-                $this->state->saveDesktopPrefs(['live_hid' => $effectiveLive]);
+                $prefUpdate = ['live_hid' => $effectiveLive];
+                if (!$effectiveLive) {
+                    $prefUpdate['unattended_control'] = false;
+                }
+                $this->state->saveDesktopPrefs($prefUpdate);
                 $this->pushLog('info', 'Host input mode set to ' . ($effectiveLive ? 'LIVE OS input' : 'Safe Dry-Run') . '.');
             } else {
                 $this->pushLog('warn', 'Failed to switch input mode: ' . (string) ($result['error'] ?? 'unknown error'));
@@ -630,6 +708,12 @@ final class DesktopAppBridge
 
         if ($type === 'lan_discover') {
             $res = $this->invokeSync('lan_discover', [], ['ok' => true, 'peers' => []]);
+            $updatedCount = (int) ($res['endpoints_updated'] ?? 0);
+            if ($updatedCount > 0) {
+                $this->pushLog('info', 'Refreshed ' . $updatedCount . ' paired endpoint(s) from LAN scan.');
+                $this->broadcastDesktopStatus();
+                $this->broadcastJson([...$this->viewer->statusPayload(), 'type' => 'viewer_status']);
+            }
             $this->sendWsJson($conn, [...$res, 'type' => 'discover_result']);
 
             return;
@@ -986,6 +1070,7 @@ final class DesktopAppBridge
             'ffmpeg_available' => false,
             'auto_update_interval_seconds' => 0,
             'pending_update' => null,
+            'lan_discovery_mode' => LanPairingService::DISCOVERY_MODE_ALL,
             'pairing' => [
                 'open' => false,
                 'formatted_pin' => null,

@@ -37,6 +37,10 @@ final class LanPairingService
     public const int CHALLENGE_TTL_SECONDS = 30;
     public const int MAX_PENDING_CHALLENGES = 16;
 
+    public const string DISCOVERY_MODE_OFF = 'off';
+    public const string DISCOVERY_MODE_PAIRED_ONLY = 'paired_only';
+    public const string DISCOVERY_MODE_ALL = 'all';
+
     /** @var list<string> */
     public const array DEFAULT_SCOPES = [
         'compute',
@@ -51,6 +55,7 @@ final class LanPairingService
     private int $windowExpiresAtUnix = 0;
     private int $attemptsLeft = 0;
     private bool $windowFromDisk = false;
+    private string $discoveryMode = self::DISCOVERY_MODE_ALL;
 
     /**
      * @var array<string, array{
@@ -562,6 +567,77 @@ final class LanPairingService
         };
     }
 
+    public static function normalizeDiscoveryMode(string $mode): string
+    {
+        return match (strtolower(trim($mode))) {
+            self::DISCOVERY_MODE_OFF => self::DISCOVERY_MODE_OFF,
+            self::DISCOVERY_MODE_PAIRED_ONLY => self::DISCOVERY_MODE_PAIRED_ONLY,
+            default => self::DISCOVERY_MODE_ALL,
+        };
+    }
+
+    public function setDiscoveryMode(string $mode): void
+    {
+        $this->discoveryMode = self::normalizeDiscoveryMode($mode);
+    }
+
+    public function discoveryMode(): string
+    {
+        return $this->discoveryMode;
+    }
+
+    /**
+     * Refresh saved TCP/UDP endpoints for already-trusted peers from LAN discovery results.
+     *
+     * @param list<array<string, mixed>> $discoveredPeers
+     * @return int Number of paired peer endpoints added or updated.
+     */
+    public static function refreshPairedEndpoints(
+        PersistentNodeState $state,
+        TrustStore $trustStore,
+        array $discoveredPeers,
+    ): int {
+        $existing = $state->loadPeerEndpoints();
+        $now = time();
+        $updated = 0;
+
+        foreach ($discoveredPeers as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $peerId = trim((string) ($entry['peer_id'] ?? ''));
+            $host = trim((string) ($entry['host'] ?? ''), '[] ');
+            $port = (int) ($entry['service_port'] ?? 0);
+            if ($peerId === '' || $host === '' || $port < 1 || $port > 65535) {
+                continue;
+            }
+
+            $trusted = $trustStore->get($peerId);
+            if ($trusted === null || $trusted->revoked || $trusted->isExpired($now)) {
+                continue;
+            }
+
+            if (isset($entry['public_key_b64']) && is_string($entry['public_key_b64']) && trim($entry['public_key_b64']) !== '') {
+                $pubBytes = self::decodeBase64Strict(trim($entry['public_key_b64']));
+                if ($pubBytes === null || !hash_equals($trusted->publicKey, $pubBytes)) {
+                    continue;
+                }
+            }
+
+            $rawEndpoint = str_contains($host, ':') ? "[{$host}]:{$port}" : "{$host}:{$port}";
+            $endpoint = PersistentNodeState::normalizeEndpoint($rawEndpoint);
+            if ($endpoint === '' || ($existing[$peerId] ?? '') === $endpoint) {
+                continue;
+            }
+
+            $state->savePeerEndpoint($peerId, $endpoint);
+            $existing[$peerId] = $endpoint;
+            $updated++;
+        }
+
+        return $updated;
+    }
+
     /**
      * @param array<string, mixed> $msg
      * @return array{packet: string, paired_peer: null, paired_endpoint: null}|null
@@ -575,6 +651,21 @@ final class LanPairingService
         }
 
         $open = $this->isPairingOpen($now);
+        if (!$open) {
+            if ($this->discoveryMode === self::DISCOVERY_MODE_OFF) {
+                return null;
+            }
+            if ($this->discoveryMode === self::DISCOVERY_MODE_PAIRED_ONLY) {
+                if ($probePeerId === '') {
+                    return null;
+                }
+                $trusted = $this->trustStore->get($probePeerId);
+                if ($trusted === null || $trusted->revoked || $trusted->isExpired($now)) {
+                    return null;
+                }
+            }
+        }
+
         $remaining = $open ? max(0, $this->windowExpiresAtUnix - $now) : 0;
         $announce = self::buildDiscoverAnnounce(
             $this->identity,
