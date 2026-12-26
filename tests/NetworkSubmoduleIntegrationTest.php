@@ -284,7 +284,9 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         self::assertNotNull($vpnStarted);
         self::assertSame(NetworkRouteKind::VpnExit, $vpnStarted->kind);
         self::assertSame([$pubPkt], $cliTun->drainWrittenPackets());
-        self::assertSame(1, $hostNode->networkShareServer()?->status()['vpn_dropped_packets']);
+        $netStatus = $hostNode->networkShareServer()?->status();
+        self::assertSame(1, $netStatus['vpn_dropped_packets'] ?? null);
+        self::assertSame(['ssrf_blocked:tcp:80' => 1], $netStatus['vpn_drop_breakdown'] ?? null);
 
         // Legacy TunnelServer also accepts CapabilityScope::NetTunnelLoopback without CapabilityScope::Control!
         $legacyTunnelAddr = $hostNode->startTunnelServer([$echoPort]);

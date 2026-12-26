@@ -3752,6 +3752,7 @@ if ($cmd === 'serve-network') {
                 'bytes_tx' => (int) ($st['bytes_tx'] ?? 0),
                 'bytes_rx' => (int) ($st['bytes_rx'] ?? 0),
                 'vpn_dropped_packets' => (int) ($st['vpn_dropped_packets'] ?? 0),
+                'vpn_drop_breakdown' => is_array($st['vpn_drop_breakdown'] ?? null) ? $st['vpn_drop_breakdown'] : [],
             ];
             if ($snap !== $lastSnap) {
                 $lastSnap = $snap;
