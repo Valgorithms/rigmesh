@@ -4445,6 +4445,608 @@ if ($cmd === 'serve-network') {
     exit(0);
 }
 
+if ($cmd === 'verify-fah') {
+    $opts = parseCliArgs($cmdArgs, ['ws-uri', 'steps', 'batch-depth', 'timeout', 'out']);
+    if (isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh verify-fah [options]\n");
+        fwrite(STDOUT, "Options:\n");
+        fwrite(STDOUT, "  --ws-uri=<uri>       Loopback fah-client-bastet WebSocket URI (default: ws://127.0.0.1:7396/api/websocket)\n");
+        fwrite(STDOUT, "  --steps=<n>          Steps for async vs sync queue benchmark (default: 16)\n");
+        fwrite(STDOUT, "  --batch-depth=<n>    Batch depth for async queue benchmark (default: 8)\n");
+        fwrite(STDOUT, "  --timeout=<sec>      Live WebSocket probe timeout in seconds (default: 1.0)\n");
+        fwrite(STDOUT, "  --probe-only         Only probe the loopback FAH WebSocket URI; skip offline E2E simulation\n");
+        fwrite(STDOUT, "  --out=<path>         Write sanitized JSON report to file\n");
+        exit(0);
+    }
+
+    $wsUri = trim((string) ($opts['values']['ws-uri'] ?? \Valgorithms\Rigmesh\Hardware\Fah\FahBastetClient::DEFAULT_URI));
+    $steps = max(2, min(256, (int) ($opts['values']['steps'] ?? 16)));
+    $batchDepth = max(2, min($steps, (int) ($opts['values']['batch-depth'] ?? 8)));
+    $timeout = max(0.1, min(30.0, (float) ($opts['values']['timeout'] ?? 1.0)));
+    $probeOnly = isset($opts['flags']['probe-only']);
+    $outFile = isset($opts['values']['out']) && trim($opts['values']['out']) !== ''
+        ? trim($opts['values']['out'])
+        : null;
+
+    try {
+        $validatedUri = \Valgorithms\Rigmesh\Hardware\Fah\FahBastetClient::validateAndNormalizeUri($wsUri);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Invalid --ws-uri: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+
+    $probeLoop = new \React\EventLoop\StreamSelectLoop();
+    $fahClient = new \Valgorithms\Rigmesh\Hardware\Fah\FahBastetClient(
+        uri: $validatedUri['normalized_uri'],
+        timeoutSeconds: $timeout,
+        loop: $probeLoop,
+        osEnv: $osEnv,
+    );
+
+    $fahProbe = [
+        'schema' => \Valgorithms\Rigmesh\Hardware\Fah\FahClientInterface::STATUS_SCHEMA,
+        'connected' => false,
+        'paused' => false,
+        'folding' => false,
+        'provenance' => Provenance::Untested->value,
+        'os_env' => $osEnv->value,
+    ];
+    $probeDone = false;
+    $probeTimer = $probeLoop->addTimer($timeout + 0.5, static function () use ($probeLoop, &$probeDone): void {
+        $probeDone = true;
+        $probeLoop->stop();
+    });
+    $fahClient->status()->then(
+        static function (array $status) use ($probeLoop, $probeTimer, &$fahProbe, &$probeDone): void {
+            $probeDone = true;
+            $probeLoop->cancelTimer($probeTimer);
+            $fahProbe = $status;
+            $probeLoop->stop();
+        },
+        static function (Throwable $e) use ($probeLoop, $probeTimer, &$fahProbe, &$probeDone): void {
+            $probeDone = true;
+            $probeLoop->cancelTimer($probeTimer);
+            $fahProbe['error'] = PrivacySanitizer::sanitizeString($e->getMessage());
+            $probeLoop->stop();
+        },
+    );
+    if (!$probeDone) {
+        $probeLoop->run();
+    }
+    $fahClient->close();
+
+    $liveFahConnected = (bool) ($fahProbe['connected'] ?? false);
+    $liveFahProvenance = $liveFahConnected ? Provenance::Measured->value : Provenance::Untested->value;
+
+    $offlineE2e = null;
+    $allOk = true;
+
+    if (!$probeOnly) {
+        $e2eLoop = new \React\EventLoop\StreamSelectLoop();
+        $awaitLoop = static function (\React\EventLoop\LoopInterface $l, \React\Promise\PromiseInterface $p, float $maxWait = 5.0): mixed {
+            $settled = false;
+            $val = null;
+            $err = null;
+            $timer = $l->addTimer($maxWait, static function () use ($l, &$settled, &$err): void {
+                if (!$settled) {
+                    $settled = true;
+                    $err = new RuntimeException('verify-fah async step timed out.');
+                    $l->stop();
+                }
+            });
+            $p->then(
+                static function (mixed $v) use ($l, $timer, &$settled, &$val): void {
+                    if (!$settled) {
+                        $settled = true;
+                        $val = $v;
+                        $l->cancelTimer($timer);
+                        $l->stop();
+                    }
+                },
+                static function (Throwable $e) use ($l, $timer, &$settled, &$err): void {
+                    if (!$settled) {
+                        $settled = true;
+                        $err = $e;
+                        $l->cancelTimer($timer);
+                        $l->stop();
+                    }
+                },
+            );
+            if (!$settled) {
+                $l->run();
+            }
+            if ($err !== null) {
+                throw $err;
+            }
+
+            return $val;
+        };
+
+        $rm01Request = static function (\React\EventLoop\LoopInterface $l, string $addr, Frame $req) use ($awaitLoop): Frame {
+            $codec = new \Valgorithms\Rigmesh\Protocol\Framing\FrameCodec();
+            $connector = new \React\Socket\Connector(['dns' => false, 'timeout' => 3.0], $l);
+            $deferred = new \React\Promise\Deferred();
+            $hostPort = (string) preg_replace('#^tcp://#i', '', $addr);
+
+            $connector->connect($hostPort)->then(
+                static function (\React\Socket\ConnectionInterface $conn) use ($codec, $req, $deferred): void {
+                    $buf = '';
+                    $done = false;
+                    $conn->on('data', static function (string $chunk) use ($conn, $codec, $deferred, &$buf, &$done): void {
+                        if ($done) {
+                            return;
+                        }
+                        $buf .= $chunk;
+                        $frames = $codec->drain($buf);
+                        if ($frames !== []) {
+                            $done = true;
+                            $conn->close();
+                            $deferred->resolve($frames[0]);
+                        }
+                    });
+                    $conn->on('error', static function (Throwable $e) use ($deferred, &$done): void {
+                        if (!$done) {
+                            $done = true;
+                            $deferred->reject($e);
+                        }
+                    });
+                    $conn->on('close', static function () use ($deferred, &$done): void {
+                        if (!$done) {
+                            $done = true;
+                            $deferred->reject(new RuntimeException('RM01 bridge closed before reply.'));
+                        }
+                    });
+                    $conn->write($codec->encode($req));
+                },
+                static function (Throwable $e) use ($deferred): void {
+                    $deferred->reject($e);
+                },
+            );
+
+            /** @var Frame */
+            return $awaitLoop($l, $deferred->promise(), 3.0);
+        };
+
+        $vgpuResult = ['passed' => false];
+        $benchResult = ['passed' => false];
+        $schedulerResult = ['passed' => false];
+        $tunnelResult = ['passed' => false];
+
+        $bridgeServer = null;
+        $mockFahServer = null;
+        $netServer = null;
+        $netClient = null;
+        $unauthClient = null;
+
+        try {
+            // 1. VirtualGpuPool + IcdBridgeServer compute batch round-trip.
+            $e2ePool = new VirtualGpuPool(
+                poolId: 'verify-fah-pool',
+                displayName: 'Rigmesh Verify FAH Pool',
+                members: [
+                    new PoolMember(
+                        backendKey: 'local:cpu.0',
+                        device: new DeviceInfo('cpu.0', DeviceKind::Cpu, 'Local CPU', 'php-cpu', 'host', PHP_VERSION, 2048 * 1024 * 1024, Provenance::Simulated, $osEnv),
+                        isLocal: true,
+                    ),
+                    new PoolMember(
+                        backendKey: 'remote:opencl.0',
+                        device: new DeviceInfo('opencl.0', DeviceKind::Dgpu, 'Remote OpenCL Compute', 'opencl', 'Rigmesh', '1.0', 8192 * 1024 * 1024, Provenance::Simulated, $osEnv),
+                        isLocal: false,
+                        peerId: 'helper-gpu-1',
+                        executor: static function (string $op, string $payload): string {
+                            if (str_starts_with($op, 'task:add100')) {
+                                $out = '';
+                                $len = strlen($payload);
+                                for ($i = 0; $i < $len; $i++) {
+                                    $out .= chr((ord($payload[$i]) + 100) & 0xFF);
+                                }
+
+                                return $out;
+                            }
+
+                            return $payload;
+                        },
+                    ),
+                ],
+                osEnv: $osEnv,
+                provenance: Provenance::Simulated,
+            );
+
+            $bridgeToken = bin2hex(random_bytes(16));
+            $bridgeServer = new \Valgorithms\Rigmesh\Vgpu\IcdBridgeServer($e2ePool, $bridgeToken, $e2eLoop);
+            $bridgeAddr = $bridgeServer->listen('127.0.0.1:0');
+            $e2ePool->switchBackendLive($e2ePool->openSession('verify-fah-openmm', false, 'sess-verify-1')->sessionId, 'remote:opencl.0', 'verify_fah_offload');
+
+            $inputBytes = "\x01\x02\x03\x04";
+            $batchReply = $rm01Request($e2eLoop, $bridgeAddr, new Frame([
+                'op' => 'submit_batch',
+                'token' => $bridgeToken,
+                'session_id' => 'sess-verify-1',
+                'queue_id' => 'opencl-q0',
+                'proxy_api' => 'opencl',
+                'commands' => [
+                    ['op' => 'allocate_buffer', 'handle_id' => 'buf0', 'size' => 4],
+                    ['op' => 'write_buffer', 'handle_id' => 'buf0', 'offset' => 0, 'payload_offset' => 0, 'payload_len' => 4],
+                    ['op' => 'ndrange_kernel', 'kernel_id' => 'add100', 'handle_id' => 'buf0'],
+                    ['op' => 'read_buffer', 'handle_id' => 'buf0', 'offset' => 0, 'size' => 4],
+                ],
+            ], $inputBytes));
+            $expectedBytes = chr(101) . chr(102) . chr(103) . chr(104);
+            $vgpuPassed = ($batchReply->header['ok'] ?? false) === true
+                && (int) ($batchReply->header['roundtrips'] ?? 0) === 1
+                && (int) ($batchReply->header['executed_count'] ?? 0) === 4
+                && $batchReply->payload === $expectedBytes;
+            $vgpuResult = [
+                'passed' => $vgpuPassed,
+                'roundtrips' => (int) ($batchReply->header['roundtrips'] ?? 0),
+                'executed_count' => (int) ($batchReply->header['executed_count'] ?? 0),
+                'provenance' => Provenance::Simulated->value,
+            ];
+
+            // 2. AsyncQueueBenchmark + ComputePlacementAdvisor (loopback IcdBridgeServer + negative local preference).
+            $advisor = new \Valgorithms\Rigmesh\Placement\ComputePlacementAdvisor();
+            $benchmark = new \Valgorithms\Rigmesh\Bench\AsyncQueueBenchmark($advisor);
+
+            $rm01PersistentBatch = static function (\React\EventLoop\LoopInterface $l, string $addr, array $requests) use ($awaitLoop): array {
+                if ($requests === []) {
+                    return [];
+                }
+                $codec = new \Valgorithms\Rigmesh\Protocol\Framing\FrameCodec();
+                $connector = new \React\Socket\Connector(['dns' => false, 'timeout' => 3.0], $l);
+                $deferred = new \React\Promise\Deferred();
+                $hostPort = (string) preg_replace('#^tcp://#i', '', $addr);
+
+                $connector->connect($hostPort)->then(
+                    static function (\React\Socket\ConnectionInterface $conn) use ($codec, $requests, $deferred): void {
+                        $buf = '';
+                        $done = false;
+                        $idx = 0;
+                        $results = [];
+                        $sentNs = hrtime(true);
+
+                        $conn->on('data', static function (string $chunk) use ($conn, $codec, $requests, $deferred, &$buf, &$done, &$idx, &$results, &$sentNs): void {
+                            if ($done) {
+                                return;
+                            }
+                            $buf .= $chunk;
+                            foreach ($codec->drain($buf) as $frame) {
+                                $rttMs = round((hrtime(true) - $sentNs) / 1_000_000.0, 4);
+                                $results[] = ['reply' => $frame, 'rtt_ms' => $rttMs];
+                                $idx++;
+                                if ($idx >= count($requests)) {
+                                    $done = true;
+                                    $conn->close();
+                                    $deferred->resolve($results);
+
+                                    return;
+                                }
+                                $sentNs = hrtime(true);
+                                $conn->write($codec->encode($requests[$idx]));
+                            }
+                        });
+                        $conn->on('error', static function (Throwable $e) use ($deferred, &$done): void {
+                            if (!$done) {
+                                $done = true;
+                                $deferred->reject($e);
+                            }
+                        });
+                        $conn->on('close', static function () use ($deferred, &$done): void {
+                            if (!$done) {
+                                $done = true;
+                                $deferred->reject(new RuntimeException('RM01 persistent bridge closed before completing batch.'));
+                            }
+                        });
+                        $sentNs = hrtime(true);
+                        $conn->write($codec->encode($requests[0]));
+                    },
+                    static function (Throwable $e) use ($deferred): void {
+                        $deferred->reject($e);
+                    },
+                );
+
+                /** @var list<array{reply: Frame, rtt_ms: float}> */
+                return $awaitLoop($l, $deferred->promise(), 5.0);
+            };
+
+            $benchReport = $benchmark->runComparison(
+                $osEnv,
+                $steps,
+                $batchDepth,
+                ['cable'],
+                static function (string $presetId, \Valgorithms\Rigmesh\Transport\SimProfile $profile, int $s, int $bd) use (
+                    $e2eLoop,
+                    $bridgeAddr,
+                    $bridgeToken,
+                    $rm01PersistentBatch,
+                ): array {
+                    $payloadChunk = str_repeat('A', 64);
+                    $requests = [
+                        new Frame([
+                            'op' => 'open_session',
+                            'token' => $bridgeToken,
+                            'session_id' => 'sess-bench-1',
+                            'application_id' => 'verify-fah-bench',
+                        ]),
+                        new Frame([
+                            'op' => 'allocate_resource',
+                            'token' => $bridgeToken,
+                            'session_id' => 'sess-bench-1',
+                            'handle_id' => 'bench_buf',
+                            'kind' => 'buffer',
+                            'bytes' => 64,
+                        ]),
+                    ];
+
+                    for ($i = 0; $i < $s; $i++) {
+                        $requests[] = new Frame([
+                            'op' => 'submit_batch',
+                            'token' => $bridgeToken,
+                            'session_id' => 'sess-bench-1',
+                            'proxy_api' => 'opencl',
+                            'commands' => [
+                                ['op' => 'write_buffer', 'handle_id' => 'bench_buf', 'offset' => 0, 'payload_offset' => 0, 'payload_len' => 64],
+                                ['op' => 'ndrange_kernel', 'kernel_id' => 'echo', 'handle_id' => 'bench_buf'],
+                                ['op' => 'read_buffer', 'handle_id' => 'bench_buf', 'offset' => 0, 'size' => 64],
+                            ],
+                        ], $payloadChunk);
+                    }
+
+                    $asyncBatches = (int) ceil($s / $bd);
+                    for ($b = 0; $b < $asyncBatches; $b++) {
+                        $cmds = [];
+                        $countInBatch = min($bd, $s - ($b * $bd));
+                        for ($j = 0; $j < $countInBatch; $j++) {
+                            $cmds[] = ['op' => 'write_buffer', 'handle_id' => 'bench_buf', 'offset' => 0, 'payload_offset' => 0, 'payload_len' => 64];
+                            $cmds[] = ['op' => 'ndrange_kernel', 'kernel_id' => 'echo', 'handle_id' => 'bench_buf'];
+                        }
+                        $cmds[] = ['op' => 'read_buffer', 'handle_id' => 'bench_buf', 'offset' => 0, 'size' => 64];
+                        $requests[] = new Frame([
+                            'op' => 'submit_batch',
+                            'token' => $bridgeToken,
+                            'session_id' => 'sess-bench-1',
+                            'proxy_api' => 'opencl',
+                            'commands' => $cmds,
+                        ], $payloadChunk);
+                    }
+
+                    $requests[] = new Frame([
+                        'op' => 'close_session',
+                        'token' => $bridgeToken,
+                        'session_id' => 'sess-bench-1',
+                    ]);
+
+                    $responses = $rm01PersistentBatch($e2eLoop, $bridgeAddr, $requests);
+                    foreach ($responses as $resIdx => $entry) {
+                        if (($entry['reply']->header['ok'] ?? false) !== true) {
+                            throw new RuntimeException("Loopback benchmark round-trip failed at step {$resIdx}.");
+                        }
+                    }
+
+                    $syncRtts = [];
+                    for ($i = 0; $i < $s; $i++) {
+                        $syncRtts[] = $responses[2 + $i]['rtt_ms'];
+                    }
+                    $asyncRtts = [];
+                    for ($b = 0; $b < $asyncBatches; $b++) {
+                        $asyncRtts[] = $responses[2 + $s + $b]['rtt_ms'];
+                    }
+
+                    return [
+                        'executed_roundtrips' => true,
+                        'sync_roundtrips' => $s,
+                        'async_roundtrips' => $asyncBatches,
+                        'sync_rtts_ms' => [array_sum($syncRtts)],
+                        'async_rtts_ms' => [array_sum($asyncRtts)],
+                        'provenance' => Provenance::Measured->value,
+                    ];
+                },
+            );
+
+            $negativeLocalSpec = new WorkloadSpec('small_sync_kernel', '1.0', 'raw', 'raw', maxP95Ms: 50.0, maxMissRate: 0.05);
+            $negativeLocal = new \Valgorithms\Rigmesh\Placement\CandidateMetrics(
+                targetDeviceId: 'local:igpu',
+                isRemote: false,
+                sampleCount: 40,
+                accuracyPassed: true,
+                computeP50Ms: 2.0,
+                computeP95Ms: 3.0,
+                provenance: Provenance::Measured,
+            );
+            $negativeRemote = new \Valgorithms\Rigmesh\Placement\CandidateMetrics(
+                targetDeviceId: 'peer:remote',
+                targetPeerId: 'remote-1',
+                isRemote: true,
+                sampleCount: 40,
+                accuracyPassed: true,
+                serializeMs: 0.5,
+                wireRttP50Ms: 2.0,
+                wireRttP95Ms: 4.0,
+                computeP50Ms: 1.0,
+                computeP95Ms: 1.5,
+                deserializeMs: 0.5,
+                provenance: Provenance::Measured,
+            );
+            $negativeVerdict = $advisor->evaluateComputeOffload($negativeLocalSpec, $negativeLocal, $negativeRemote, 16, false);
+            $benchRow = $benchReport['results'][0] ?? [];
+            $benchPassed = $benchRow !== []
+                && ($benchRow['async_roundtrips'] ?? 0) < ($benchRow['sync_roundtrips'] ?? 0)
+                && $negativeVerdict->stayLocal === true;
+            $benchResult = [
+                'passed' => $benchPassed,
+                'roundtrips_saved_pct' => $benchReport['roundtrips_saved_pct'] ?? 0.0,
+                'speedup_factor' => $benchRow['speedup_factor'] ?? 1.0,
+                'negative_sync_stays_local' => $negativeVerdict->stayLocal,
+                'provenance' => Provenance::Measured->value,
+            ];
+
+            // 3. FahContentionScheduler pause -> cooldown/thermal hold -> resume + alerts.
+            $scheduler = new \Valgorithms\Rigmesh\Placement\FahContentionScheduler(
+                new \Valgorithms\Rigmesh\Placement\FahSchedulerPolicy(resumeCooldownSeconds: 5.0),
+            );
+            $startDecision = $scheduler->onWorkloadStarting('verify:compute', true, 100.0);
+            $scheduler->onWorkloadFinished('verify:compute', 105.0);
+            $cooldownHold = $scheduler->evaluateResume(['thermal_celsius' => 55.0, 'gpu_utilization_pct' => 5.0, 'gpu_vram_free_mb' => 8000, 'gpu_vram_total_mb' => 10240], true, 106.0);
+            $thermalHold = $scheduler->evaluateResume(['thermal_celsius' => 84.0, 'gpu_utilization_pct' => 5.0, 'gpu_vram_free_mb' => 8000, 'gpu_vram_total_mb' => 10240], true, 112.0);
+            $resumeClear = $scheduler->evaluateResume(['thermal_celsius' => 58.0, 'gpu_utilization_pct' => 5.0, 'gpu_vram_free_mb' => 9000, 'gpu_vram_total_mb' => 10240], true, 112.0);
+            $alerts = $scheduler->evaluateAlerts(
+                ['thermal_celsius' => 91.0],
+                ['paused' => false, 'folding' => true, 'units' => [['unit_id' => 'wu-verify', 'state' => 'RUN', 'stalled' => true]]],
+                112.0,
+            );
+            $schedPassed = $startDecision['action'] === 'pause_fah'
+                && $cooldownHold['reason'] === 'cooldown_active'
+                && $thermalHold['reason'] === 'thermal_hold'
+                && $resumeClear['action'] === 'resume_fah'
+                && count($alerts) === 2;
+            $schedulerResult = [
+                'passed' => $schedPassed,
+                'alerts_triggered' => count($alerts),
+                'provenance' => Provenance::Simulated->value,
+            ];
+
+            // 4. Scoped AEAD tunnel check to loopback mock FAH port (authorized succeeds, unauthorized denied).
+            $mockFahServer = new \React\Socket\SocketServer('127.0.0.1:0', [], $e2eLoop);
+            $mockPort = (int) parse_url((string) $mockFahServer->getAddress(), PHP_URL_PORT);
+            $mockFahServer->on('connection', static function (\React\Socket\ConnectionInterface $c): void {
+                $c->on('data', static function (string $chunk) use ($c): void {
+                    if (str_contains($chunk, "\n")) {
+                        $c->write('{"ok":true,"state":"paused"}' . "\n");
+                    }
+                });
+            });
+
+            $srvId = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+            $authId = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+            $unauthId = \Valgorithms\Rigmesh\Security\DeviceIdentity::generate();
+
+            $srvTrust = new \Valgorithms\Rigmesh\Security\TrustStore();
+            $srvTrust->trust($authId->publicKey, 'authorized-op', [CapabilityScope::NetObserve, CapabilityScope::NetTunnelLoopback]);
+            $srvTrust->trust($unauthId->publicKey, 'observer-only', [CapabilityScope::NetObserve]);
+
+            $cliTrust = new \Valgorithms\Rigmesh\Security\TrustStore();
+            $cliTrust->trust($srvId->publicKey, 'rig-host', [CapabilityScope::NetObserve]);
+
+            $netPolicy = new SharePolicy(
+                networkEnabled: true,
+                enabledScopes: [CapabilityScope::NetTunnelLoopback],
+                allowedTunnelPorts: [$mockPort],
+            );
+            $netServer = new NetworkServer($srvId, $srvTrust, $netPolicy, $e2eLoop, defaultProfile: TrafficProfile::PublicWifi);
+            $netAddr = $netServer->listen('127.0.0.1:0');
+            $netServer->registerFahControlRoute('fah-bastet', $mockPort);
+
+            $netClient = new \Valgorithms\Rigmesh\Network\NetworkClient($authId, $cliTrust, $e2eLoop);
+            $netClient->registerPeer($srvId->peerId, [
+                new \Valgorithms\Rigmesh\Network\Failover\PathCandidate(\Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind::DirectLanTcp, $netAddr),
+            ]);
+            $fwd = $netClient->openPortForward($srvId->peerId, 0, NetworkRouteKind::Loopback, '127.0.0.1', $mockPort, 'fah-bastet', TrafficProfile::PublicWifi);
+
+            $fwdDeferred = new \React\Promise\Deferred();
+            (new \React\Socket\Connector(['dns' => false, 'timeout' => 3.0], $e2eLoop))
+                ->connect('127.0.0.1:' . $fwd->localPort)
+                ->then(
+                    static function (\React\Socket\ConnectionInterface $conn) use ($fwdDeferred): void {
+                        $buf = '';
+                        $conn->on('data', static function (string $d) use ($conn, $fwdDeferred, &$buf): void {
+                            $buf .= $d;
+                            if (str_contains($buf, "\n")) {
+                                $conn->close();
+                                $fwdDeferred->resolve(trim($buf));
+                            }
+                        });
+                        $conn->write('{"cmd":"state","state":"pause"}' . "\n");
+                    },
+                    static fn (Throwable $e) => $fwdDeferred->reject($e),
+                );
+            $tunnelReply = (string) $awaitLoop($e2eLoop, $fwdDeferred->promise(), 3.0);
+
+            $unauthClient = new \Valgorithms\Rigmesh\Network\NetworkClient($unauthId, $cliTrust, $e2eLoop);
+            $unauthClient->registerPeer($srvId->peerId, [
+                new \Valgorithms\Rigmesh\Network\Failover\PathCandidate(\Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind::DirectLanTcp, $netAddr),
+            ]);
+            $unauthRejected = false;
+            try {
+                $awaitLoop($e2eLoop, $unauthClient->openStreamOnPeer($srvId->peerId, NetworkRouteKind::Loopback, '127.0.0.1', $mockPort, 'fah-bastet', TrafficProfile::PublicWifi), 2.0);
+            } catch (Throwable) {
+                $unauthRejected = true;
+            }
+
+            $tunnelPassed = $tunnelReply === '{"ok":true,"state":"paused"}' && $unauthRejected;
+            $tunnelResult = [
+                'passed' => $tunnelPassed,
+                'authorized_aead_roundtrip' => $tunnelReply === '{"ok":true,"state":"paused"}',
+                'unauthorized_scope_rejected' => $unauthRejected,
+                'provenance' => Provenance::Simulated->value,
+            ];
+
+            $allOk = $vgpuPassed && $benchPassed && $schedPassed && $tunnelPassed;
+        } catch (Throwable $e) {
+            $allOk = false;
+            $offlineE2e['error'] = PrivacySanitizer::sanitizeString($e->getMessage());
+        } finally {
+            $unauthClient?->closeAll();
+            $netClient?->closeAll();
+            $netServer?->close();
+            $mockFahServer?->close();
+            $bridgeServer?->close();
+        }
+
+        $offlineE2e = [
+            ...($offlineE2e ?? []),
+            'passed' => $allOk,
+            'vgpu_icd_bridge' => $vgpuResult,
+            'queue_benchmark_and_placement' => $benchResult,
+            'fah_scheduler' => $schedulerResult,
+            'aead_tunnel' => $tunnelResult,
+        ];
+    }
+
+    $nativeOpenclBuilt = is_file($root . '/components/rigmesh-vgpu/native/opencl_icd/build/Release/rigmesh_vgpu_opencl_icd.dll')
+        || is_file($root . '/components/rigmesh-vgpu/native/opencl_icd/build/librigmesh_vgpu_opencl_icd.so');
+    $nativeCudaBuilt = is_file($root . '/components/rigmesh-vgpu/native/cuda_proxy/build/Release/rigmesh_vgpu_cuda.dll')
+        || is_file($root . '/components/rigmesh-vgpu/native/cuda_proxy/build/librigmesh_vgpu_cuda.so');
+    $nativeHipBuilt = is_file($root . '/components/rigmesh-vgpu/native/hip_proxy/build/Release/rigmesh_vgpu_hip.dll')
+        || is_file($root . '/components/rigmesh-vgpu/native/hip_proxy/build/librigmesh_vgpu_hip.so');
+
+    $overallProvenance = match (true) {
+        $liveFahConnected => Provenance::Measured->value,
+        $probeOnly => Provenance::Untested->value,
+        default => Provenance::Simulated->value,
+    };
+
+    $report = PrivacySanitizer::sanitizeArray([
+        'schema' => 'rigmesh.fah.verify.v1',
+        'ok' => $allOk,
+        'provenance' => $overallProvenance,
+        'live_fah_connected' => $liveFahConnected,
+        'live_fah_provenance' => $liveFahProvenance,
+        'os_env' => $osEnv->value,
+        'fah_probe' => $fahProbe,
+        'offline_e2e' => $offlineE2e,
+        'hardware_paths' => [
+            'fah_client_bastet_live' => $liveFahProvenance,
+            'opencl_icd_native_build' => $nativeOpenclBuilt ? Provenance::Measured->value : Provenance::Untested->value,
+            'cuda_proxy_native_build' => $nativeCudaBuilt ? Provenance::Measured->value : Provenance::Untested->value,
+            'hip_proxy_native_build' => $nativeHipBuilt ? Provenance::Measured->value : Provenance::Untested->value,
+            'amd_hip_hardware' => Provenance::Untested->value,
+        ],
+    ]);
+
+    $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    if ($outFile !== null) {
+        $dir = dirname($outFile);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+        file_put_contents($outFile, $json);
+        fwrite(STDERR, "Saved sanitized FAH verification report to {$outFile}\n");
+    } else {
+        echo $json;
+    }
+    exit($allOk ? 0 : 1);
+}
+
 $promise = match ($cmd) {
     'inventory' => $node->inventory(),
     'doctor' => React\Promise\resolve($node->doctorReport()),

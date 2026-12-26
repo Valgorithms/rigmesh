@@ -47,6 +47,7 @@ use Valgorithms\Rigmesh\Discord\MessagePublisherInterface;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
+use Valgorithms\Rigmesh\Fah\FahCoordinatorService;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Jobs\JobDispatcher;
@@ -230,6 +231,9 @@ final class Node
     private ?TimerInterface $voiceRouterTickTimer = null;
     private ?StreamAvatarBridge $streamAvatarBridge = null;
     private bool $streamAvatarOpsRegistered = false;
+    private ?FahCoordinatorService $fahCoordinator = null;
+    private bool $fahOpsRegistered = false;
+    private bool $fahVgpuLifecycleSubscribed = false;
     /** @var array<int, array<string, mixed>> */
     private array $localAudioStreams = [];
     private int $nextLocalAudioStreamId = 1;
@@ -1534,6 +1538,7 @@ final class Node
             'stopped' => $this->stopped,
             'php_version' => PHP_VERSION,
             'vgpu_pool_attached' => $this->vgpuPool !== null,
+            'fah_coordinator_attached' => $this->fahCoordinator !== null,
             'auto_updater_attached' => $this->updater !== null,
             'storage_attached' => $this->storageStore !== null,
             'storage_pool_attached' => $this->storagePool !== null,
@@ -1598,6 +1603,11 @@ final class Node
     public function doctorReport(): array
     {
         return $this->doctor->run();
+    }
+
+    public function vgpuPool(): ?VirtualGpuPool
+    {
+        return $this->vgpuPool;
     }
 
     public function poolDescriptor(): ?VirtualGpuPoolDescriptor
@@ -1775,6 +1785,202 @@ final class Node
         $this->registerNetworkOp(StreamAvatarBridge::OP_STOP, CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $stopOp($frame));
 
         $this->streamAvatarOpsRegistered = true;
+    }
+
+    public function fahCoordinator(): ?FahCoordinatorService
+    {
+        return $this->fahCoordinator;
+    }
+
+    /**
+     * Attach an opt-in Folding@home coordinator service, registering:
+     *   - R1 local IPC ops: fah.status, fah.pause, fah.resume, fah.alerts
+     *   - R3 scoped network ops: Observe (fah.status, fah.alerts) and Control (fah.pause, fah.resume)
+     *   - Discord CommandRouter handlers via CommandRouter::registerFahBridge()
+     *   - VirtualGpuPool::onWorkloadLifecycle() hook when a VirtualGpuPool is attached
+     */
+    public function configureFahCoordinator(FahCoordinatorService $coordinator): void
+    {
+        $this->fahCoordinator = $coordinator;
+
+        $this->commands->registerFahBridge(
+            statusHandler: fn (ControlAction $a): PromiseInterface => $this->fahCoordinator !== null
+                ? $this->fahCoordinator->status(isset($a->params['peer_id']) && is_string($a->params['peer_id']) ? $a->params['peer_id'] : null)
+                : resolve(['error' => 'no fah coordinator configured']),
+            pauseHandler: fn (ControlAction $a): PromiseInterface => $this->fahCoordinator !== null
+                ? $this->fahCoordinator->pause(
+                    isset($a->params['peer_id']) && is_string($a->params['peer_id']) ? $a->params['peer_id'] : null,
+                    isset($a->params['group']) && is_string($a->params['group']) ? $a->params['group'] : null,
+                )
+                : resolve(['error' => 'no fah coordinator configured']),
+            resumeHandler: fn (ControlAction $a): PromiseInterface => $this->fahCoordinator !== null
+                ? $this->fahCoordinator->resume(
+                    isset($a->params['peer_id']) && is_string($a->params['peer_id']) ? $a->params['peer_id'] : null,
+                    isset($a->params['group']) && is_string($a->params['group']) ? $a->params['group'] : null,
+                )
+                : resolve(['error' => 'no fah coordinator configured']),
+            alertsHandler: fn (ControlAction $a): PromiseInterface => $this->fahCoordinator !== null
+                ? $this->fahCoordinator->alerts(isset($a->params['peer_id']) && is_string($a->params['peer_id']) ? $a->params['peer_id'] : null)
+                : resolve(['error' => 'no fah coordinator configured']),
+        );
+
+        if ($this->vgpuPool !== null && !$this->fahVgpuLifecycleSubscribed) {
+            $this->fahVgpuLifecycleSubscribed = true;
+            $this->vgpuPool->onWorkloadLifecycle(function (string $event, string $sessionId, string $applicationId): void {
+                if ($this->fahCoordinator === null) {
+                    return;
+                }
+                $workloadId = $applicationId !== '' ? ($applicationId . ':' . $sessionId) : $sessionId;
+                if ($event === 'start') {
+                    $this->fahCoordinator->onComputeWorkloadStarting($workloadId)->then(
+                        null,
+                        function (Throwable $e) use ($workloadId): void {
+                            $this->logger->warning('FAH workload start coordination failed.', [
+                                'workload_id' => PrivacySanitizer::sanitizeString($workloadId),
+                                'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                            ]);
+                        },
+                    );
+                } elseif ($event === 'finish') {
+                    $this->fahCoordinator->onComputeWorkloadFinished($workloadId)->then(
+                        null,
+                        function (Throwable $e) use ($workloadId): void {
+                            $this->logger->warning('FAH workload finish coordination failed.', [
+                                'workload_id' => PrivacySanitizer::sanitizeString($workloadId),
+                                'reason' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                            ]);
+                        },
+                    );
+                }
+            });
+        }
+
+        if ($this->fahOpsRegistered) {
+            return;
+        }
+
+        $decodeParams = static function (Frame $frame): array {
+            $params = [];
+            if ($frame->payload !== '') {
+                $decoded = json_decode($frame->payload, true, 16, JSON_THROW_ON_ERROR);
+                if (is_array($decoded)) {
+                    $params = $decoded;
+                }
+            }
+            foreach (['peer_id', 'group'] as $k) {
+                if (array_key_exists($k, $frame->header)) {
+                    $params[$k] = $frame->header[$k];
+                }
+            }
+
+            return $params;
+        };
+
+        $wrap = static function (callable $fn): callable {
+            return static function (Frame $frame) use ($fn): PromiseInterface {
+                try {
+                    return $fn($frame)->then(
+                        static function (array $data): Frame {
+                            /** @var array<string, mixed> $clean */
+                            $clean = PrivacySanitizer::sanitizeArray($data);
+
+                            return new Frame(['ok' => (bool) ($clean['ok'] ?? true), ...$clean]);
+                        },
+                        static fn (Throwable $e): Frame => new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]),
+                    );
+                } catch (Throwable $e) {
+                    return resolve(new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]));
+                }
+            };
+        };
+
+        $validateFahPeerId = static function (array $params): ?string {
+            if (!array_key_exists('peer_id', $params) || $params['peer_id'] === null) {
+                return null;
+            }
+            $peerId = $params['peer_id'];
+            if (
+                !is_string($peerId)
+                || preg_match(CommandRouter::PEER_ID_PATTERN, $peerId) !== 1
+                || $peerId === '.'
+                || $peerId === '..'
+                || str_contains($peerId, '..')
+                || filter_var($peerId, FILTER_VALIDATE_IP) !== false
+            ) {
+                throw new InvalidArgumentException('Invalid peer_id: must match ^[A-Za-z0-9._-]{1,64}$ without traversal or IP literals.');
+            }
+
+            return $peerId;
+        };
+
+        $validateFahGroup = static function (array $params): ?string {
+            if (!array_key_exists('group', $params) || $params['group'] === null) {
+                return null;
+            }
+            $group = $params['group'];
+            if (
+                !is_string($group)
+                || trim($group) === ''
+                || strlen($group) > 64
+                || $group === '.'
+                || str_contains($group, '..')
+                || str_contains($group, '/')
+                || str_contains($group, '\\')
+                || preg_match('/[\x00-\x1F\x7F]/', $group) === 1
+            ) {
+                throw new InvalidArgumentException('Invalid group: must be a non-empty string up to 64 bytes without traversal or control characters.');
+            }
+
+            return $group;
+        };
+
+        $statusOp = $wrap(function (Frame $frame) use ($decodeParams, $validateFahPeerId): PromiseInterface {
+            if ($this->fahCoordinator === null) {
+                return resolve(['error' => 'no fah coordinator configured']);
+            }
+            $params = $decodeParams($frame);
+
+            return $this->fahCoordinator->status($validateFahPeerId($params));
+        });
+
+        $pauseOp = $wrap(function (Frame $frame) use ($decodeParams, $validateFahPeerId, $validateFahGroup): PromiseInterface {
+            if ($this->fahCoordinator === null) {
+                return resolve(['error' => 'no fah coordinator configured']);
+            }
+            $params = $decodeParams($frame);
+
+            return $this->fahCoordinator->pause($validateFahPeerId($params), $validateFahGroup($params));
+        });
+
+        $resumeOp = $wrap(function (Frame $frame) use ($decodeParams, $validateFahPeerId, $validateFahGroup): PromiseInterface {
+            if ($this->fahCoordinator === null) {
+                return resolve(['error' => 'no fah coordinator configured']);
+            }
+            $params = $decodeParams($frame);
+
+            return $this->fahCoordinator->resume($validateFahPeerId($params), $validateFahGroup($params));
+        });
+
+        $alertsOp = $wrap(function (Frame $frame) use ($decodeParams, $validateFahPeerId): PromiseInterface {
+            if ($this->fahCoordinator === null) {
+                return resolve(['error' => 'no fah coordinator configured']);
+            }
+            $params = $decodeParams($frame);
+
+            return $this->fahCoordinator->alerts($validateFahPeerId($params));
+        });
+
+        $this->registerIpcOp('fah.status', $statusOp);
+        $this->registerIpcOp('fah.pause', $pauseOp);
+        $this->registerIpcOp('fah.resume', $resumeOp);
+        $this->registerIpcOp('fah.alerts', $alertsOp);
+
+        $this->registerNetworkOp('fah.status', CapabilityScope::Observe, static fn (Frame $frame, string $peerId): PromiseInterface => $statusOp($frame));
+        $this->registerNetworkOp('fah.alerts', CapabilityScope::Observe, static fn (Frame $frame, string $peerId): PromiseInterface => $alertsOp($frame));
+        $this->registerNetworkOp('fah.pause', CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $pauseOp($frame));
+        $this->registerNetworkOp('fah.resume', CapabilityScope::Control, static fn (Frame $frame, string $peerId): PromiseInterface => $resumeOp($frame));
+
+        $this->fahOpsRegistered = true;
     }
 
     /**
@@ -3820,6 +4026,10 @@ final class Node
         if ($this->streamAvatarBridge !== null) {
             $this->streamAvatarBridge->close();
             $this->streamAvatarBridge = null;
+        }
+        if ($this->fahCoordinator !== null) {
+            $this->fahCoordinator->close();
+            $this->fahCoordinator = null;
         }
         if ($this->audioServer !== null) {
             $this->audioServer->close();
