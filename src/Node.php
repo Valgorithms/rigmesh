@@ -31,6 +31,15 @@ use Valgorithms\Rigmesh\Audio\Recording\WavRecorder;
 use Valgorithms\Rigmesh\Audio\Scene\AudioSceneManager;
 use Valgorithms\Rigmesh\Audio\Voice\ProximityVoiceRouter;
 use Valgorithms\Rigmesh\Audio\Voice\ProximityVoiceServer;
+use Valgorithms\Rigmesh\Build\Builder\Adapter\ByondDreamMakerAdapter;
+use Valgorithms\Rigmesh\Build\Builder\Adapter\CmakeToolchainAdapter;
+use Valgorithms\Rigmesh\Build\Builder\Adapter\GenericCommandAdapter;
+use Valgorithms\Rigmesh\Build\Builder\Adapter\GodotExportAdapter;
+use Valgorithms\Rigmesh\Build\Builder\BuildToolchainAdapterInterface;
+use Valgorithms\Rigmesh\Build\Builder\HermeticBuilder;
+use Valgorithms\Rigmesh\Build\Cache\BuildArtifactCache;
+use Valgorithms\Rigmesh\Build\Job\BuildJobRunner;
+use Valgorithms\Rigmesh\Build\Policy\BuildPolicy;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\CommandRouter;
 use Valgorithms\Rigmesh\Discord\DiscordLogSink;
@@ -42,6 +51,12 @@ use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Jobs\JobDispatcher;
 use Valgorithms\Rigmesh\Jobs\JobManager;
+use Valgorithms\Rigmesh\Jobs\RemoteJobForwarderInterface;
+use Valgorithms\Rigmesh\Jobs\RunnerRegistry;
+use Valgorithms\Rigmesh\Ml\Job\MlJobRunner;
+use Valgorithms\Rigmesh\Ml\Model\ModelRegistry;
+use Valgorithms\Rigmesh\Ml\Policy\MlPolicy;
+use Valgorithms\Rigmesh\Ml\Runtime\InferenceBackendInterface;
 use Valgorithms\Rigmesh\Network\NetworkClient;
 use Valgorithms\Rigmesh\Network\NetworkServer;
 use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
@@ -109,6 +124,9 @@ use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
 use Valgorithms\Rigmesh\Tunnel\TunnelServer;
 use Valgorithms\Rigmesh\Vgpu\IcdBridgeServer;
 use Valgorithms\Rigmesh\Vgpu\VirtualGpuPool;
+use Valgorithms\Rigmesh\Video\Analysis\AnalyzerRegistry;
+use Valgorithms\Rigmesh\Video\Job\VideoJobRunner;
+use Valgorithms\Rigmesh\Video\Policy\VideoPolicy;
 
 use function React\Promise\resolve;
 
@@ -184,6 +202,17 @@ final class Node
     private bool $jobOpsRegistered = false;
     private ?JobDispatcher $jobDispatcher = null;
     private bool $jobWorkloadsOpRegistered = false;
+    private ?VideoPolicy $videoPolicy = null;
+    private ?VideoJobRunner $videoRunner = null;
+    private ?MlPolicy $mlPolicy = null;
+    private ?ModelRegistry $mlModels = null;
+    private ?MlJobRunner $mlRunner = null;
+    private ?BuildPolicy $buildPolicy = null;
+    private ?BuildArtifactCache $buildCache = null;
+    private ?BuildJobRunner $buildRunner = null;
+    private ?PlacementAwareJobRouter $jobRouter = null;
+    /** @var array<string, array{local: CandidateMetrics, candidates: list<CandidateMetrics>}> */
+    private array $workloadPlacementMetrics = [];
     /** @var (callable(array<string, mixed>): void)|null */
     private $auditLogger = null;
     /** @var (callable(string, string, string, array<string, mixed>): (bool|array<string, mixed>))|null */
@@ -1512,6 +1541,9 @@ final class Node
             'jobs_attached' => $this->jobManager !== null,
             'jobs_dispatcher_running' => $this->jobDispatcher?->isRunning() ?? false,
             'registered_job_workloads' => $this->jobDispatcher?->registeredWorkloads() ?? [],
+            'video_runner_attached' => $this->videoRunner !== null,
+            'ml_runner_attached' => $this->mlRunner !== null,
+            'build_runner_attached' => $this->buildRunner !== null,
             'ram_pool_attached' => $this->ramPool !== null,
             'peripherals_attached' => $this->peripheralServer !== null,
             'peripherals_listening' => $this->peripheralServer !== null && $this->peripheralServer->isListening(),
@@ -1879,6 +1911,350 @@ final class Node
         return $this->jobDispatcher;
     }
 
+    public function videoPolicy(): ?VideoPolicy
+    {
+        return $this->videoPolicy;
+    }
+
+    public function mlPolicy(): ?MlPolicy
+    {
+        return $this->mlPolicy;
+    }
+
+    public function buildPolicy(): ?BuildPolicy
+    {
+        return $this->buildPolicy;
+    }
+
+    public function jobRouter(): PlacementAwareJobRouter
+    {
+        if ($this->jobRouter === null) {
+            $this->jobRouter = new PlacementAwareJobRouter(
+                policy: $this->policy,
+                trustStore: $this->trustStore,
+                peerDirectory: $this->peerDirectory,
+                delegationPlanner: $this->delegationPlanner,
+                placement: $this->placement,
+            );
+        }
+
+        return $this->jobRouter;
+    }
+
+    public function createPlacementAwareForwarder(RemoteJobForwarderInterface $inner): PlacementAwareJobForwarder
+    {
+        return new PlacementAwareJobForwarder(
+            inner: $inner,
+            router: $this->jobRouter(),
+            trustStore: $this->trustStore,
+            peerDirectory: $this->peerDirectory,
+            delegationPlanner: $this->delegationPlanner,
+            policyProvider: fn (): array => [
+                'video' => $this->videoPolicy,
+                'ml' => $this->mlPolicy,
+                'build' => $this->buildPolicy,
+            ],
+            localProfileProvider: fn (): NodeCapabilityProfile => $this->resolveLocalProfileSync(),
+        );
+    }
+
+    /**
+     * Opt in to registering all `video.*` workloads on this node's JobDispatcher.
+     * Remains default-closed (local-only, forensic disabled) unless overridden by `$policy`.
+     *
+     * @param (callable(list<string>): array{exit_code: int, stdout: string, stderr: string})|null $executor
+     */
+    public function configureVideoRunner(
+        ?VideoPolicy $policy = null,
+        string $ffmpegBin = 'ffmpeg',
+        string $ffprobeBin = 'ffprobe',
+        ?AnalyzerRegistry $analyzers = null,
+        ?callable $executor = null,
+    ): VideoJobRunner {
+        $effectivePolicy = $policy ?? VideoPolicy::default();
+        $dispatcher = $this->ensureJobDispatcherForRunners();
+        $runner = VideoJobRunner::registerAll(
+            registry: $dispatcher->registry(),
+            ffmpegBin: $ffmpegBin,
+            ffprobeBin: $ffprobeBin,
+            policy: $effectivePolicy,
+            analyzers: $analyzers,
+            osEnv: $this->osEnv,
+            executor: $executor,
+        );
+        $this->videoPolicy = $effectivePolicy;
+        $this->videoRunner = $runner;
+        $this->addLocalFeature('runner:video');
+        if ($effectivePolicy->allowForensicAnalysis) {
+            $this->addLocalFeature('runner:video:forensic');
+        }
+
+        return $runner;
+    }
+
+    /**
+     * Opt in to registering all `ml.*` workloads on this node's JobDispatcher.
+     * Remains default-closed (local-only, SHA-256 required, pickle denied) unless overridden by `$policy`.
+     */
+    public function configureMlRunner(
+        ModelRegistry $models,
+        ?MlPolicy $policy = null,
+        ?InferenceBackendInterface $backend = null,
+    ): MlJobRunner {
+        $effectivePolicy = $policy ?? MlPolicy::default();
+        $dispatcher = $this->ensureJobDispatcherForRunners();
+        $runner = MlJobRunner::registerAll(
+            registry: $dispatcher->registry(),
+            models: $models,
+            policy: $effectivePolicy,
+            backend: $backend,
+        );
+        $this->mlPolicy = $effectivePolicy;
+        $this->mlModels = $models;
+        $this->mlRunner = $runner;
+        $this->addLocalFeature('runner:ml');
+
+        return $runner;
+    }
+
+    /**
+     * Opt in to registering all `build.*` workloads on this node's JobDispatcher.
+     * Remains default-closed (local-only, network disabled, digest verification on) unless overridden by `$policy`.
+     *
+     * @param list<BuildToolchainAdapterInterface> $adapters
+     */
+    public function configureBuildRunner(
+        BuildArtifactCache $cache,
+        ?BuildPolicy $policy = null,
+        ?HermeticBuilder $builder = null,
+        array $adapters = [],
+    ): BuildJobRunner {
+        $effectivePolicy = $policy ?? BuildPolicy::default();
+        $effectiveBuilder = $builder ?? new HermeticBuilder($cache);
+        $effectiveAdapters = $adapters !== [] ? $adapters : [
+            new GenericCommandAdapter(),
+            new CmakeToolchainAdapter(),
+            new GodotExportAdapter(),
+            new ByondDreamMakerAdapter(),
+        ];
+        $dispatcher = $this->ensureJobDispatcherForRunners();
+        $runner = BuildJobRunner::registerAll(
+            registry: $dispatcher->registry(),
+            builder: $effectiveBuilder,
+            cache: $cache,
+            policy: $effectivePolicy,
+            adapters: $effectiveAdapters,
+        );
+        $this->buildPolicy = $effectivePolicy;
+        $this->buildCache = $cache;
+        $this->buildRunner = $runner;
+        $this->addLocalFeature('runner:build');
+
+        $allowedLower = array_map('strtolower', $effectivePolicy->allowedToolchains);
+        foreach ($effectiveAdapters as $adapter) {
+            $id = strtolower($adapter->id());
+            if ($allowedLower === [] || in_array($id, $allowedLower, true)) {
+                $this->addLocalFeature('toolchain:' . $id);
+            }
+        }
+
+        return $runner;
+    }
+
+    /**
+     * Record measured local baseline and remote candidate metrics for placement-aware job dispatch.
+     *
+     * @param list<CandidateMetrics> $remoteCandidates
+     */
+    public function recordWorkloadPlacementMetrics(
+        string $workloadId,
+        CandidateMetrics $localBaseline,
+        array $remoteCandidates,
+    ): void {
+        $this->workloadPlacementMetrics[$workloadId] = [
+            'local' => $localBaseline,
+            'candidates' => array_values($remoteCandidates),
+        ];
+    }
+
+    /**
+     * Evaluate placement and capability delegation for a job workload without submitting it.
+     *
+     * @param array<string, mixed> $params
+     * @return PromiseInterface<array<string, mixed>>
+     */
+    public function evaluateJobPlacement(
+        string $workloadId,
+        array $params = [],
+        ?string $explicitTargetPeer = null,
+        ?NodeCapabilityProfile $localProfileOverride = null,
+    ): PromiseInterface {
+        $localPromise = $localProfileOverride !== null
+            ? resolve($localProfileOverride)
+            : $this->localCapabilityProfile();
+
+        return $localPromise->then(function (NodeCapabilityProfile $localProfile) use ($workloadId, $params, $explicitTargetPeer): array {
+            $hasLocalRunner = $this->jobDispatcher?->registry()->has($workloadId) ?? false;
+            $metrics = $this->workloadPlacementMetrics[$workloadId] ?? null;
+            $decision = $this->jobRouter()->decide(
+                workloadId: $workloadId,
+                params: $params,
+                localProfile: $localProfile,
+                hasLocalRunner: $hasLocalRunner,
+                videoPolicy: $this->videoPolicy,
+                mlPolicy: $this->mlPolicy,
+                buildPolicy: $this->buildPolicy,
+                explicitTargetPeer: $explicitTargetPeer,
+                localBaseline: $metrics['local'] ?? null,
+                remoteCandidates: $metrics['candidates'] ?? [],
+            );
+            $this->lastVerdicts[$workloadId] = $decision['verdict'];
+
+            return $decision;
+        });
+    }
+
+    /**
+     * Submit a job through policy enforcement and placement-aware routing.
+     *
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public function submitJob(
+        string $workloadId,
+        array $params = [],
+        ?string $jobId = null,
+        ?int $timeoutSeconds = null,
+        ?int $heartbeatTimeoutSeconds = null,
+        string $submittedByPeer = 'local-ipc',
+        ?string $initialLog = null,
+        ?string $provenance = null,
+        ?string $targetPeer = null,
+    ): array {
+        if ($this->jobManager === null) {
+            throw new RuntimeException('No job manager configured.');
+        }
+
+        $isInboundRemote = $submittedByPeer !== 'local-ipc' && $submittedByPeer !== 'mcp-stdio';
+        if ($isInboundRemote && $this->isDomainWorkload($workloadId)) {
+            $inboundGate = $this->jobRouter()->isRemoteAllowedForWorkload(
+                $workloadId,
+                $this->videoPolicy,
+                $this->mlPolicy,
+                $this->buildPolicy,
+            );
+            if (!$inboundGate['allowed']) {
+                throw new RuntimeException($inboundGate['reason']);
+            }
+        }
+
+        if (!$isInboundRemote) {
+            if ($targetPeer !== null && $targetPeer !== '' && $targetPeer !== $this->identity->peerId && $this->isDomainWorkload($workloadId)) {
+                $outboundGate = $this->jobRouter()->isRemoteAllowedForWorkload(
+                    $workloadId,
+                    $this->videoPolicy,
+                    $this->mlPolicy,
+                    $this->buildPolicy,
+                );
+                if (!$outboundGate['allowed']) {
+                    throw new RuntimeException($outboundGate['reason']);
+                }
+            } elseif (($targetPeer === null || $targetPeer === '') && $this->jobDispatcher !== null) {
+                $localProfile = $this->resolveLocalProfileSync();
+
+                if ($workloadId === 'video.chunk_plan' && (!isset($params['peer_ids']) || !is_array($params['peer_ids']) || $params['peer_ids'] === [])) {
+                    $resolvedPeers = $this->jobRouter()->resolveChunkPlanPeers($localProfile, $this->videoPolicy, $params);
+                    if (count($resolvedPeers) > 1) {
+                        $params['peer_ids'] = $resolvedPeers;
+                    }
+                }
+
+                $hasLocalRunner = $this->jobDispatcher->registry()->has($workloadId);
+                $metrics = $this->workloadPlacementMetrics[$workloadId] ?? null;
+                $decision = $this->jobRouter()->decide(
+                    workloadId: $workloadId,
+                    params: $params,
+                    localProfile: $localProfile,
+                    hasLocalRunner: $hasLocalRunner,
+                    videoPolicy: $this->videoPolicy,
+                    mlPolicy: $this->mlPolicy,
+                    buildPolicy: $this->buildPolicy,
+                    explicitTargetPeer: null,
+                    localBaseline: $metrics['local'] ?? null,
+                    remoteCandidates: $metrics['candidates'] ?? [],
+                );
+                $this->lastVerdicts[$workloadId] = $decision['verdict'];
+
+                if ($decision['target'] === 'remote' && $decision['target_peer_id'] !== null) {
+                    $targetPeer = $decision['target_peer_id'];
+                    if ($initialLog === null || $initialLog === '') {
+                        $initialLog = "Placement routed {$workloadId} to remote peer {$targetPeer}: {$decision['reason']}";
+                    }
+                }
+            }
+        }
+
+        return $this->jobManager->submit(
+            workloadId: $workloadId,
+            params: $params,
+            jobId: $jobId,
+            timeoutSeconds: $timeoutSeconds,
+            heartbeatTimeoutSeconds: $heartbeatTimeoutSeconds,
+            submittedByPeer: $submittedByPeer,
+            initialLog: $initialLog,
+            provenance: $provenance,
+            targetPeer: $targetPeer,
+        );
+    }
+
+    private function ensureJobDispatcherForRunners(): JobDispatcher
+    {
+        if ($this->jobDispatcher !== null) {
+            return $this->jobDispatcher;
+        }
+        $jobs = $this->jobManager ?? new JobManager();
+        $dispatcher = new JobDispatcher(
+            jobs: $jobs,
+            registry: new RunnerRegistry(),
+            loop: $this->loop,
+            localPeerId: $this->identity->peerId,
+        );
+        $this->configureJobDispatcher($dispatcher);
+
+        return $dispatcher;
+    }
+
+    private function resolveLocalProfileSync(): NodeCapabilityProfile
+    {
+        $resolved = null;
+        $this->localCapabilityProfile()->then(static function (NodeCapabilityProfile $p) use (&$resolved): void {
+            $resolved = $p;
+        });
+        if ($resolved instanceof NodeCapabilityProfile) {
+            return $resolved;
+        }
+
+        return new NodeCapabilityProfile(
+            peerId: $this->identity->peerId,
+            label: 'local',
+            osEnv: $this->osEnv,
+            devices: [],
+            features: array_values($this->localFeatures),
+            offeredScopes: array_values($this->policy->enabledScopes),
+            healthy: !$this->stopped && !$this->policy->isEmergencyStopped(),
+            isLocal: true,
+            estimatedRttMs: 0.0,
+            provenance: $this->provenance,
+        );
+    }
+
+    private function isDomainWorkload(string $workloadId): bool
+    {
+        return str_starts_with($workloadId, 'video.')
+            || str_starts_with($workloadId, 'ml.')
+            || str_starts_with($workloadId, 'build.');
+    }
+
     /**
      * Attach a JobDispatcher, ensure its JobManager is wired, and register `job.workloads`
      * over local IPC and R3 network ops (scope: Observe).
@@ -1949,17 +2325,21 @@ final class Node
         $prov = isset($h['provenance']) && is_string($h['provenance']) ? $h['provenance'] : null;
         $targetPeer = isset($h['target_peer']) && is_string($h['target_peer']) && $h['target_peer'] !== '' ? $h['target_peer'] : null;
 
-        $job = $this->jobManager->submit(
-            workloadId: $workloadId,
-            params: $params,
-            jobId: $jobId,
-            timeoutSeconds: $timeout,
-            heartbeatTimeoutSeconds: $hbTimeout,
-            submittedByPeer: $submittedByPeer,
-            initialLog: $initialLog,
-            provenance: $prov,
-            targetPeer: $targetPeer,
-        );
+        try {
+            $job = $this->submitJob(
+                workloadId: $workloadId,
+                params: $params,
+                jobId: $jobId,
+                timeoutSeconds: $timeout,
+                heartbeatTimeoutSeconds: $hbTimeout,
+                submittedByPeer: $submittedByPeer,
+                initialLog: $initialLog,
+                provenance: $prov,
+                targetPeer: $targetPeer,
+            );
+        } catch (Throwable $e) {
+            return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
+        }
 
         return new Frame(['ok' => true, 'job' => $job]);
     }
