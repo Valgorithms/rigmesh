@@ -16,6 +16,9 @@ use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
 use Valgorithms\Rigmesh\Protocol\Dto\WorkloadSpec;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Mcp\McpSanitizer;
+use Valgorithms\Rigmesh\Mcp\McpServer;
+use Valgorithms\Rigmesh\Mcp\McpToolDefinition;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\StreamAvatar\StreamAvatarBridge;
 
@@ -31,13 +34,6 @@ final class RigmeshMcpServer
     public const string DEFAULT_PROTOCOL_VERSION = '2024-11-05';
     public const string SERVER_NAME = 'rigmesh-mcp';
     public const string SERVER_VERSION = '0.1.0';
-
-    /** @var list<string> */
-    private const array SUPPORTED_PROTOCOL_VERSIONS = [
-        '2024-11-05',
-        '2025-03-26',
-        '2025-06-18',
-    ];
 
     /** @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}> */
     public const array TOOL_DEFINITIONS = [
@@ -227,6 +223,8 @@ final class RigmeshMcpServer
     /** @var array<string, callable(array<string, mixed>): array<string, mixed>> */
     private array $handlers;
 
+    private McpServer $server;
+
     /**
      * @param array<string, callable(array<string, mixed>): array<string, mixed>> $handlers
      */
@@ -248,6 +246,22 @@ final class RigmeshMcpServer
                 $this->handlers[$tool] ??= $handler;
             }
         }
+
+        $toolDefs = [];
+        foreach ($this->activeToolDefinitions as $name => $raw) {
+            $toolDefs[] = McpToolDefinition::fromArray(
+                $name,
+                $raw,
+                static fn (array $args): ?string => self::validateToolArgs($name, $args),
+            );
+        }
+
+        $this->server = new McpServer(
+            toolDefinitions: $toolDefs,
+            handlers: $this->handlers,
+            serverName: self::SERVER_NAME,
+            serverVersion: self::SERVER_VERSION,
+        );
     }
 
     /**
@@ -479,55 +493,7 @@ final class RigmeshMcpServer
      */
     public function handleLine(string $line): ?string
     {
-        $trimmed = trim($line);
-        if ($trimmed === '') {
-            return null;
-        }
-
-        try {
-            $decoded = json_decode($trimmed, true, 32, JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
-            return $this->encodeError(null, -32700, 'Parse error');
-        }
-
-        if (!is_array($decoded) || array_is_list($decoded)) {
-            return $this->encodeError(null, -32600, 'Invalid Request');
-        }
-
-        $hasId = array_key_exists('id', $decoded);
-        $id = $hasId ? $decoded['id'] : null;
-        if ($hasId && !is_int($id) && !is_string($id) && $id !== null) {
-            return $this->encodeError(null, -32600, 'Invalid Request: id must be string, integer, or null.');
-        }
-
-        if (($decoded['jsonrpc'] ?? null) !== '2.0' || !is_string($decoded['method'] ?? null) || $decoded['method'] === '') {
-            return $this->encodeError($id, -32600, 'Invalid Request');
-        }
-
-        $method = $decoded['method'];
-        $params = $decoded['params'] ?? [];
-        if (!is_array($params)) {
-            return $this->encodeError($id, -32602, 'Invalid params: expected object.');
-        }
-
-        if ($method === 'notifications/initialized') {
-            return null;
-        }
-        if (str_starts_with($method, 'notifications/') && !$hasId) {
-            return null;
-        }
-
-        if (!$hasId) {
-            return null;
-        }
-
-        return match ($method) {
-            'initialize' => $this->handleInitialize($id, $params),
-            'ping' => $this->encodeResult($id, (object) []),
-            'tools/list' => $this->handleToolsList($id),
-            'tools/call' => $this->handleToolsCall($id, $params),
-            default => $this->encodeError($id, -32601, "Method not found: {$method}"),
-        };
+        return $this->server->handleLine($line);
     }
 
     /**
@@ -538,15 +504,7 @@ final class RigmeshMcpServer
      */
     public function runStdio($in = STDIN, $out = STDOUT): int
     {
-        while (($line = fgets($in)) !== false) {
-            $response = $this->handleLine(rtrim($line, "\r\n"));
-            if ($response !== null) {
-                fwrite($out, $response . "\n");
-                fflush($out);
-            }
-        }
-
-        return 0;
+        return $this->server->runStdio($in, $out);
     }
 
     /**
@@ -657,116 +615,6 @@ final class RigmeshMcpServer
         }
 
         return self::verifyAuditEntries($entries);
-    }
-
-    /**
-     * @param array<array-key, mixed> $params
-     */
-    private function handleInitialize(int|string|null $id, array $params): string
-    {
-        $requested = is_string($params['protocolVersion'] ?? null) ? $params['protocolVersion'] : self::DEFAULT_PROTOCOL_VERSION;
-        $version = in_array($requested, self::SUPPORTED_PROTOCOL_VERSIONS, true)
-            ? $requested
-            : self::DEFAULT_PROTOCOL_VERSION;
-
-        return $this->encodeResult($id, [
-            'protocolVersion' => $version,
-            'capabilities' => [
-                'tools' => ['listChanged' => false],
-            ],
-            'serverInfo' => [
-                'name' => self::SERVER_NAME,
-                'version' => self::SERVER_VERSION,
-            ],
-        ]);
-    }
-
-    private function handleToolsList(int|string|null $id): string
-    {
-        $tools = [];
-        foreach ($this->activeToolDefinitions as $name => $def) {
-            $schema = $def['schema'];
-            if ($schema['properties'] === []) {
-                $schema['properties'] = (object) [];
-            }
-            $tools[] = [
-                'name' => $name,
-                'description' => $def['description'],
-                'inputSchema' => $schema,
-            ];
-        }
-
-        return $this->encodeResult($id, ['tools' => $tools]);
-    }
-
-    /**
-     * @param array<array-key, mixed> $params
-     */
-    private function handleToolsCall(int|string|null $id, array $params): string
-    {
-        $name = $params['name'] ?? null;
-        if (!is_string($name) || !isset($this->activeToolDefinitions[$name])) {
-            return $this->encodeError($id, -32602, 'Unknown tool.');
-        }
-
-        $allowedParamKeys = ['name', 'arguments', '_meta'];
-        foreach (array_keys($params) as $k) {
-            if (!is_string($k) || !in_array($k, $allowedParamKeys, true)) {
-                return $this->encodeError($id, -32602, "Unexpected parameter: '{$k}'.");
-            }
-        }
-
-        $rawArgs = $params['arguments'] ?? [];
-        if (!is_array($rawArgs)) {
-            return $this->encodeError($id, -32602, 'Tool arguments must be an object.');
-        }
-        if ($rawArgs !== [] && array_is_list($rawArgs)) {
-            return $this->encodeError($id, -32602, 'Tool arguments must be an object.');
-        }
-
-        $def = $this->activeToolDefinitions[$name];
-        foreach (array_keys($rawArgs) as $argKey) {
-            if (!is_string($argKey) || !in_array($argKey, $def['allowed_args'], true)) {
-                return $this->encodeError($id, -32602, "Unexpected argument '{$argKey}' for tool '{$name}'.");
-            }
-        }
-        foreach ($def['required_args'] as $reqKey) {
-            if (!array_key_exists($reqKey, $rawArgs)) {
-                return $this->encodeError($id, -32602, "Missing required argument '{$reqKey}' for tool '{$name}'.");
-            }
-        }
-
-        $typeError = self::validateToolArgs($name, $rawArgs);
-        if ($typeError !== null) {
-            return $this->encodeError($id, -32602, $typeError);
-        }
-
-        if (!isset($this->handlers[$name])) {
-            return $this->encodeError($id, -32603, "Tool '{$name}' is not configured.");
-        }
-
-        try {
-            $rawResult = ($this->handlers[$name])($rawArgs);
-        } catch (InvalidArgumentException $e) {
-            return $this->encodeError($id, -32602, self::sanitizeText($e->getMessage()));
-        } catch (Throwable $e) {
-            return $this->encodeError($id, -32603, self::sanitizeText($e->getMessage()));
-        }
-
-        $sanitized = self::deepSanitize($rawResult);
-        try {
-            $text = json_encode($sanitized, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
-            return $this->encodeError($id, -32603, 'Tool result could not be serialized.');
-        }
-
-        return $this->encodeResult($id, [
-            'content' => [
-                ['type' => 'text', 'text' => $text],
-            ],
-            'structuredContent' => $sanitized,
-            'isError' => false,
-        ]);
     }
 
     /**
@@ -916,53 +764,11 @@ final class RigmeshMcpServer
      */
     private static function deepSanitize(array $data): array
     {
-        $sanitized = PrivacySanitizer::sanitizeArray($data);
-        foreach ($sanitized as $k => $v) {
-            if (is_string($k)) {
-                $lower = strtolower(trim($k));
-                if (in_array($lower, ['local_path', 'host_path', 'root_path', 'absolute_path', 'file_path', 'state_file', 'endpoint', 'public_key_b64'], true)) {
-                    $sanitized[$k] = PrivacySanitizer::REDACTED;
-                    continue;
-                }
-            }
-            if (is_string($v)) {
-                $sanitized[$k] = self::sanitizeText($v);
-            } elseif (is_array($v)) {
-                $sanitized[$k] = self::deepSanitize($v);
-            }
-        }
-
-        return $sanitized;
+        return McpSanitizer::deepSanitize($data);
     }
 
     private static function sanitizeText(string $text): string
     {
-        $out = PrivacySanitizer::sanitizeString($text);
-        // Strip remaining generic POSIX/Windows absolute paths outside already-redacted markers.
-        $out = (string) preg_replace('/(?i)[A-Z]:\\\\(?:[^\s"\'\\\\]+\\\\)+[^\s"\'\\\\]*/', '[REDACTED_PATH]', $out);
-        $out = (string) preg_replace('/(?<![\w\[])\/(?:home|Users|tmp|var|etc|opt|root|proc|sys)\/[^\s"\']*/', '[REDACTED_PATH]', $out);
-
-        return $out;
-    }
-
-    private function encodeResult(int|string|null $id, mixed $result): string
-    {
-        return (string) json_encode([
-            'jsonrpc' => '2.0',
-            'id' => $id,
-            'result' => $result,
-        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-    }
-
-    private function encodeError(int|string|null $id, int $code, string $message): string
-    {
-        return (string) json_encode([
-            'jsonrpc' => '2.0',
-            'id' => $id,
-            'error' => [
-                'code' => $code,
-                'message' => self::sanitizeText($message),
-            ],
-        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        return McpSanitizer::sanitizeText($text);
     }
 }

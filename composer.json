@@ -223,6 +223,36 @@
                                                               "valgorithms/rigmesh-build":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-mcp",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-mcp":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-web",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-web":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-stream-avatar",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-stream-avatar":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -242,6 +272,7 @@
                     "valgorithms/rigmesh-env":  "@dev",
                     "valgorithms/rigmesh-hardware":  "@dev",
                     "valgorithms/rigmesh-jobs":  "@dev",
+                    "valgorithms/rigmesh-mcp":  "@dev",
                     "valgorithms/rigmesh-ml":  "@dev",
                     "valgorithms/rigmesh-network":  "@dev",
                     "valgorithms/rigmesh-peripherals":  "@dev",
@@ -251,9 +282,11 @@
                     "valgorithms/rigmesh-security":  "@dev",
                     "valgorithms/rigmesh-storage":  "@dev",
                     "valgorithms/rigmesh-stream":  "@dev",
+                    "valgorithms/rigmesh-stream-avatar":  "@dev",
                     "valgorithms/rigmesh-transport":  "@dev",
                     "valgorithms/rigmesh-vgpu":  "@dev",
-                    "valgorithms/rigmesh-video":  "@dev"
+                    "valgorithms/rigmesh-video":  "@dev",
+                    "valgorithms/rigmesh-web":  "@dev"
                 },
     "require-dev":  {
                         "phpunit/phpunit":  "^12.0 || ^11.5"
