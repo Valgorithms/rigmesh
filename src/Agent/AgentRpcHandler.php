@@ -21,8 +21,12 @@ final class AgentRpcHandler
     /** @var (callable(): ?string)|null */
     private $tierOverrideProvider;
 
+    /** @var (callable(): ?DoctorRunner)|null */
+    private $doctorRunnerProvider;
+
     /**
      * @param (callable(): ?string)|null $tierOverrideProvider optional CLI override for local-only MCP mode
+     * @param (callable(): ?DoctorRunner)|null $doctorRunnerProvider optional lazy provider for live bound-port diagnostics
      */
     public function __construct(
         private readonly DesktopAgentRuntime $runtime,
@@ -31,8 +35,10 @@ final class AgentRpcHandler
         private readonly TrustStore $trustStore,
         ?callable $tierOverrideProvider = null,
         private readonly ?DoctorRunner $doctorRunner = null,
+        ?callable $doctorRunnerProvider = null,
     ) {
         $this->tierOverrideProvider = $tierOverrideProvider;
+        $this->doctorRunnerProvider = $doctorRunnerProvider;
     }
 
     public function auditLogger(): AgentAuditLogger
@@ -225,13 +231,25 @@ final class AgentRpcHandler
         };
     }
 
+    private function resolveDoctorRunner(): ?DoctorRunner
+    {
+        if ($this->doctorRunnerProvider !== null) {
+            $provided = ($this->doctorRunnerProvider)();
+
+            return $provided instanceof DoctorRunner ? $provided : null;
+        }
+
+        return $this->doctorRunner;
+    }
+
     /**
      * @param array<string, mixed> $args
      * @return array<string, mixed>
      */
     private function runAgentDoctor(array $args): array
     {
-        if ($this->doctorRunner === null) {
+        $runner = $this->resolveDoctorRunner();
+        if ($runner === null) {
             return [
                 'ok' => false,
                 'error' => 'DoctorRunner is not configured on this node.',
@@ -255,7 +273,7 @@ final class AgentRpcHandler
             }
         }
 
-        return ['ok' => true, ...$this->doctorRunner->diagnose($onlyIds)->toArray()];
+        return ['ok' => true, ...$runner->diagnose($onlyIds)->toArray()];
     }
 
     /**
@@ -266,7 +284,8 @@ final class AgentRpcHandler
      */
     private function runAgentDoctorFix(array $args): array
     {
-        if ($this->doctorRunner === null) {
+        $runner = $this->resolveDoctorRunner();
+        if ($runner === null) {
             return [
                 'ok' => false,
                 'error' => 'DoctorRunner is not configured on this node.',
@@ -291,7 +310,7 @@ final class AgentRpcHandler
         }
         $dryRun = array_key_exists('dry_run', $args) ? (bool) $args['dry_run'] : false;
 
-        return ['ok' => true, ...$this->doctorRunner->fix($checkIds, $dryRun, allowElevated: false)->toArray()];
+        return ['ok' => true, ...$runner->fix($checkIds, $dryRun, allowElevated: false)->toArray()];
     }
 
     /**

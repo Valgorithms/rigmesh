@@ -205,6 +205,47 @@ final class NativeBinaryUpdater
     }
 
     /**
+     * Resolve canonical default targets matching the given binary IDs (with or without `rigmesh_` prefix).
+     *
+     * @param list<string> $ids
+     * @return list<array{
+     *   id: string,
+     *   repository: string,
+     *   pattern: string,
+     *   target_path: string,
+     *   type: string
+     * }>
+     */
+    public function targetsForIds(array $ids, bool $includeVgpuIcd = false): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $normalized = [];
+        foreach ($ids as $id) {
+            $clean = strtolower(trim($id));
+            if ($clean === '') {
+                continue;
+            }
+            $normalized[$clean] = true;
+            $stripped = preg_replace('/^rigmesh_/', '', $clean);
+            if (is_string($stripped) && $stripped !== '') {
+                $normalized[$stripped] = true;
+            }
+        }
+
+        $selected = [];
+        foreach ($this->defaultTargets($includeVgpuIcd) as $target) {
+            $tid = strtolower($target['id']);
+            if (isset($normalized[$tid]) || isset($normalized['rigmesh_' . $tid])) {
+                $selected[] = $target;
+            }
+        }
+
+        return $selected;
+    }
+
+    /**
      * @return list<array{
      *   id: string,
      *   repository: string,

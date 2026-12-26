@@ -292,7 +292,24 @@ final class DoctorIntegrationTest extends TestCase
         self::assertStringContainsString('id="doctorDryRunBtn"', $html);
         self::assertStringContainsString('data-doctor-fix="${esc(c.id)}"', $html);
         self::assertStringContainsString('data-doctor-copy="${esc(c.suggested_command)}"', $html);
+        self::assertStringContainsString('doctorLastFixWasPartial', $html);
+        self::assertStringContainsString('Disconnected — retry after reconnect.', $html);
         self::assertDoesNotMatchRegularExpression('/\bonclick\s*=/i', $html);
+    }
+
+    public function testNativeBinaryTargetsForIdsFiltersStrictly(): void
+    {
+        $updater = new \Valgorithms\Rigmesh\NativeBinaryUpdater(
+            new \Valgorithms\Rigmesh\Env\Updater\AutoUpdater(new \Valgorithms\Rigmesh\Env\Updater\GitHubReleaseFetcher()),
+            dirname(__DIR__),
+            OsEnvironment::Windows,
+        );
+        $onlyHid = $updater->targetsForIds(['rigmesh_hid_bridge']);
+        self::assertCount(1, $onlyHid);
+        self::assertSame('hid_bridge', $onlyHid[0]['id']);
+
+        $none = $updater->targetsForIds(['nonexistent_binary']);
+        self::assertSame([], $none);
     }
 
     /**

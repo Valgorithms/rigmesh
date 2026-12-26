@@ -1736,7 +1736,9 @@
   function sendJson(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
+      return true;
     }
+    return false;
   }
 
   function switchTab(tab) {
@@ -3109,6 +3111,9 @@
     }
   }
 
+  let doctorLastFixWasPartial = false;
+  let doctorKeepBannerOnNextResult = false;
+
   function setDoctorBusy(busy, label) {
     if ($('doctorRunBtn')) $('doctorRunBtn').disabled = busy;
     if ($('doctorFixSafeBtn')) $('doctorFixSafeBtn').disabled = busy;
@@ -3167,16 +3172,20 @@
   }
 
   function handleDoctorResult(msg) {
+    const keepBanner = doctorKeepBannerOnNextResult;
+    doctorKeepBannerOnNextResult = false;
     setDoctorBusy(false, msg.ok === false ? 'Diagnostics failed' : '');
     if (msg.ok === false) {
       renderDoctorReport(msg);
       return;
     }
-    if ($('doctorFixBanner')) $('doctorFixBanner').classList.add('hidden');
+    if (!keepBanner && $('doctorFixBanner')) $('doctorFixBanner').classList.add('hidden');
     renderDoctorReport(msg);
   }
 
   function handleDoctorFixResult(msg) {
+    const wasPartial = doctorLastFixWasPartial;
+    doctorLastFixWasPartial = false;
     setDoctorBusy(false, msg.ok === false ? 'Fix failed' : '');
     const banner = $('doctorFixBanner');
     if (banner) {
@@ -3191,6 +3200,14 @@
           : '';
         banner.innerHTML = `<strong>${esc(label)}:</strong> applied=${esc(s.applied ?? 0)} • verified=${esc(s.verified_fixed ?? 0)} • skipped=${esc(s.skipped ?? 0)} • failed=${esc(s.failed ?? 0)}${items}`;
       }
+    }
+    if (wasPartial && msg.ok !== false) {
+      // Per-check fix returns a subset post_report; refresh the full report without clearing the fix banner.
+      if (sendJson({ type: 'doctor_run' })) {
+        doctorKeepBannerOnNextResult = true;
+        setDoctorBusy(true, 'Refreshing full report...');
+      }
+      return;
     }
     if (msg.post_report) {
       renderDoctorReport(msg.post_report);
@@ -3379,6 +3396,9 @@
     ws.onclose = () => {
       viewerConnected = false;
       pendingLanRefreshBeforeReconnect = false;
+      doctorLastFixWasPartial = false;
+      doctorKeepBannerOnNextResult = false;
+      setDoctorBusy(false, 'Disconnected — retry after reconnect.');
       if (viewerReconnectTimer) {
         clearTimeout(viewerReconnectTimer);
         viewerReconnectTimer = null;
@@ -3593,20 +3613,31 @@
   });
   if ($('doctorRunBtn')) {
     $('doctorRunBtn').addEventListener('click', () => {
-      setDoctorBusy(true, 'Running diagnostics...');
-      sendJson({ type: 'doctor_run' });
+      if (sendJson({ type: 'doctor_run' })) {
+        setDoctorBusy(true, 'Running diagnostics...');
+      } else {
+        setDoctorBusy(false, 'Not connected — retry after reconnect.');
+      }
     });
   }
   if ($('doctorFixSafeBtn')) {
     $('doctorFixSafeBtn').addEventListener('click', () => {
-      setDoctorBusy(true, 'Applying safe fixes...');
-      sendJson({ type: 'doctor_fix', dry_run: false });
+      doctorLastFixWasPartial = false;
+      if (sendJson({ type: 'doctor_fix', dry_run: false })) {
+        setDoctorBusy(true, 'Applying safe fixes...');
+      } else {
+        setDoctorBusy(false, 'Not connected — retry after reconnect.');
+      }
     });
   }
   if ($('doctorDryRunBtn')) {
     $('doctorDryRunBtn').addEventListener('click', () => {
-      setDoctorBusy(true, 'Running dry-run...');
-      sendJson({ type: 'doctor_fix', dry_run: true });
+      doctorLastFixWasPartial = false;
+      if (sendJson({ type: 'doctor_fix', dry_run: true })) {
+        setDoctorBusy(true, 'Running dry-run...');
+      } else {
+        setDoctorBusy(false, 'Not connected — retry after reconnect.');
+      }
     });
   }
   if ($('doctorChecksWrap')) {
@@ -3615,8 +3646,13 @@
       if (!target) return;
       const fixId = target.getAttribute('data-doctor-fix');
       if (fixId) {
-        setDoctorBusy(true, `Fixing ${fixId}...`);
-        sendJson({ type: 'doctor_fix', check_ids: [fixId], dry_run: false });
+        doctorLastFixWasPartial = true;
+        if (sendJson({ type: 'doctor_fix', check_ids: [fixId], dry_run: false })) {
+          setDoctorBusy(true, `Fixing ${fixId}...`);
+        } else {
+          doctorLastFixWasPartial = false;
+          setDoctorBusy(false, 'Not connected — retry after reconnect.');
+        }
         return;
       }
       const copyCmd = target.getAttribute('data-doctor-copy');

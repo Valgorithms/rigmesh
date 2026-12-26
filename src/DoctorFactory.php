@@ -58,42 +58,45 @@ final class DoctorFactory
     public static function buildNativeBinarySyncCallback(NativeBinaryUpdater $updater): callable
     {
         return static function (bool $dryRun, array $missingIds) use ($updater): array {
+            $filtered = $updater->targetsForIds($missingIds, includeVgpuIcd: false);
+            if ($filtered === []) {
+                return [
+                    'applied' => false,
+                    'actions' => [],
+                    'message' => 'No matching prebuilt release targets found for missing binaries.',
+                ];
+            }
+
             $res = $updater->sync(
                 includeVgpuIcd: false,
                 dryRun: $dryRun,
+                targetsOverride: $filtered,
             );
 
             $actions = [];
             $applied = false;
+            $updatedCount = 0;
             $items = is_array($res['results'] ?? null) ? $res['results'] : [];
-            $wanted = array_map(
-                static fn (string $id): string => preg_replace('/^rigmesh_/', '', $id) ?? $id,
-                $missingIds,
-            );
             foreach ($items as $id => $entry) {
                 if (!is_array($entry)) {
                     continue;
                 }
                 $key = (string) $id;
-                if ($wanted !== [] && !in_array($key, $wanted, true) && !in_array('rigmesh_' . $key, $missingIds, true)) {
-                    continue;
-                }
                 $status = (string) ($entry['status'] ?? 'unknown');
                 $msg = (string) ($entry['message'] ?? '');
                 $actions[] = "{$key}: {$status}" . ($msg !== '' ? " ({$msg})" : '');
                 if (($entry['applied'] ?? false) === true) {
                     $applied = true;
+                    $updatedCount++;
                 }
             }
-
-            $updatedCount = (int) ($res['updated_count'] ?? ($applied ? 1 : 0));
 
             return [
                 'applied' => !$dryRun && $applied,
                 'actions' => $actions,
                 'message' => $dryRun
-                    ? 'Dry run evaluated native binary release targets.'
-                    : "Synced {$updatedCount} native binary target(s).",
+                    ? 'Dry run evaluated ' . count($filtered) . ' missing native binary target(s).'
+                    : "Synced {$updatedCount} of " . count($filtered) . ' missing native binary target(s).',
             ];
         };
     }
