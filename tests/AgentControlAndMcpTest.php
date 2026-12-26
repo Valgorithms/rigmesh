@@ -145,6 +145,37 @@ final class AgentControlAndMcpTest extends TestCase
         $mcpVerified = RigmeshMcpServer::verifyAuditFile($logger->filePath());
         self::assertTrue($mcpVerified['verified']);
 
+        // Shuffled top-level and args_summary keys (matching JVM org.json.JSONObject wire order) still verify.
+        $origEntries = array_map(
+            static fn (string $l): array => json_decode($l, true),
+            file($logger->filePath(), FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [],
+        );
+        $shuffled = [];
+        foreach ($origEntries as $entry) {
+            $keys = array_keys($entry);
+            $rev = array_reverse($keys);
+            $copy = [];
+            foreach ($rev as $k) {
+                $v = $entry[$k];
+                if ($k === 'args_summary' && is_array($v) && $v !== [] && !array_is_list($v)) {
+                    $vKeys = array_reverse(array_keys($v));
+                    $vRev = [];
+                    foreach ($vKeys as $vk) {
+                        $vRev[$vk] = $v[$vk];
+                    }
+                    $v = $vRev;
+                }
+                $copy[$k] = $v;
+            }
+            $shuffled[] = $copy;
+        }
+        self::assertTrue(RigmeshMcpServer::verifyAuditEntries($shuffled)['verified']);
+
+        // Injecting an unexpected extra key fails verification even with valid original hash.
+        $withExtra = $shuffled;
+        $withExtra[0]['injected'] = 'evil';
+        self::assertFalse(RigmeshMcpServer::verifyAuditEntries($withExtra)['verified']);
+
         // Tamper with the log and confirm verification catches it.
         $lines = file($logger->filePath(), FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         self::assertIsArray($lines);

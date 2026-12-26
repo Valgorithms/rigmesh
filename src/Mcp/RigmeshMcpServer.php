@@ -1080,7 +1080,40 @@ final class RigmeshMcpServer
                 $declaredHash = is_string($copy['hash'] ?? null) ? $copy['hash'] : '';
                 unset($copy['hash']);
                 $expectedHash = hash('sha256', (string) json_encode($copy, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
-                if ($declaredHash === '' || !hash_equals($expectedHash, $declaredHash)) {
+                $matched = $declaredHash !== '' && hash_equals($expectedHash, $declaredHash);
+                if (!$matched && $declaredHash !== '' && ($copy['schema'] ?? null) === 'rigmesh.agent_audit.v1') {
+                    $canonicalKeys = [
+                        'schema',
+                        'prev_hash',
+                        'ts_unix',
+                        'actor_peer_id',
+                        'op',
+                        'tier_active',
+                        'allowed',
+                        'reason',
+                        'args_summary',
+                        'provenance',
+                    ];
+                    if (count($copy) === count($canonicalKeys)) {
+                        $canonical = [];
+                        $allPresent = true;
+                        foreach ($canonicalKeys as $ck) {
+                            if (!array_key_exists($ck, $copy)) {
+                                $allPresent = false;
+                                break;
+                            }
+                            $canonical[$ck] = $copy[$ck];
+                        }
+                        if ($allPresent) {
+                            if (is_array($canonical['args_summary']) && $canonical['args_summary'] !== [] && !array_is_list($canonical['args_summary'])) {
+                                ksort($canonical['args_summary']);
+                            }
+                            $canonicalHash = hash('sha256', (string) json_encode($canonical, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                            $matched = hash_equals($canonicalHash, $declaredHash);
+                        }
+                    }
+                }
+                if (!$matched) {
                     $errors[] = "entry {$idx}: hash mismatch";
                     break;
                 }

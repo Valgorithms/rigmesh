@@ -199,6 +199,8 @@ final class AgentAuditLogger
             }
         }
 
+        ksort($summary);
+
         return McpSanitizer::deepSanitize($summary);
     }
 
