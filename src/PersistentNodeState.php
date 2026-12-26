@@ -486,7 +486,13 @@ final class PersistentNodeState
      *   default_bitrate_kbps: int,
      *   default_preset: string,
      *   default_filter: string,
-     *   integer_scale: bool
+     *   integer_scale: bool,
+     *   lan_discovery_mode: string,
+     *   auto_refresh_lan_endpoints: bool,
+     *   auto_reconnect: bool,
+     *   auto_reconnect_peer_id: string,
+     *   unattended_control: bool,
+     *   last_connected_peer_id: string
      * }
      */
     public function loadDesktopPrefs(): array
@@ -500,6 +506,12 @@ final class PersistentNodeState
             'default_preset' => StreamPresets::ID_SMOOTH_DEFAULT,
             'default_filter' => StreamPresets::FILTER_LINEAR,
             'integer_scale' => false,
+            'lan_discovery_mode' => LanPairingService::DISCOVERY_MODE_ALL,
+            'auto_refresh_lan_endpoints' => true,
+            'auto_reconnect' => false,
+            'auto_reconnect_peer_id' => '',
+            'unattended_control' => false,
+            'last_connected_peer_id' => '',
         ];
         $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
         if (!is_file($path)) {
@@ -516,6 +528,14 @@ final class PersistentNodeState
             'default_preset' => StreamPresets::normalizePresetId((string) ($data['default_preset'] ?? $defaults['default_preset'])),
             'default_filter' => StreamPresets::normalizeFilter((string) ($data['default_filter'] ?? $defaults['default_filter'])),
             'integer_scale' => (bool) ($data['integer_scale'] ?? $defaults['integer_scale']),
+            'lan_discovery_mode' => LanPairingService::normalizeDiscoveryMode((string) ($data['lan_discovery_mode'] ?? $defaults['lan_discovery_mode'])),
+            'auto_refresh_lan_endpoints' => array_key_exists('auto_refresh_lan_endpoints', $data)
+                ? (bool) $data['auto_refresh_lan_endpoints']
+                : $defaults['auto_refresh_lan_endpoints'],
+            'auto_reconnect' => (bool) ($data['auto_reconnect'] ?? $defaults['auto_reconnect']),
+            'auto_reconnect_peer_id' => substr(trim((string) ($data['auto_reconnect_peer_id'] ?? $defaults['auto_reconnect_peer_id'])), 0, 64),
+            'unattended_control' => (bool) ($data['unattended_control'] ?? $defaults['unattended_control']),
+            'last_connected_peer_id' => substr(trim((string) ($data['last_connected_peer_id'] ?? $defaults['last_connected_peer_id'])), 0, 64),
         ];
     }
 
@@ -549,6 +569,24 @@ final class PersistentNodeState
             'integer_scale' => array_key_exists('integer_scale', $prefs)
                 ? (bool) $prefs['integer_scale']
                 : $current['integer_scale'],
+            'lan_discovery_mode' => array_key_exists('lan_discovery_mode', $prefs)
+                ? LanPairingService::normalizeDiscoveryMode((string) $prefs['lan_discovery_mode'])
+                : $current['lan_discovery_mode'],
+            'auto_refresh_lan_endpoints' => array_key_exists('auto_refresh_lan_endpoints', $prefs)
+                ? (bool) $prefs['auto_refresh_lan_endpoints']
+                : $current['auto_refresh_lan_endpoints'],
+            'auto_reconnect' => array_key_exists('auto_reconnect', $prefs)
+                ? (bool) $prefs['auto_reconnect']
+                : $current['auto_reconnect'],
+            'auto_reconnect_peer_id' => array_key_exists('auto_reconnect_peer_id', $prefs)
+                ? substr(trim((string) $prefs['auto_reconnect_peer_id']), 0, 64)
+                : $current['auto_reconnect_peer_id'],
+            'unattended_control' => array_key_exists('unattended_control', $prefs)
+                ? (bool) $prefs['unattended_control']
+                : $current['unattended_control'],
+            'last_connected_peer_id' => array_key_exists('last_connected_peer_id', $prefs)
+                ? substr(trim((string) $prefs['last_connected_peer_id']), 0, 64)
+                : $current['last_connected_peer_id'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
     }

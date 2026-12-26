@@ -1237,7 +1237,13 @@ if ($cmd === 'serve') {
     $label = $opts['values']['label'] ?? ($osEnv->value . '-node');
     $ipcState = isset($opts['values']['ipc-state']) ? trim($opts['values']['ipc-state']) : null;
     $verifyEncoders = isset($opts['flags']['verify-encoders']);
-    $liveHid = isset($opts['flags']['live-hid']);
+    $serveDesktopPrefs = $state->loadDesktopPrefs();
+    $liveHid = ($serveDesktopPrefs['unattended_control'] || $serveDesktopPrefs['live_hid']);
+    if (isset($opts['flags']['live-hid'])) {
+        $liveHid = true;
+    } elseif (isset($opts['flags']['dry-run-hid'])) {
+        $liveHid = false;
+    }
     $noUdp = isset($opts['flags']['no-udp']);
     $noDiscovery = isset($opts['flags']['no-discovery']);
     $openPair = isset($opts['flags']['pair']);
@@ -1684,6 +1690,7 @@ if ($cmd === 'serve') {
     $discoveryAddr = null;
     if (!$noDiscovery) {
         $lanPairing = new LanPairingService($identity, $state, $trustStore, $label, $osEnv, $boundTcpPort);
+        $lanPairing->setDiscoveryMode($serveDesktopPrefs['lan_discovery_mode']);
         $lanPairing->syncPairingWindowFromDisk();
         if ($openPair) {
             $window = $lanPairing->openPairingWindow(null, $pairTtl, LanPairingService::MAX_PIN_ATTEMPTS, persistWindowFile: false);
@@ -2358,7 +2365,7 @@ if ($cmd === 'desktop') {
     $streamPresetId = $desktopPresetMeta['id'] ?? $desktopPrefs['default_preset'];
     $streamFilter = (string) ($desktopPresetMeta['filter'] ?? $desktopPrefs['default_filter']);
     $streamIntegerScale = (bool) ($desktopPresetMeta['integer_scale'] ?? $desktopPrefs['integer_scale']);
-    $liveHid = $desktopPrefs['live_hid'];
+    $liveHid = ($desktopPrefs['unattended_control'] || $desktopPrefs['live_hid']);
     if (isset($opts['flags']['live-hid'])) {
         $liveHid = true;
     } elseif (isset($opts['flags']['dry-run-hid'])) {
@@ -2802,6 +2809,7 @@ if ($cmd === 'desktop') {
 
         if ($hostListening && !$noDiscovery) {
             $lanPairing = new LanPairingService($identity, $state, $trustStore, $label, $osEnv, $boundTcpPort);
+            $lanPairing->setDiscoveryMode($desktopPrefs['lan_discovery_mode']);
             $lanPairing->syncPairingWindowFromDisk();
             $discPort = $discoveryPortOpt ?? (str_ends_with($listen, ':0') ? 0 : LanPairingService::DEFAULT_DISCOVERY_PORT);
             $boundDiscoveryPort = $discPort > 0 ? $discPort : LanPairingService::DEFAULT_DISCOVERY_PORT;
@@ -3060,6 +3068,7 @@ if ($cmd === 'desktop') {
             $autoUpdateInterval,
             $updateWatcher,
             &$lanPairing,
+            $state,
         ): array {
             $activeCap = $liveVideoStreamer?->captureSource() ?? $captureSource;
             $activeEnc = $liveVideoStreamer?->activeEncoder() ?? $streamEncoderName;
@@ -3070,6 +3079,7 @@ if ($cmd === 'desktop') {
                 'tcp_address' => $tcpAddr,
                 'udp_address' => $udpAddr,
                 'lan_discovery_address' => $discoveryAddr,
+                'lan_discovery_mode' => $lanPairing !== null ? $lanPairing->discoveryMode() : $state->loadDesktopPrefs()['lan_discovery_mode'],
                 'hid_mode' => $injector->modeLabel(),
                 'hid_live' => $injector->isLiveMode(),
                 'has_native_hid' => $injector->hasNativeBinary(),
@@ -3087,6 +3097,12 @@ if ($cmd === 'desktop') {
                     'expires_at_unix' => 0,
                 ],
             ];
+        },
+        'set_discovery_mode' => static function (string $mode) use (&$lanPairing): array {
+            $normalized = LanPairingService::normalizeDiscoveryMode($mode);
+            $lanPairing?->setDiscoveryMode($normalized);
+
+            return ['ok' => true, 'lan_discovery_mode' => $normalized];
         },
         'toggle_live_hid' => static function (bool $live) use ($injector): array {
             if ($live && !$injector->hasNativeBinary()) {
@@ -3121,13 +3137,17 @@ if ($cmd === 'desktop') {
 
             return ['ok' => true];
         },
-        'lan_discover' => static function () use ($identity, $label, $osEnv, $boundDiscoveryPort, $boundTcpPort): array {
+        'lan_discover' => static function () use ($identity, $state, $label, $osEnv, $boundDiscoveryPort, $boundTcpPort): array {
             try {
                 $peers = LanPairingService::discoverPeers($identity, $label, $osEnv, $boundDiscoveryPort, 1.8, [], $boundTcpPort);
+                $updatedCount = 0;
+                if ($state->loadDesktopPrefs()['auto_refresh_lan_endpoints']) {
+                    $updatedCount = LanPairingService::refreshPairedEndpoints($state, $state->loadTrustStore(), $peers);
+                }
 
-                return ['ok' => true, 'peers' => $peers];
+                return ['ok' => true, 'peers' => $peers, 'endpoints_updated' => $updatedCount];
             } catch (Throwable $e) {
-                return ['ok' => false, 'peers' => [], 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
+                return ['ok' => false, 'peers' => [], 'endpoints_updated' => 0, 'error' => PrivacySanitizer::sanitizeString($e->getMessage())];
             }
         },
         'lan_pair_join' => static function (string $host, string $pin, int $discPort, ?string $expectedPeerId) use ($identity, $state, $label, $osEnv, $boundTcpPort): array {

@@ -1470,6 +1470,42 @@
         </div>
 
         <div class="card">
+          <h2>Automation, Discovery &amp; Unattended Control</h2>
+          <p class="card-sub">Settings persist across restarts. When pairing window is open, new devices can still pair with the 6-digit PIN.</p>
+          <div class="form-row" style="align-items:center;margin-bottom:10px;">
+            <label for="discoveryModeSelect" style="min-width:170px;font-size:13px;color:var(--muted);">LAN discovery replies</label>
+            <select id="discoveryModeSelect" style="max-width:260px;">
+              <option value="all">All LAN devices</option>
+              <option value="paired_only">Paired devices only</option>
+              <option value="off">Off (PIN pairing window only)</option>
+            </select>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+            <label class="dsp-check-label" style="font-size:13px;gap:8px;">
+              <input id="autoRefreshLanChk" type="checkbox" checked />
+              <span>Auto-refresh paired device IPs during LAN scans</span>
+            </label>
+            <label class="dsp-check-label" style="font-size:13px;gap:8px;">
+              <input id="autoReconnectChk" type="checkbox" />
+              <span>Automatically reconnect viewer to paired host</span>
+            </label>
+          </div>
+          <div class="form-row" style="align-items:center;margin-bottom:10px;">
+            <label for="autoReconnectPeerSelect" style="min-width:170px;font-size:13px;color:var(--muted);">Reconnect target</label>
+            <select id="autoReconnectPeerSelect" style="max-width:320px;">
+              <option value="">Last connected paired device</option>
+            </select>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px;">
+            <label class="dsp-check-label" style="font-size:13px;gap:8px;">
+              <input id="unattendedControlChk" type="checkbox" />
+              <span>Allow unattended remote control on startup (keeps Live OS Input enabled; Emergency Stop always overrides)</span>
+            </label>
+          </div>
+          <div class="mono" id="automationPrefsStatus"></div>
+        </div>
+
+        <div class="card">
           <h2>Live Activity Log</h2>
           <div class="log-list" id="logList"></div>
         </div>
@@ -1524,6 +1560,13 @@
   let ws = null;
   let reconnectTimer = null;
   let autoPeerHandled = false;
+  let manualViewerDisconnect = false;
+  let autoConnectAttempted = false;
+  let viewerReconnectTimer = null;
+  let viewerReconnectAttempt = 0;
+  let lastViewerTarget = '';
+  let pendingLanRefreshBeforeReconnect = false;
+  const VIEWER_RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
   let currentTab = 'devices';
   let desktopState = null;
   let probeMap = new Map();
@@ -1696,12 +1739,81 @@
     };
   }
 
-  function connectToPeer(target) {
+  function resolveAutoReconnectTarget(st) {
+    if (!st || !st.prefs || !Array.isArray(st.peers)) return '';
+    const wanted = String(st.prefs.auto_reconnect_peer_id || '').trim() || String(st.prefs.last_connected_peer_id || '').trim();
+    if (!wanted) return '';
+    const match = st.peers.find((p) => p && p.peer_id === wanted && String(p.endpoint || '').trim() !== '');
+    return match ? match.peer_id : '';
+  }
+
+  function updateAutomationStatusText(st, extraNote = '') {
+    const el = $('automationPrefsStatus');
+    if (!el) return;
+    if (extraNote) {
+      el.textContent = extraNote;
+      return;
+    }
+    const prefs = (st && st.prefs) ? st.prefs : {};
+    const host = (st && st.local && st.local.host) ? st.local.host : {};
+    const targetId = String(prefs.auto_reconnect_peer_id || '').trim() || String(prefs.last_connected_peer_id || '').trim();
+    const targetPeer = (st && Array.isArray(st.peers)) ? st.peers.find((p) => p && p.peer_id === targetId) : null;
+    const targetLabel = targetPeer ? (targetPeer.label || targetPeer.peer_id.slice(0, 12)) : (targetId ? targetId.slice(0, 12) : 'none yet');
+    const mode = host.lan_discovery_mode || prefs.lan_discovery_mode || 'all';
+    const unattendedText = prefs.unattended_control ? 'on' : 'off';
+    const reconnectText = prefs.auto_reconnect ? `on (${targetLabel})` : 'off';
+    el.textContent = `Discovery: ${mode} • Auto-reconnect: ${reconnectText} • Unattended control: ${unattendedText}`;
+  }
+
+  function cancelViewerReconnect() {
+    if (viewerReconnectTimer) {
+      clearTimeout(viewerReconnectTimer);
+      viewerReconnectTimer = null;
+    }
+    viewerReconnectAttempt = 0;
+    pendingLanRefreshBeforeReconnect = false;
+  }
+
+  function scheduleViewerReconnect(reasonText) {
+    if (manualViewerDisconnect || quitting || !desktopState || !desktopState.prefs || !desktopState.prefs.auto_reconnect) {
+      return;
+    }
+    const target = lastViewerTarget || resolveAutoReconnectTarget(desktopState);
+    if (!target || viewerReconnectTimer || pendingLanRefreshBeforeReconnect) {
+      return;
+    }
+    const delayMs = VIEWER_RECONNECT_DELAYS_MS[Math.min(viewerReconnectAttempt, VIEWER_RECONNECT_DELAYS_MS.length - 1)];
+    viewerReconnectAttempt += 1;
+    const sec = Math.max(1, Math.round(delayMs / 1000));
+    const note = `${reasonText || 'Disconnected'} — reconnecting to ${target} in ${sec}s...`;
+    showViewerBanner(note, true);
+    updateAutomationStatusText(desktopState, note);
+    viewerReconnectTimer = setTimeout(() => {
+      viewerReconnectTimer = null;
+      if (viewerConnected || manualViewerDisconnect || quitting || !desktopState?.prefs?.auto_reconnect) {
+        return;
+      }
+      if (desktopState.prefs.auto_refresh_lan_endpoints) {
+        pendingLanRefreshBeforeReconnect = true;
+        updateAutomationStatusText(desktopState, `Scanning LAN to refresh paired endpoint before reconnecting to ${target}...`);
+        sendJson({ type: 'lan_discover' });
+      } else {
+        connectToPeer(target, { isAuto: true });
+      }
+    }, delayMs);
+  }
+
+  function connectToPeer(target, opts = {}) {
     const clean = (target || '').trim();
     if (!clean) {
       showToast('Select a paired device or enter host:port first.');
       return;
     }
+    if (!opts.isAuto) {
+      manualViewerDisconnect = false;
+      cancelViewerReconnect();
+    }
+    lastViewerTarget = clean;
     if (profileApplyTimer) {
       clearTimeout(profileApplyTimer);
       profileApplyTimer = null;
@@ -1709,7 +1821,8 @@
     autoModeSetForSession = false;
     switchTab('viewer');
     $('targetInput').value = clean;
-    $('peerSelect').value = clean;
+    const peerOptMatch = [...$('peerSelect').options].find((o) => o.value === clean || o.dataset.peerId === clean);
+    if (peerOptMatch) $('peerSelect').value = peerOptMatch.value;
     resetDecoder(true);
     const prof = selectedViewerProfile();
     showViewerBanner(`Connecting encrypted UDP stream to ${clean} (${prof.width}x${prof.height} @ ${prof.fps} fps, ${Math.round(prof.bitrate / 1000)} Mbps, ${prof.filter})...`);
@@ -1812,6 +1925,34 @@
       }
     }
 
+    // Sync automation, discovery & unattended control preferences
+    if (st.prefs) {
+      const discSel = $('discoveryModeSelect');
+      const modeVal = st.prefs.lan_discovery_mode || 'all';
+      if (discSel && [...discSel.options].some((o) => o.value === modeVal)) {
+        discSel.value = modeVal;
+      }
+      if ($('autoRefreshLanChk')) $('autoRefreshLanChk').checked = st.prefs.auto_refresh_lan_endpoints !== false;
+      if ($('autoReconnectChk')) $('autoReconnectChk').checked = Boolean(st.prefs.auto_reconnect);
+      if ($('unattendedControlChk')) $('unattendedControlChk').checked = Boolean(st.prefs.unattended_control);
+      const rcSel = $('autoReconnectPeerSelect');
+      if (rcSel) {
+        const wanted = String(st.prefs.auto_reconnect_peer_id || '');
+        rcSel.innerHTML = '<option value="">Last connected paired device</option>';
+        for (const peer of st.peers || []) {
+          if (!peer || !peer.peer_id) continue;
+          const opt = document.createElement('option');
+          opt.value = peer.peer_id;
+          opt.textContent = `${peer.label || peer.peer_id.slice(0, 12)}${peer.endpoint ? ' (' + peer.endpoint + ')' : ' (no endpoint)'}`;
+          rcSel.appendChild(opt);
+        }
+        rcSel.value = [...rcSel.options].some((o) => o.value === wanted) ? wanted : '';
+      }
+      if (!viewerReconnectTimer && !pendingLanRefreshBeforeReconnect) {
+        updateAutomationStatusText(st);
+      }
+    }
+
     // Pairing window box
     const pairing = host.pairing || {};
     if (pairing.open && pairing.formatted_pin) {
@@ -1846,6 +1987,16 @@
     if (initialPeerParam && !autoPeerHandled) {
       autoPeerHandled = true;
       setTimeout(() => connectToPeer(initialPeerParam), 150);
+    } else if (!initialPeerParam && !autoConnectAttempted && !viewerConnected && !manualViewerDisconnect && st.prefs && st.prefs.auto_reconnect) {
+      const autoTarget = resolveAutoReconnectTarget(st);
+      if (autoTarget) {
+        autoConnectAttempted = true;
+        setTimeout(() => {
+          if (!viewerConnected && !manualViewerDisconnect && desktopState?.prefs?.auto_reconnect) {
+            connectToPeer(autoTarget, { isAuto: true });
+          }
+        }, 200);
+      }
     }
   }
 
@@ -2470,6 +2621,7 @@
     for (const peer of peers || []) {
       const opt = document.createElement('option');
       opt.value = peer.label || peer.peer_id;
+      opt.dataset.peerId = peer.peer_id || '';
       opt.textContent = `${peer.label}${peer.endpoint ? ' (' + peer.endpoint + ')' : ''}`;
       sel.appendChild(opt);
     }
@@ -2607,7 +2759,14 @@
       resetDecoder(true);
       $('viewerStats').textContent = st.error ? `Error: ${st.error}` : 'Disconnected';
       showViewerBanner(st.error ? `Connection error: ${st.error}` : 'Select a paired device and click Connect.');
+      if (!manualViewerDisconnect && (wasConnected || (st.error && lastViewerTarget !== ''))) {
+        scheduleViewerReconnect(st.error || 'Connection lost');
+      }
     } else {
+      cancelViewerReconnect();
+      if (desktopState && desktopState.prefs && !viewerReconnectTimer) {
+        updateAutomationStatusText(desktopState);
+      }
       if (!wasConnected && !autoModeSetForSession) {
         autoModeSetForSession = true;
         if (!$('targetInput').value && st.target_label) $('targetInput').value = st.target_label;
@@ -2708,8 +2867,25 @@
               <button class="primary small" data-disc-pair="${esc(p.peer_id)}" data-disc-host="${esc(p.host)}" data-disc-port="${esc(p.discovery_port || 45121)}">Pair</button>
             </div>`).join('');
         }
+        if (pendingLanRefreshBeforeReconnect) {
+          pendingLanRefreshBeforeReconnect = false;
+          if (!viewerConnected && !manualViewerDisconnect && !quitting && desktopState?.prefs?.auto_reconnect) {
+            const target = resolveAutoReconnectTarget(desktopState) || lastViewerTarget;
+            if (target) {
+              connectToPeer(target, { isAuto: true });
+            }
+          }
+        }
         break;
       }
+      case 'prefs_saved':
+        if (msg.prefs) {
+          if (desktopState) desktopState.prefs = msg.prefs;
+          if (!viewerReconnectTimer && !pendingLanRefreshBeforeReconnect) {
+            updateAutomationStatusText({ ...(desktopState || {}), prefs: msg.prefs });
+          }
+        }
+        break;
       case 'pair_join_result':
         $('pairJoinStatus').textContent = msg.ok
           ? `Paired with ${msg.label || msg.peer_id}!`
@@ -2999,6 +3175,11 @@
     };
     ws.onclose = () => {
       viewerConnected = false;
+      pendingLanRefreshBeforeReconnect = false;
+      if (viewerReconnectTimer) {
+        clearTimeout(viewerReconnectTimer);
+        viewerReconnectTimer = null;
+      }
       syncAudioMeterPolling();
       if (window.__rigmeshStopAudio) window.__rigmeshStopAudio();
       if (quitting) return;
@@ -3164,6 +3345,26 @@
     });
   });
 
+  // Automation, discovery & unattended control preferences
+  $('discoveryModeSelect').addEventListener('change', () => {
+    sendJson({ type: 'save_prefs', lan_discovery_mode: $('discoveryModeSelect').value });
+  });
+  $('autoRefreshLanChk').addEventListener('change', () => {
+    sendJson({ type: 'save_prefs', auto_refresh_lan_endpoints: $('autoRefreshLanChk').checked });
+  });
+  $('autoReconnectChk').addEventListener('change', () => {
+    if (!$('autoReconnectChk').checked) {
+      cancelViewerReconnect();
+    }
+    sendJson({ type: 'save_prefs', auto_reconnect: $('autoReconnectChk').checked });
+  });
+  $('autoReconnectPeerSelect').addEventListener('change', () => {
+    sendJson({ type: 'save_prefs', auto_reconnect_peer_id: $('autoReconnectPeerSelect').value });
+  });
+  $('unattendedControlChk').addEventListener('change', () => {
+    sendJson({ type: 'save_prefs', unattended_control: $('unattendedControlChk').checked });
+  });
+
   // Viewer controls
   if (audioBtnEl) {
     audioBtnEl.addEventListener('click', () => setAudioEnabled(!audioEnabled));
@@ -3208,6 +3409,8 @@
   });
   $('connectBtn').addEventListener('click', () => connectToPeer($('targetInput').value || $('peerSelect').value));
   $('disconnectBtn').addEventListener('click', () => {
+    manualViewerDisconnect = true;
+    cancelViewerReconnect();
     clearTouchGestureState();
     flushPendingMouse(true);
     flushPendingAbs(true);
