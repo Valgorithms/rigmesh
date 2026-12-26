@@ -123,6 +123,11 @@ while true; do
     git -C "$REPO_ROOT" pull --ff-only origin master >>"$LOG_FILE" 2>&1 || true
     git -C "$REPO_ROOT" submodule update --init --recursive >>"$LOG_FILE" 2>&1 || true
     AFTER_HEAD="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "$BEFORE_HEAD" != "$AFTER_HEAD" || ! -f "$REPO_ROOT/vendor/autoload.php" ]]; then
+      if command -v composer >/dev/null 2>&1; then
+        rm -f "$REPO_ROOT/composer.lock" && rm -rf "$REPO_ROOT/vendor/valgorithms" && composer --working-dir="$REPO_ROOT" install --no-interaction >>"$LOG_FILE" 2>&1 || true
+      fi
+    fi
     if [[ "$BEFORE_HEAD" == "$AFTER_HEAD" ]]; then
       sleep 60
     else
