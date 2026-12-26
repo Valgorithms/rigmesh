@@ -246,6 +246,21 @@ function findAudioEngineBinary(string $root): ?string
     return null;
 }
 
+function findTunBridgeBinary(string $root): ?string
+{
+    foreach ([
+        $root . '/components/rigmesh-network/native/tun_bridge/build/Release/rigmesh_tun_bridge.exe',
+        $root . '/components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge.exe',
+        $root . '/components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge',
+    ] as $candidate) {
+        if (is_file($candidate)) {
+            return $candidate;
+        }
+    }
+
+    return null;
+}
+
 function createAudioDriver(string $root, string $peerId, OsEnvironment $osEnv): AudioDriverInterface
 {
     $virtualDriver = new VirtualAudioDriver($peerId, $osEnv);
@@ -3918,6 +3933,7 @@ if ($cmd === 'validate-hardware') {
     $benchEncoders = false;
     $liveHid = false;
     $hidBin = null;
+    $tunBin = null;
     $stun = null;
     $stun2 = null;
     $udpPeer = null;
@@ -3933,6 +3949,8 @@ if ($cmd === 'validate-hardware') {
             $liveHid = true;
         } elseif ($arg === '--hid-bin' && isset($cmdArgs[$i + 1])) {
             $hidBin = $cmdArgs[++$i];
+        } elseif ($arg === '--tun-bin' && isset($cmdArgs[$i + 1])) {
+            $tunBin = $cmdArgs[++$i];
         } elseif ($arg === '--stun' && isset($cmdArgs[$i + 1])) {
             $stun = $cmdArgs[++$i];
         } elseif ($arg === '--stun2' && isset($cmdArgs[$i + 1])) {
@@ -3951,12 +3969,16 @@ if ($cmd === 'validate-hardware') {
     if ($hidBin === null) {
         $hidBin = findHidBridgeBinary($root);
     }
+    if ($tunBin === null) {
+        $tunBin = findTunBridgeBinary($root);
+    }
 
     $harness = new \Valgorithms\Rigmesh\Bench\HardwareValidationHarness($osEnv);
     $report = $harness->run([
         'bench_encoders' => $benchEncoders,
         'hid_bin' => $hidBin,
         'live_hid' => $liveHid,
+        'tun_bin' => $tunBin,
         'stun' => $stun,
         'stun2' => $stun2,
         'udp_peer' => $udpPeer,
@@ -4107,7 +4129,7 @@ if ($cmd === 'serve-network') {
         fwrite(STDOUT, "  --allow-proxy                   Enable internet exit proxy (default: disabled)\n");
         fwrite(STDOUT, "  --allow-proxy-ports=<csv|all>   Allowed proxy ports (default: 80,443; 'all' for unrestricted public ports)\n");
         fwrite(STDOUT, "  --allow-vpn                     Enable L3 VPN exit routing (default: disabled)\n");
-        fwrite(STDOUT, "  --tun-bridge=<path>             Optional native rigmesh_tun_bridge binary for --allow-vpn\n");
+        fwrite(STDOUT, "  --tun-bridge=<path|auto>        Optional native rigmesh_tun_bridge binary ('auto' finds installed build) for --allow-vpn\n");
         fwrite(STDOUT, "  --grant-peer=<label_or_id>      Repeatable paired owner peer granted matching net_* scopes\n");
         fwrite(STDOUT, "  --persist-grants                Persist --grant-peer scope grants to trust.json\n");
         fwrite(STDOUT, "  --max-streams=<n>               Max concurrent net streams (default: 64)\n");
@@ -4132,6 +4154,14 @@ if ($cmd === 'serve-network') {
     $tunBridgePath = isset($opts['values']['tun-bridge']) && trim($opts['values']['tun-bridge']) !== ''
         ? trim($opts['values']['tun-bridge'])
         : null;
+    if ($tunBridgePath !== null && strtolower($tunBridgePath) === 'auto') {
+        $resolvedTunBridge = findTunBridgeBinary($root);
+        if ($resolvedTunBridge === null) {
+            fwrite(STDERR, 'No native rigmesh_tun_bridge binary found for --tun-bridge=auto (run `php bin/rigmesh update-binaries` or build components/rigmesh-network/native/tun_bridge).' . PHP_EOL);
+            exit(1);
+        }
+        $tunBridgePath = $resolvedTunBridge;
+    }
 
     $maxStreams = max(1, (int) ($opts['values']['max-streams'] ?? 64));
     $maxBitrateKbps = max(1, (int) ($opts['values']['max-bitrate-kbps'] ?? 25_000));

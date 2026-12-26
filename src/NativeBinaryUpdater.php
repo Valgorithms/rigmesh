@@ -13,7 +13,7 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
 /**
  * Downloads, SHA-256 verifies, atomically swaps, and health-checks prebuilt native binaries
- * (HID bridge and optional Vulkan ICD proxy) published on GitHub Releases.
+ * (HID bridge, stream host, audio engine, TUN bridge, and optional Vulkan ICD proxy) published on GitHub Releases.
  */
 final class NativeBinaryUpdater
 {
@@ -136,7 +136,7 @@ final class NativeBinaryUpdater
             $stagingDir = $targetDir . DIRECTORY_SEPARATOR . '.rigmesh-staging-' . bin2hex(random_bytes(4));
             try {
                 $verifiedPath = $this->updater->downloadAndVerify($release, $stagingDir);
-                if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host' || $type === 'audio_engine')) {
+                if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge'], true)) {
                     @chmod($verifiedPath, 0755);
                 }
 
@@ -144,7 +144,7 @@ final class NativeBinaryUpdater
                 $swap = $this->updater->applyAtomically($verifiedPath, $targetPath, $healthCheck);
 
                 if ($swap['applied']) {
-                    if ($this->osEnv !== OsEnvironment::Windows && ($type === 'hid_bridge' || $type === 'stream_host' || $type === 'audio_engine')) {
+                    if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge'], true)) {
                         @chmod($targetPath, 0755);
                     }
                     file_put_contents($versionFile, (string) $check->latestVersion . "\n");
@@ -240,6 +240,13 @@ final class NativeBinaryUpdater
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-audio' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'audio_engine' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_audio_engine.exe',
                 'type' => 'audio_engine',
             ];
+            $targets[] = [
+                'id' => 'tun_bridge',
+                'repository' => 'Valgorithms/rigmesh-network',
+                'pattern' => '/rigmesh-tun-bridge-.*-windows-x86_64\.exe$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'tun_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_tun_bridge.exe',
+                'type' => 'tun_bridge',
+            ];
             if ($includeVgpuIcd) {
                 $targets[] = [
                     'id' => 'vgpu_icd',
@@ -270,6 +277,13 @@ final class NativeBinaryUpdater
                 'pattern' => '/rigmesh-audio-engine-.*-linux-x86_64$/',
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-audio' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'audio_engine' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_audio_engine',
                 'type' => 'audio_engine',
+            ];
+            $targets[] = [
+                'id' => 'tun_bridge',
+                'repository' => 'Valgorithms/rigmesh-network',
+                'pattern' => '/rigmesh-tun-bridge-.*-linux-x86_64$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'tun_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_tun_bridge',
+                'type' => 'tun_bridge',
             ];
             if ($includeVgpuIcd) {
                 $targets[] = [
@@ -310,6 +324,29 @@ final class NativeBinaryUpdater
                 fclose($pipes[2]);
 
                 return proc_close($proc) === 0 && str_contains($out, 'SELF_TEST_OK');
+            };
+        }
+
+        if ($type === 'tun_bridge') {
+            return static function (string $path): bool {
+                $pipes = [];
+                $proc = @proc_open(
+                    [$path, '--self-test'],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                    $pipes,
+                    null,
+                    null,
+                    ['bypass_shell' => true],
+                );
+                if (!is_resource($proc)) {
+                    return false;
+                }
+                fclose($pipes[0]);
+                $out = (string) stream_get_contents($pipes[1]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+
+                return proc_close($proc) === 0 && str_contains($out, 'self-test OK');
             };
         }
 
