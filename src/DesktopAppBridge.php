@@ -563,6 +563,18 @@ final class DesktopAppBridge
             if (array_key_exists('last_connected_peer_id', $msg)) {
                 $toSave['last_connected_peer_id'] = substr(trim((string) $msg['last_connected_peer_id']), 0, 64);
             }
+            if (array_key_exists('ai_autonomy_tier', $msg)) {
+                $toSave['ai_autonomy_tier'] = \Valgorithms\Rigmesh\Agent\AgentPolicy::normalizeTier((string) $msg['ai_autonomy_tier']);
+            }
+            if (array_key_exists('agent_allow_clipboard', $msg)) {
+                $toSave['agent_allow_clipboard'] = (bool) $msg['agent_allow_clipboard'];
+            }
+            if (array_key_exists('agent_file_root', $msg)) {
+                $toSave['agent_file_root'] = substr(trim((string) $msg['agent_file_root']), 0, 260);
+            }
+            if (array_key_exists('agent_exec_allowlist', $msg) && is_array($msg['agent_exec_allowlist'])) {
+                $toSave['agent_exec_allowlist'] = \Valgorithms\Rigmesh\Agent\AgentPolicy::normalizeExecAllowlist($msg['agent_exec_allowlist']);
+            }
 
             if ($toSave !== []) {
                 $this->state->saveDesktopPrefs($toSave);
@@ -570,6 +582,12 @@ final class DesktopAppBridge
             if (array_key_exists('lan_discovery_mode', $toSave)) {
                 $this->invokeSync('set_discovery_mode', [$toSave['lan_discovery_mode']], ['ok' => true]);
                 $this->pushLog('info', 'LAN discovery policy set to ' . $toSave['lan_discovery_mode'] . '.');
+            }
+            if (array_key_exists('ai_autonomy_tier', $toSave)) {
+                $this->pushLog('info', 'AI autonomy tier set to ' . $toSave['ai_autonomy_tier'] . '.');
+            }
+            if (array_key_exists('agent_allow_clipboard', $toSave)) {
+                $this->pushLog('info', 'AI clipboard access ' . ($toSave['agent_allow_clipboard'] ? 'enabled.' : 'disabled.'));
             }
             if (($toSave['unattended_control'] ?? false) === true) {
                 $result = $this->invokeSync('toggle_live_hid', [true], ['ok' => false, 'error' => 'Not supported in this mode.']);
@@ -593,6 +611,21 @@ final class DesktopAppBridge
                 'prefs' => $this->state->loadDesktopPrefs(),
             ]);
             $this->broadcastDesktopStatus();
+
+            return;
+        }
+
+        if ($type === 'get_agent_audit') {
+            $limit = max(1, min(200, (int) ($msg['limit'] ?? 50)));
+            $res = $this->invokeSync('agent_audit_tail', [$limit], ['ok' => true, 'entries' => []]);
+            $this->sendWsJson($conn, [...$res, 'type' => 'agent_audit_result']);
+
+            return;
+        }
+
+        if ($type === 'verify_agent_audit') {
+            $res = $this->invokeSync('agent_audit_verify', [], ['ok' => false, 'verified' => false, 'error' => 'Audit verifier unavailable.']);
+            $this->sendWsJson($conn, [...$res, 'type' => 'agent_audit_verified']);
 
             return;
         }

@@ -751,13 +751,18 @@ if ($cmd === 'build') {
     }
 }
 
-if ($cmd === 'mcp') {
-    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file', ...domainRunnerValueOptions()]);
+if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
+    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file', 'http', 'token', 'agent-tier', ...domainRunnerValueOptions()]);
+    $agentControlEnabled = ($cmd === 'agent-mcp')
+        || isset($opts['flags']['agent-control'])
+        || isset($opts['flags']['enable-agent-control']);
     if (isset($opts['flags']['help']) || isset($opts['flags']['h'])) {
         $toolNames = implode(', ', array_keys(\Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::TOOL_DEFINITIONS));
-        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] mcp [--jobs-file <path>] [--audit-file <path>] [runner options]\n");
-        fwrite(STDOUT, "Runs the line-delimited JSON-RPC 2.0 Rigmesh MCP server over stdio.\n");
-        fwrite(STDOUT, "Allowlisted tools: {$toolNames}\n");
+        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] mcp [--agent-control] [--http <127.0.0.1:port>] [--token <tok>] [--agent-tier <tier>] [--jobs-file <path>] [--audit-file <path>] [runner options]\n");
+        fwrite(STDOUT, "       php bin/rigmesh [--state-dir <dir>] agent-mcp [--http <127.0.0.1:port>] [--token <tok>] [--agent-tier <tier>]\n");
+        fwrite(STDOUT, "Runs the line-delimited JSON-RPC 2.0 Rigmesh MCP server over stdio (or loopback HTTP JSON-RPC when --http is passed).\n");
+        fwrite(STDOUT, "Baseline tools: {$toolNames}\n");
+        fwrite(STDOUT, "Agent control tools (--agent-control / agent-mcp): " . count(\Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::AGENT_TOOL_DEFINITIONS) . " mesh device-control tools\n");
         fwrite(STDOUT, "Opt-in runner flags: --enable-video --video-root <dir> [--video-allow-forensic] [--video-allow-remote]\n");
         fwrite(STDOUT, "                     --enable-ml --ml-root <dir> [--ml-manifest <path>] [--ml-allow-remote] [--ml-allow-unsafe-pickle]\n");
         fwrite(STDOUT, "                     --enable-build --build-workspace-root <dir> --build-cache-dir <dir> [--build-allow-remote] [--build-toolchains <csv>]\n");
@@ -769,6 +774,15 @@ if ($cmd === 'mcp') {
         : null;
     $auditFile = isset($opts['values']['audit-file']) && trim($opts['values']['audit-file']) !== ''
         ? trim($opts['values']['audit-file'])
+        : null;
+    $httpListen = isset($opts['values']['http']) && trim($opts['values']['http']) !== ''
+        ? trim($opts['values']['http'])
+        : null;
+    $httpToken = isset($opts['values']['token']) && trim($opts['values']['token']) !== ''
+        ? trim($opts['values']['token'])
+        : null;
+    $agentTierOverride = isset($opts['values']['agent-tier']) && trim($opts['values']['agent-tier']) !== ''
+        ? \Valgorithms\Rigmesh\Agent\AgentPolicy::normalizeTier($opts['values']['agent-tier'])
         : null;
 
     $osEnv = HostOsDetector::detect();
@@ -794,12 +808,88 @@ if ($cmd === 'mcp') {
         fwrite(STDERR, 'Invalid MCP runner configuration: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
         exit(1);
     }
+
+    $agentClient = null;
+    if ($agentControlEnabled) {
+        $prefs = $state->loadDesktopPrefs();
+        $localLiveHid = (bool) ($prefs['unattended_control'] || $prefs['live_hid']);
+        $localInjector = new \Valgorithms\Rigmesh\SwitchableInputInjector(findHidBridgeBinary($root), liveMode: $localLiveHid);
+        $localPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: CapabilityScope::cases(),
+            maxWanBitrateKbps: 50_000,
+            wanEnabled: true,
+            allowGuestSharing: false,
+        );
+        $localAudioTrust = new TrustStore();
+        $localAudioTrust->trust($identity->publicKey, 'local-owner', CapabilityScope::cases());
+        $localAudioDriver = new VirtualAudioDriver($identity->peerId, $osEnv);
+        $localAudioMixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
+        $localAudioServer = new AudioServer(
+            driver: $localAudioDriver,
+            mixer: $localAudioMixer,
+            policy: $localPolicy,
+            trustStore: $localAudioTrust,
+            localPeerId: $identity->peerId,
+            osEnv: $osEnv,
+        );
+        $agentAudit = new \Valgorithms\Rigmesh\Agent\AgentAuditLogger($auditFile ?? $state->stateDir);
+        $auditFile ??= $agentAudit->filePath();
+        $agentRuntime = new \Valgorithms\Rigmesh\Agent\DesktopAgentRuntime(
+            stateDir: $state->stateDir,
+            osEnv: $osEnv,
+            peerId: $identity->peerId,
+            label: 'local',
+            policy: $localPolicy,
+            injector: $localInjector,
+            audioServer: $localAudioServer,
+            fileRootOverride: (string) ($prefs['agent_file_root'] ?? ''),
+        );
+        $localAgentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
+            runtime: $agentRuntime,
+            auditLogger: $agentAudit,
+            state: $state,
+            trustStore: $trustStore,
+            tierOverrideProvider: $agentTierOverride !== null ? static fn (): string => $agentTierOverride : null,
+        );
+        $agentClient = new \Valgorithms\Rigmesh\Agent\MeshAgentClient(
+            identity: $identity,
+            trustStore: $trustStore,
+            state: $state,
+            localHandler: $localAgentHandler,
+        );
+    }
+
     $mcpServer = \Valgorithms\Rigmesh\Mcp\RigmeshMcpServer::fromNode(
         node: $mcpNode,
         jobManager: $jobManager,
         state: $state,
         auditFile: $auditFile,
+        agentClient: $agentClient,
     );
+
+    if ($httpListen !== null) {
+        $httpLoop = Loop::get();
+        $httpServer = new \Valgorithms\Rigmesh\Mcp\HttpMcpServer($mcpServer, $httpToken, $httpLoop);
+        try {
+            $info = $httpServer->start($httpListen);
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Failed to start HTTP MCP server: ' . PrivacySanitizer::sanitizeString($e->getMessage()) . PHP_EOL);
+            exit(1);
+        }
+        echo json_encode([
+            'schema' => 'rigmesh.mcp.http.ready.v1',
+            'url' => $info['url'],
+            'host' => $info['host'],
+            'port' => $info['port'],
+            'token' => $info['token'],
+            'agent_control' => $agentControlEnabled,
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        fflush(STDOUT);
+        $httpLoop->run();
+        exit(0);
+    }
+
     exit($mcpServer->runStdio(STDIN, STDOUT));
 }
 
@@ -1367,6 +1457,23 @@ if ($cmd === 'serve') {
         trustStore: $trustStore,
         localPeerId: $identity->peerId,
     );
+    $agentAudit = new \Valgorithms\Rigmesh\Agent\AgentAuditLogger($state->stateDir);
+    $agentRuntime = new \Valgorithms\Rigmesh\Agent\DesktopAgentRuntime(
+        stateDir: $state->stateDir,
+        osEnv: $osEnv,
+        peerId: $identity->peerId,
+        label: $label,
+        policy: $servePolicy,
+        injector: $injector,
+        audioServer: $audioServer,
+        fileRootOverride: (string) ($serveDesktopPrefs['agent_file_root'] ?? ''),
+    );
+    $agentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
+        runtime: $agentRuntime,
+        auditLogger: $agentAudit,
+        state: $state,
+        trustStore: $trustStore,
+    );
 
     $serveNode = new Node(
         doctor: $doctor,
@@ -1602,6 +1709,7 @@ if ($cmd === 'serve') {
         $updateWatcher,
         $workers,
         $audioServer,
+        $agentHandler,
         &$activeStreamSessions,
         $triggerUpdateRestart,
         $loop,
@@ -1612,6 +1720,9 @@ if ($cmd === 'serve') {
         }
         if (str_starts_with($op, 'audio_')) {
             return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::Lan);
+        }
+        if (str_starts_with($op, 'agent_')) {
+            return $agentHandler->handleFrame($frame, $remotePeerId);
         }
         if ($op === 'trigger_update') {
             $res = $updateWatcher->check(force: true, isBusy: $activeStreamSessions !== []);
@@ -2459,6 +2570,31 @@ if ($cmd === 'desktop') {
         trustStore: $trustStore,
         localPeerId: $identity->peerId,
     );
+    $agentAudit = new \Valgorithms\Rigmesh\Agent\AgentAuditLogger($state->stateDir);
+    $agentRuntime = new \Valgorithms\Rigmesh\Agent\DesktopAgentRuntime(
+        stateDir: $state->stateDir,
+        osEnv: $osEnv,
+        peerId: $identity->peerId,
+        label: $label,
+        policy: $servePolicy,
+        injector: $injector,
+        audioServer: $audioServer,
+        fileRootOverride: (string) ($desktopPrefs['agent_file_root'] ?? ''),
+        emergencyStopCallback: static function (bool $stopped) use (&$activeStreamSessions, &$liveVideoStreamer, &$desktopBridge): void {
+            if ($stopped) {
+                $activeStreamSessions = [];
+                $liveVideoStreamer?->stop();
+            }
+            $desktopBridge?->pushLog($stopped ? 'warn' : 'info', $stopped ? 'AI Emergency Stop triggered — incoming control halted.' : 'AI Emergency Stop cleared.');
+            $desktopBridge?->broadcastDesktopStatus();
+        },
+    );
+    $agentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
+        runtime: $agentRuntime,
+        auditLogger: $agentAudit,
+        state: $state,
+        trustStore: $trustStore,
+    );
 
     $serveNode = new Node(
         doctor: $doctor,
@@ -2715,6 +2851,7 @@ if ($cmd === 'desktop') {
         $updateWatcher,
         $workers,
         $audioServer,
+        $agentHandler,
         &$activeStreamSessions,
         $viewerBridge,
         $triggerUpdateRestart,
@@ -2726,6 +2863,9 @@ if ($cmd === 'desktop') {
         }
         if (str_starts_with($op, 'audio_')) {
             return $audioServer->handleFrame($frame, $remotePeerId, NetworkScope::Lan);
+        }
+        if (str_starts_with($op, 'agent_')) {
+            return $agentHandler->handleFrame($frame, $remotePeerId);
         }
         if ($op === 'trigger_update') {
             $busy = $activeStreamSessions !== [] || $viewerBridge->isConnected();
@@ -3605,6 +3745,12 @@ if ($cmd === 'desktop') {
             $servePolicy->triggerEmergencyStop();
 
             return ['ok' => true, 'master_muted' => true, 'emergency_stopped' => true];
+        },
+        'agent_audit_tail' => static function (int $limit = 50) use ($agentAudit): array {
+            return ['ok' => true, 'entries' => $agentAudit->tail($limit)];
+        },
+        'agent_audit_verify' => static function () use ($agentAudit): array {
+            return $agentAudit->verify();
         },
     ];
 
