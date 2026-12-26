@@ -11,8 +11,12 @@ use React\Socket\Connector;
 use React\Socket\SocketServer;
 use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
+use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
+use Valgorithms\Rigmesh\Env\Updater\ReleaseFetcherInterface;
+use Valgorithms\Rigmesh\Protocol\Dto\ReleaseInfo;
 use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
+use Valgorithms\Rigmesh\NativeBinaryUpdater;
 use Valgorithms\Rigmesh\Network\Failover\PathCandidate;
 use Valgorithms\Rigmesh\Network\Vpn\InMemoryTunAdapter;
 use Valgorithms\Rigmesh\Network\Vpn\IpPacketInspector;
@@ -353,9 +357,115 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         self::assertStringContainsString('--grant-peer', $help['stdout']);
         self::assertStringContainsString('--allow-proxy', $help['stdout']);
         self::assertStringContainsString('--allow-vpn', $help['stdout']);
+        self::assertStringContainsString('--tun-bridge=<path|auto>', $help['stdout']);
 
         $badProfile = $runCli(['serve-network', '--profile=bogus']);
         self::assertNotSame(0, $badProfile['code']);
         self::assertStringContainsString('Invalid --profile', $badProfile['stderr']);
+    }
+
+    public function testNativeBinaryUpdaterHandlesTunBridgeTargetAndDefaults(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-tun-bin-upd-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0750, true);
+        $target = $tmpDir . DIRECTORY_SEPARATOR . 'rigmesh_tun_bridge';
+
+        $fetcher = new class implements ReleaseFetcherInterface {
+            public string $tag = 'v0.5.1';
+            public string $version = '0.5.1';
+            public string $payload = 'good-tun-v0.5.1';
+            public ?string $shaOverride = null;
+
+            public function fetchLatest(string $repository, bool $allowPrerelease = false, ?string $assetPattern = null): ?ReleaseInfo
+            {
+                $asset = str_contains((string) $assetPattern, 'windows')
+                    ? "rigmesh-tun-bridge-{$this->tag}-windows-x86_64.exe"
+                    : "rigmesh-tun-bridge-{$this->tag}-linux-x86_64";
+
+                return new ReleaseInfo(
+                    repository: $repository,
+                    tagName: $this->tag,
+                    version: $this->version,
+                    assetName: $asset,
+                    assetUrl: 'https://example.invalid/' . $asset,
+                    sha256: $this->shaOverride ?? hash('sha256', $this->payload),
+                );
+            }
+
+            public function downloadToFile(string $url, string $destinationPath): void
+            {
+                file_put_contents($destinationPath, $this->payload);
+            }
+        };
+
+        $linuxUpdater = new NativeBinaryUpdater(
+            new AutoUpdater($fetcher),
+            $tmpDir,
+            OsEnvironment::LinuxNative,
+        );
+        $winUpdater = new NativeBinaryUpdater(
+            new AutoUpdater($fetcher),
+            $tmpDir,
+            OsEnvironment::Windows,
+        );
+
+        $targets = [[
+            'id' => 'tun_bridge',
+            'repository' => 'Valgorithms/rigmesh-network',
+            'pattern' => '/rigmesh-tun-bridge-.*-linux-x86_64$/',
+            'target_path' => $target,
+            'type' => 'tun_bridge',
+            'health_check' => static fn (string $path): bool => str_starts_with((string) file_get_contents($path), 'good-tun-'),
+        ]];
+
+        try {
+            // Verify default targets include tun_bridge on both Linux and Windows dry-run.
+            $linuxDry = $linuxUpdater->sync(dryRun: true);
+            self::assertArrayHasKey('tun_bridge', $linuxDry['results']);
+            self::assertSame('Valgorithms/rigmesh-network', $linuxDry['results']['tun_bridge']['repository']);
+            self::assertSame('update_available', $linuxDry['results']['tun_bridge']['status']);
+
+            $winDry = $winUpdater->sync(dryRun: true);
+            self::assertArrayHasKey('tun_bridge', $winDry['results']);
+            self::assertSame('Valgorithms/rigmesh-network', $winDry['results']['tun_bridge']['repository']);
+            self::assertStringEndsWith('-windows-x86_64.exe', (string) $winDry['results']['tun_bridge']['asset_name']);
+
+            // Fresh install, idempotent skip, tamper rejection, and health-check rollback.
+            $r1 = $linuxUpdater->sync(targetsOverride: $targets);
+            self::assertSame(1, $r1['updated_count']);
+            self::assertSame('updated', $r1['results']['tun_bridge']['status']);
+            self::assertSame('good-tun-v0.5.1', file_get_contents($target));
+            self::assertSame('0.5.1', trim((string) file_get_contents($target . '.version')));
+            if (PHP_OS_FAMILY !== 'Windows') {
+                self::assertSame(0755, fileperms($target) & 0777);
+            }
+
+            $r2 = $linuxUpdater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r2['updated_count']);
+            self::assertSame('up_to_date', $r2['results']['tun_bridge']['status']);
+
+            $fetcher->tag = 'v0.5.2';
+            $fetcher->version = '0.5.2';
+            $fetcher->payload = 'good-tun-tampered';
+            $fetcher->shaOverride = str_repeat('0', 64);
+            $r3 = $linuxUpdater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r3['updated_count']);
+            self::assertSame('error', $r3['results']['tun_bridge']['status']);
+            self::assertSame('good-tun-v0.5.1', file_get_contents($target));
+
+            $fetcher->shaOverride = null;
+            $fetcher->payload = 'bad-tun-v0.5.2';
+            $r4 = $linuxUpdater->sync(targetsOverride: $targets);
+            self::assertSame(0, $r4['updated_count']);
+            self::assertSame('rolled_back', $r4['results']['tun_bridge']['status']);
+            self::assertTrue($r4['results']['tun_bridge']['rolled_back']);
+            self::assertSame('good-tun-v0.5.1', file_get_contents($target));
+            self::assertSame('0.5.1', trim((string) file_get_contents($target . '.version')));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($tmpDir);
+        }
     }
 }

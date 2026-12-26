@@ -1466,7 +1466,8 @@ PY;
         self::assertTrue($report['wan']['direct_udp']['reachable']);
         self::assertTrue($report['wan']['blind_relay']['reachable']);
         self::assertTrue($report['wan']['media_fragment_burst']['passed']);
-        self::assertCount(8, $report['checklist']);
+        self::assertCount(9, $report['checklist']);
+        self::assertArrayHasKey('tun_bridge', $report);
         self::assertStringNotContainsString('127.0.0.1', (string) json_encode($report));
     }
 
