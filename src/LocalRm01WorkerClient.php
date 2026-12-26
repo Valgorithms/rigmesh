@@ -17,6 +17,7 @@ use Throwable;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\StreamAvatar\LoopbackRm01ClientInterface;
 
 /**
  * Async loopback-only RM01 client forwarding encrypted network workloads to a local worker process.
@@ -25,7 +26,7 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
  * one-shot reconnect if the server dropped an idle connection. Refuses non-loopback hosts
  * and never includes auth tokens in errors, getters, or logs.
  */
-final class LocalRm01WorkerClient
+final class LocalRm01WorkerClient implements LoopbackRm01ClientInterface
 {
     private const array LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1'];
 

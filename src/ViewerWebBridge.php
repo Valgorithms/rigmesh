@@ -30,6 +30,9 @@ use Valgorithms\Rigmesh\Stream\StreamClient;
 use Valgorithms\Rigmesh\Stream\StreamPresets;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
+use Valgorithms\Rigmesh\Web\HostClassifier;
+use Valgorithms\Rigmesh\Web\ViewerControlCodec;
+use Valgorithms\Rigmesh\Web\WsFrameCodec;
 
 use function React\Promise\resolve;
 
@@ -664,66 +667,17 @@ final class ViewerWebBridge
 
     public static function isLoopbackHost(string $host): bool
     {
-        $h = strtolower(trim($host, " \t\n\r\0\x0B[]"));
-
-        return $h === '127.0.0.1' || $h === 'localhost' || $h === '::1';
+        return HostClassifier::isLoopbackHost($host);
     }
 
     public static function isPrivateLanHost(string $host): bool
     {
-        $h = strtolower(trim($host, " \t\n\r\0\x0B[]"));
-        if ($h === '') {
-            return false;
-        }
-        if ($h === 'localhost' || $h === '::1') {
-            return true;
-        }
-        $packed = @inet_pton($h);
-        if (!is_string($packed)) {
-            return false;
-        }
-        if (strlen($packed) === 16) {
-            if ($packed === str_repeat("\x00", 15) . "\x01") {
-                return true;
-            }
-            $b0 = ord($packed[0]);
-            $b1 = ord($packed[1]);
-            // fc00::/7 (ULA) or fe80::/10 (link-local)
-            if (($b0 & 0xFE) === 0xFC || ($b0 === 0xFE && ($b1 & 0xC0) === 0x80)) {
-                return true;
-            }
-            // IPv4-mapped IPv6 ::ffff:a.b.c.d
-            if (substr($packed, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
-                $packed = substr($packed, 12, 4);
-            } else {
-                return false;
-            }
-        }
-        if (strlen($packed) !== 4) {
-            return false;
-        }
-        $o0 = ord($packed[0]);
-        $o1 = ord($packed[1]);
-
-        return $o0 === 127
-            || $o0 === 10
-            || ($o0 === 172 && $o1 >= 16 && $o1 <= 31)
-            || ($o0 === 192 && $o1 === 168);
+        return HostClassifier::isPrivateLanHost($host);
     }
 
     public static function encodeWsFrame(string $payload, int $opcode = 0x1): string
     {
-        $len = strlen($payload);
-        $header = chr(0x80 | ($opcode & 0x0F));
-        if ($len <= 125) {
-            $header .= chr($len);
-        } elseif ($len <= 65535) {
-            $header .= chr(126) . pack('n', $len);
-        } else {
-            $header .= chr(127) . pack('J', $len);
-        }
-
-        return $header . $payload;
+        return WsFrameCodec::encodeFrame($payload, $opcode);
     }
 
     /**
@@ -733,63 +687,7 @@ final class ViewerWebBridge
      */
     public static function decodeWsFrames(string &$buffer): array
     {
-        $frames = [];
-        while (true) {
-            $bufLen = strlen($buffer);
-            if ($bufLen < 2) {
-                break;
-            }
-            $b0 = ord($buffer[0]);
-            $b1 = ord($buffer[1]);
-            $opcode = $b0 & 0x0F;
-            $masked = ($b1 & 0x80) !== 0;
-            $len = $b1 & 0x7F;
-            $offset = 2;
-
-            if ($len === 126) {
-                if ($bufLen < 4) {
-                    break;
-                }
-                /** @var array{len: int} $u */
-                $u = unpack('nlen', substr($buffer, 2, 2));
-                $len = (int) $u['len'];
-                $offset = 4;
-            } elseif ($len === 127) {
-                if ($bufLen < 10) {
-                    break;
-                }
-                /** @var array{len: int} $u */
-                $u = unpack('Jlen', substr($buffer, 2, 8));
-                $len = (int) $u['len'];
-                $offset = 10;
-            }
-
-            if ($len < 0 || $len > self::MAX_CLIENT_WS_FRAME_BYTES) {
-                throw new RuntimeException('WebSocket client frame exceeds maximum allowed size.');
-            }
-
-            $maskKey = '';
-            if ($masked) {
-                if ($bufLen < $offset + 4) {
-                    break;
-                }
-                $maskKey = substr($buffer, $offset, 4);
-                $offset += 4;
-            }
-            if ($bufLen < $offset + $len) {
-                break;
-            }
-
-            $payload = substr($buffer, $offset, $len);
-            if ($masked && $len > 0) {
-                $payload ^= substr(str_repeat($maskKey, (int) (($len + 3) / 4)), 0, $len);
-            }
-
-            $buffer = substr($buffer, $offset + $len);
-            $frames[] = ['opcode' => $opcode, 'payload' => $payload];
-        }
-
-        return $frames;
+        return WsFrameCodec::decodeFrames($buffer, self::MAX_CLIENT_WS_FRAME_BYTES);
     }
 
     /**
@@ -802,30 +700,7 @@ final class ViewerWebBridge
      */
     public static function coalesceControlMessages(array $messages): array
     {
-        /** @var list<array<string, mixed>> $out */
-        $out = [];
-        foreach ($messages as $msg) {
-            $type = (string) ($msg['type'] ?? '');
-            $lastIdx = count($out) - 1;
-            if ($lastIdx >= 0) {
-                $prevType = (string) ($out[$lastIdx]['type'] ?? '');
-                if ($type === 'mouse_abs' && $prevType === 'mouse_abs') {
-                    $out[$lastIdx] = $msg;
-                    continue;
-                }
-                if ($type === 'mouse_rel' && $prevType === 'mouse_rel') {
-                    $out[$lastIdx] = [
-                        'type' => 'mouse_rel',
-                        'dx' => max(-2000, min(2000, (int) ($out[$lastIdx]['dx'] ?? 0) + (int) ($msg['dx'] ?? 0))),
-                        'dy' => max(-2000, min(2000, (int) ($out[$lastIdx]['dy'] ?? 0) + (int) ($msg['dy'] ?? 0))),
-                    ];
-                    continue;
-                }
-            }
-            $out[] = $msg;
-        }
-
-        return $out;
+        return ViewerControlCodec::coalesceControlMessages($messages);
     }
 
     /**
@@ -840,64 +715,17 @@ final class ViewerWebBridge
      */
     public static function decodeBinaryControlMessage(string $payload): ?array
     {
-        $len = strlen($payload);
-        if ($len < 3) {
-            return null;
-        }
-        $type = ord($payload[0]);
-        if ($type === 0x10 && $len === 5) {
-            /** @var array{x: int, y: int} $u */
-            $u = unpack('nx/ny', $payload, 1);
-
-            return ['type' => 'mouse_abs', 'x' => $u['x'], 'y' => $u['y']];
-        }
-        if ($type === 0x11 && $len === 5) {
-            /** @var array{dx: int, dy: int} $u */
-            $u = unpack('ndx/ndy', $payload, 1);
-            $dx = $u['dx'] >= 0x8000 ? $u['dx'] - 0x10000 : $u['dx'];
-            $dy = $u['dy'] >= 0x8000 ? $u['dy'] - 0x10000 : $u['dy'];
-
-            return ['type' => 'mouse_rel', 'dx' => $dx, 'dy' => $dy];
-        }
-        if ($type === 0x12 && $len === 3) {
-            return ['type' => 'mouse_btn', 'code' => ord($payload[1]), 'pressed' => ord($payload[2]) !== 0];
-        }
-        if ($type === 0x13 && $len === 3) {
-            $wx = ord($payload[1]);
-            $wy = ord($payload[2]);
-
-            return [
-                'type' => 'mouse_wheel',
-                'wx' => $wx >= 0x80 ? $wx - 0x100 : $wx,
-                'wy' => $wy >= 0x80 ? $wy - 0x100 : $wy,
-            ];
-        }
-        if ($type === 0x14 && $len === 3) {
-            return ['type' => 'key', 'code' => ord($payload[1]), 'pressed' => ord($payload[2]) !== 0];
-        }
-
-        return null;
+        return ViewerControlCodec::decodeBinaryControlMessage($payload);
     }
 
     public static function packVideoMessage(EncodedFrame $frame, int $fallbackWidth, int $fallbackHeight): string
     {
-        $w = $frame->width > 0 ? $frame->width : max(160, $fallbackWidth);
-        $h = $frame->height > 0 ? $frame->height : max(120, $fallbackHeight);
-
-        return chr(0x01)
-            . chr($frame->isKeyframe ? 1 : 0)
-            . pack('N', $w)
-            . pack('N', $h)
-            . pack('J', max(0, $frame->ptsUs))
-            . $frame->payload;
+        return ViewerControlCodec::packVideoMessage($frame, $fallbackWidth, $fallbackHeight);
     }
 
     public static function packAudioMessage(EncodedFrame $frame): string
     {
-        return chr(0x02)
-            . chr(0x00)
-            . pack('NJ', max(0, $frame->frameId), max(0, $frame->ptsUs))
-            . $frame->payload;
+        return ViewerControlCodec::packAudioMessage($frame);
     }
 
     private function handleNewConnection(ConnectionInterface $conn): void

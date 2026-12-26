@@ -90,3 +90,15 @@
 	path = components/rigmesh-build
 	url = https://github.com/Valgorithms/rigmesh-build.git
 	branch = master
+[submodule "components/rigmesh-mcp"]
+	path = components/rigmesh-mcp
+	url = https://github.com/Valgorithms/rigmesh-mcp.git
+	branch = master
+[submodule "components/rigmesh-web"]
+	path = components/rigmesh-web
+	url = https://github.com/Valgorithms/rigmesh-web.git
+	branch = master
+[submodule "components/rigmesh-stream-avatar"]
+	path = components/rigmesh-stream-avatar
+	url = https://github.com/Valgorithms/rigmesh-stream-avatar.git
+	branch = master
