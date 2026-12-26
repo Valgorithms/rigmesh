@@ -1451,6 +1451,20 @@
         </div>
 
         <div class="card">
+          <h2>System Diagnostics (Doctor)</h2>
+          <p class="card-sub">Inspect toolchains, stale locks, vendor mirrors, native helpers, ports, firewall rules, state integrity, audit chain, and git hygiene. Only safe-tier fixes run from the UI; elevated/manual steps provide copyable commands.</p>
+          <div class="form-row" style="align-items:center;margin-bottom:10px;">
+            <button id="doctorRunBtn" class="primary">Run Diagnostics</button>
+            <button id="doctorFixSafeBtn" class="warn">Fix Safe Issues</button>
+            <button id="doctorDryRunBtn">Dry-Run Safe Fixes</button>
+            <span class="mono" id="doctorStatusText" style="font-size:12px;color:var(--muted);"></span>
+          </div>
+          <div id="doctorSummaryBar" class="chips" style="margin-bottom:10px;"></div>
+          <div id="doctorFixBanner" class="result-box hidden" style="margin-top:0;margin-bottom:10px;"></div>
+          <div id="doctorChecksWrap"></div>
+        </div>
+
+        <div class="card">
           <h2>Delegation Test Lab</h2>
           <p class="card-sub">Test whether a task runs locally or delegates automatically to a capable peer in your mesh.</p>
           <div class="chips" style="margin-bottom:10px;">
@@ -3086,6 +3100,100 @@
       case 'audio_auto_bind_result':
         handleAudioAutoBindResult(msg);
         break;
+      case 'doctor_result':
+        handleDoctorResult(msg);
+        break;
+      case 'doctor_fix_result':
+        handleDoctorFixResult(msg);
+        break;
+    }
+  }
+
+  function setDoctorBusy(busy, label) {
+    if ($('doctorRunBtn')) $('doctorRunBtn').disabled = busy;
+    if ($('doctorFixSafeBtn')) $('doctorFixSafeBtn').disabled = busy;
+    if ($('doctorDryRunBtn')) $('doctorDryRunBtn').disabled = busy;
+    if ($('doctorStatusText')) $('doctorStatusText').textContent = label || '';
+  }
+
+  function renderDoctorReport(report) {
+    const summaryBar = $('doctorSummaryBar');
+    const wrap = $('doctorChecksWrap');
+    if (!summaryBar || !wrap) return;
+    if (!report || !Array.isArray(report.checks)) {
+      summaryBar.innerHTML = '';
+      wrap.innerHTML = `<div class="result-box" style="color:#fca5a5">${esc((report && report.error) || 'No diagnostics report available.')}</div>`;
+      return;
+    }
+    const s = report.summary || {};
+    const healthClass = report.healthy ? 'ok' : 'danger';
+    const healthLabel = report.healthy ? 'HEALTHY' : 'ISSUES FOUND';
+    summaryBar.innerHTML = [
+      `<span class="pill ${healthClass}">${esc(healthLabel)}</span>`,
+      `<span class="chip">ok=${esc(s.ok ?? 0)}</span>`,
+      `<span class="chip">warn=${esc(s.warn ?? 0)}</span>`,
+      `<span class="chip">fail=${esc(s.fail ?? 0)}</span>`,
+      `<span class="chip muted">safe-fixable=${esc(s.fixable_safe ?? 0)}</span>`,
+      `<span class="chip muted">elevated=${esc(s.fixable_elevated ?? 0)}</span>`,
+      `<span class="chip muted">manual=${esc(s.manual_actions ?? 0)}</span>`,
+      `<span class="chip muted">${esc(Math.round((report.duration_ms ?? 0) * 10) / 10)} ms</span>`,
+      `<span class="chip muted">${esc(report.provenance || '')}</span>`,
+    ].join('');
+
+    const rows = report.checks.map((c) => {
+      const sev = String(c.severity || 'warn');
+      const pillCls = sev === 'ok' ? 'ok' : (sev === 'fail' ? 'danger' : 'warn');
+      const tier = String(c.fix_risk_tier || 'none');
+      const canSafeFix = sev !== 'ok' && tier === 'safe' && c.fix_available === true;
+      const fixBtn = canSafeFix
+        ? `<button class="primary small" data-doctor-fix="${esc(c.id)}">Fix</button>`
+        : '';
+      const cmdBtn = c.suggested_command
+        ? `<button class="small" data-doctor-copy="${esc(c.suggested_command)}" title="${esc(c.suggested_command)}">Copy Cmd</button>`
+        : '';
+      const cmdLine = c.suggested_command && sev !== 'ok'
+        ? `<div class="mono" style="margin-top:4px;font-size:11px;color:var(--muted);word-break:break-all;">${esc(c.suggested_command)}</div>`
+        : '';
+      return `<tr>
+        <td><span class="pill ${pillCls}">${esc(sev.toUpperCase())}</span></td>
+        <td><div><strong>${esc(c.title || c.id)}</strong></div><div class="mono" style="font-size:11px;color:var(--muted);">${esc(c.id)}</div></td>
+        <td><div>${esc(c.summary || '')}</div>${cmdLine}</td>
+        <td class="mono">${esc(Math.round((c.duration_ms ?? 0) * 10) / 10)} ms</td>
+        <td class="mono">${esc(c.provenance || '')}</td>
+        <td style="white-space:nowrap;">${fixBtn}${cmdBtn}</td>
+      </tr>`;
+    }).join('');
+    wrap.innerHTML = `<table><thead><tr><th>Status</th><th>Check</th><th>Summary</th><th>Time</th><th>Provenance</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  function handleDoctorResult(msg) {
+    setDoctorBusy(false, msg.ok === false ? 'Diagnostics failed' : '');
+    if (msg.ok === false) {
+      renderDoctorReport(msg);
+      return;
+    }
+    if ($('doctorFixBanner')) $('doctorFixBanner').classList.add('hidden');
+    renderDoctorReport(msg);
+  }
+
+  function handleDoctorFixResult(msg) {
+    setDoctorBusy(false, msg.ok === false ? 'Fix failed' : '');
+    const banner = $('doctorFixBanner');
+    if (banner) {
+      banner.classList.remove('hidden');
+      if (msg.ok === false) {
+        banner.innerHTML = `<strong style="color:#fca5a5">Fix error:</strong> ${esc(msg.error || 'unknown error')}`;
+      } else {
+        const s = msg.summary || {};
+        const label = msg.dry_run ? 'Dry-run summary' : 'Safe fix summary';
+        const items = Array.isArray(msg.fixes)
+          ? msg.fixes.filter((f) => f && f.attempted).map((f) => `<div class="mono" style="margin-top:3px;">${esc(f.check_id)}: ${esc(f.message || '')}</div>`).join('')
+          : '';
+        banner.innerHTML = `<strong>${esc(label)}:</strong> applied=${esc(s.applied ?? 0)} • verified=${esc(s.verified_fixed ?? 0)} • skipped=${esc(s.skipped ?? 0)} • failed=${esc(s.failed ?? 0)}${items}`;
+      }
+    }
+    if (msg.post_report) {
+      renderDoctorReport(msg.post_report);
     }
   }
 
@@ -3483,6 +3591,40 @@
   $('verifyAgentAuditBtn').addEventListener('click', () => {
     sendJson({ type: 'verify_agent_audit' });
   });
+  if ($('doctorRunBtn')) {
+    $('doctorRunBtn').addEventListener('click', () => {
+      setDoctorBusy(true, 'Running diagnostics...');
+      sendJson({ type: 'doctor_run' });
+    });
+  }
+  if ($('doctorFixSafeBtn')) {
+    $('doctorFixSafeBtn').addEventListener('click', () => {
+      setDoctorBusy(true, 'Applying safe fixes...');
+      sendJson({ type: 'doctor_fix', dry_run: false });
+    });
+  }
+  if ($('doctorDryRunBtn')) {
+    $('doctorDryRunBtn').addEventListener('click', () => {
+      setDoctorBusy(true, 'Running dry-run...');
+      sendJson({ type: 'doctor_fix', dry_run: true });
+    });
+  }
+  if ($('doctorChecksWrap')) {
+    $('doctorChecksWrap').addEventListener('click', (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest('[data-doctor-fix],[data-doctor-copy]') : null;
+      if (!target) return;
+      const fixId = target.getAttribute('data-doctor-fix');
+      if (fixId) {
+        setDoctorBusy(true, `Fixing ${fixId}...`);
+        sendJson({ type: 'doctor_fix', check_ids: [fixId], dry_run: false });
+        return;
+      }
+      const copyCmd = target.getAttribute('data-doctor-copy');
+      if (copyCmd && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(copyCmd).then(() => showToast('Copied command.')).catch(() => {});
+      }
+    });
+  }
 
   // Viewer controls
   if (audioBtnEl) {

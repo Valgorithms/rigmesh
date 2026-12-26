@@ -860,12 +860,20 @@ if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
             audioServer: $localAudioServer,
             fileRootOverride: (string) ($prefs['agent_file_root'] ?? ''),
         );
+        $mcpDoctorRunner = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+            repoRoot: $root,
+            state: $state,
+            envDoctor: $doctor,
+            osEnv: $osEnv,
+            auditLogger: $agentAudit,
+        );
         $localAgentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
             runtime: $agentRuntime,
             auditLogger: $agentAudit,
             state: $state,
             trustStore: $trustStore,
             tierOverrideProvider: $agentTierOverride !== null ? static fn (): string => $agentTierOverride : null,
+            doctorRunner: $mcpDoctorRunner,
         );
         $agentClient = new \Valgorithms\Rigmesh\Agent\MeshAgentClient(
             identity: $identity,
@@ -908,6 +916,133 @@ if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
     exit($mcpServer->runStdio(STDIN, STDOUT));
 }
 
+if ($cmd === 'doctor') {
+    $doFix = false;
+    $dryRun = false;
+    $allowElevated = false;
+    $hasFixIds = false;
+    $fixIds = null;
+    $hasOnly = false;
+    $onlyIds = null;
+
+    $parseIdCsv = static function (string $csv, string $flagName): array {
+        $parts = array_map('trim', explode(',', $csv));
+        $ids = [];
+        foreach ($parts as $part) {
+            if ($part === '') {
+                continue;
+            }
+            if (!preg_match('/^[a-z0-9_.-]{1,64}$/i', $part)) {
+                fwrite(STDERR, "Invalid check ID '{$part}' in {$flagName}." . PHP_EOL);
+                exit(1);
+            }
+            if (!in_array($part, $ids, true)) {
+                $ids[] = $part;
+            }
+        }
+        if ($ids === []) {
+            fwrite(STDERR, "{$flagName} requires at least one non-empty check ID." . PHP_EOL);
+            exit(1);
+        }
+
+        return $ids;
+    };
+
+    $argCount = count($cmdArgs);
+    for ($i = 0; $i < $argCount; $i++) {
+        $arg = $cmdArgs[$i];
+        if ($arg === '--help' || $arg === '-h') {
+            fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] doctor [--only=<id,...>] [--fix | --fix=<id,...>] [--dry-run] [--allow-elevated]\n");
+            fwrite(STDOUT, "Runs 9 read-only Rigmesh health checks (toolchains, stale_locks, vendor_mirrors, native_binaries, port_bindings, firewall_rules, state_integrity, audit_chain, git_hygiene).\n");
+            fwrite(STDOUT, "  --only=<id,...>    Run only the specified check ID(s).\n");
+            fwrite(STDOUT, "  --fix              Apply safe-tier fixes for all failing/warning checks.\n");
+            fwrite(STDOUT, "  --fix=<id,...>     Apply fixes for only the specified check ID(s).\n");
+            fwrite(STDOUT, "  --dry-run          Preview fix actions without mutating the host.\n");
+            fwrite(STDOUT, "  --allow-elevated   Allow elevated-tier fixes when explicitly requested.\n");
+            fwrite(STDOUT, "Exits 0 when healthy (no fail checks), else 1.\n");
+            exit(0);
+        }
+        if ($arg === '--fix') {
+            $doFix = true;
+            continue;
+        }
+        if (str_starts_with($arg, '--fix=')) {
+            $raw = substr($arg, 6);
+            $doFix = true;
+            $hasFixIds = true;
+            $fixIds = $parseIdCsv($raw, '--fix=');
+            continue;
+        }
+        if ($arg === '--dry-run') {
+            $dryRun = true;
+            continue;
+        }
+        if ($arg === '--allow-elevated') {
+            $allowElevated = true;
+            continue;
+        }
+        if (str_starts_with($arg, '--only=')) {
+            $raw = substr($arg, 7);
+            $hasOnly = true;
+            $onlyIds = $parseIdCsv($raw, '--only=');
+            continue;
+        }
+        if ($arg === '--only') {
+            if (!isset($cmdArgs[$i + 1]) || str_starts_with($cmdArgs[$i + 1], '-')) {
+                fwrite(STDERR, "--only requires a comma-separated list of check IDs." . PHP_EOL);
+                exit(1);
+            }
+            $hasOnly = true;
+            $onlyIds = $parseIdCsv($cmdArgs[++$i], '--only');
+            continue;
+        }
+        fwrite(STDERR, "Unknown doctor option: {$arg}" . PHP_EOL);
+        exit(1);
+    }
+
+    if ($hasOnly && $hasFixIds) {
+        fwrite(STDERR, 'Cannot combine --only with --fix=<ids>; specify one target list.' . PHP_EOL);
+        exit(1);
+    }
+
+    $doctorState = new PersistentNodeState($stateDirOverride);
+    $doctorOsEnv = HostOsDetector::detect();
+    $doctorCmdRunner = new ProcOpenCommandRunner();
+    $nativeBinarySync = null;
+    if ($doFix) {
+        $doctorUpdater = new AutoUpdater(new GitHubReleaseFetcher());
+        $doctorBinUpdater = new \Valgorithms\Rigmesh\NativeBinaryUpdater($doctorUpdater, $root, $doctorOsEnv);
+        $nativeBinarySync = \Valgorithms\Rigmesh\DoctorFactory::buildNativeBinarySyncCallback($doctorBinUpdater);
+    }
+
+    $doctorRunner = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+        repoRoot: $root,
+        state: $doctorState,
+        osEnv: $doctorOsEnv,
+        nativeBinarySync: $nativeBinarySync,
+        commandRunner: $doctorCmdRunner,
+    );
+
+    try {
+        if ($doFix) {
+            $targetIds = $hasFixIds ? $fixIds : ($hasOnly ? $onlyIds : null);
+            $report = $doctorRunner->fix($targetIds, $dryRun, $allowElevated)->toArray();
+        } else {
+            $report = $doctorRunner->diagnose($onlyIds)->toArray();
+        }
+    } catch (InvalidArgumentException $e) {
+        echo json_encode([
+            'ok' => false,
+            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        exit(1);
+    }
+
+    echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    $isHealthy = ($report['healthy'] ?? false) === true;
+    exit($isHealthy ? 0 : 1);
+}
+
 $componentVersions = [
     'Valgorithms/rigmesh' => detectRepoVersion($root, '0.11.1'),
 ];
@@ -919,6 +1054,7 @@ foreach ([
     'rigmesh-hardware',
     'rigmesh-transport',
     'rigmesh-discord',
+    'rigmesh-doctor',
     'rigmesh-bench',
     'rigmesh-vgpu',
     'rigmesh-android',
@@ -1601,11 +1737,21 @@ if ($cmd === 'serve') {
         audioServer: $audioServer,
         fileRootOverride: (string) ($serveDesktopPrefs['agent_file_root'] ?? ''),
     );
+    $serveDoctorRunner = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+        repoRoot: $root,
+        state: $state,
+        envDoctor: $doctor,
+        osEnv: $osEnv,
+        nativeBinarySync: \Valgorithms\Rigmesh\DoctorFactory::buildNativeBinarySyncCallback(new \Valgorithms\Rigmesh\NativeBinaryUpdater($updater, $root, $osEnv)),
+        auditLogger: $agentAudit,
+        commandRunner: $runner,
+    );
     $agentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
         runtime: $agentRuntime,
         auditLogger: $agentAudit,
         state: $state,
         trustStore: $trustStore,
+        doctorRunner: $serveDoctorRunner,
     );
 
     $serveNode = new Node(
@@ -2722,11 +2868,30 @@ if ($cmd === 'desktop') {
             $desktopBridge?->broadcastDesktopStatus();
         },
     );
+    $desktopExpectedPorts = [];
+    if (!$noHost) {
+        $desktopExpectedPorts[45120] = 'desktop_host';
+        if (!$noDiscovery) {
+            $desktopExpectedPorts[$discoveryPortOpt ?? LanPairingService::DEFAULT_DISCOVERY_PORT] = 'desktop_discovery';
+        }
+    }
+    $desktopNativeSync = \Valgorithms\Rigmesh\DoctorFactory::buildNativeBinarySyncCallback(new \Valgorithms\Rigmesh\NativeBinaryUpdater($updater, $root, $osEnv));
+    $desktopAgentDoctorRunner = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+        repoRoot: $root,
+        state: $state,
+        envDoctor: $doctor,
+        osEnv: $osEnv,
+        nativeBinarySync: $desktopNativeSync,
+        auditLogger: $agentAudit,
+        expectedBoundPorts: $desktopExpectedPorts,
+        commandRunner: $runner,
+    );
     $agentHandler = new \Valgorithms\Rigmesh\Agent\AgentRpcHandler(
         runtime: $agentRuntime,
         auditLogger: $agentAudit,
         state: $state,
         trustStore: $trustStore,
+        doctorRunner: $desktopAgentDoctorRunner,
     );
 
     $serveNode = new Node(
@@ -3891,6 +4056,49 @@ if ($cmd === 'desktop') {
         },
         'agent_audit_verify' => static function () use ($agentAudit): array {
             return $agentAudit->verify();
+        },
+        'doctor_run' => static function (?array $onlyIds = null) use ($root, $state, $doctor, $osEnv, $desktopNativeSync, $agentAudit, $runner, &$hostListening, &$boundTcpPort, &$noDiscovery, &$boundDiscoveryPort): array {
+            $expected = [];
+            if ($hostListening) {
+                $expected[$boundTcpPort] = 'desktop_host';
+                if (!$noDiscovery) {
+                    $expected[$boundDiscoveryPort] = 'desktop_discovery';
+                }
+            }
+            $dr = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+                repoRoot: $root,
+                state: $state,
+                envDoctor: $doctor,
+                osEnv: $osEnv,
+                nativeBinarySync: $desktopNativeSync,
+                auditLogger: $agentAudit,
+                expectedBoundPorts: $expected,
+                commandRunner: $runner,
+            );
+
+            return ['ok' => true, ...$dr->diagnose($onlyIds)->toArray()];
+        },
+        'doctor_fix' => static function (?array $checkIds = null, bool $dryRun = false, bool $allowElevated = false) use ($root, $state, $doctor, $osEnv, $desktopNativeSync, $agentAudit, $runner, &$hostListening, &$boundTcpPort, &$noDiscovery, &$boundDiscoveryPort): array {
+            $expected = [];
+            if ($hostListening) {
+                $expected[$boundTcpPort] = 'desktop_host';
+                if (!$noDiscovery) {
+                    $expected[$boundDiscoveryPort] = 'desktop_discovery';
+                }
+            }
+            $dr = \Valgorithms\Rigmesh\DoctorFactory::createRunner(
+                repoRoot: $root,
+                state: $state,
+                envDoctor: $doctor,
+                osEnv: $osEnv,
+                nativeBinarySync: $desktopNativeSync,
+                auditLogger: $agentAudit,
+                expectedBoundPorts: $expected,
+                commandRunner: $runner,
+            );
+
+            // Desktop bridge never executes elevated fixes regardless of caller input.
+            return ['ok' => true, ...$dr->fix($checkIds, $dryRun, allowElevated: false)->toArray()];
         },
     ];
 
