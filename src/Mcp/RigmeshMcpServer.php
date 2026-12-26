@@ -20,6 +20,7 @@ use Valgorithms\Rigmesh\Mcp\McpSanitizer;
 use Valgorithms\Rigmesh\Mcp\McpServer;
 use Valgorithms\Rigmesh\Mcp\McpToolDefinition;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Agent\MeshAgentClient;
 use Valgorithms\Rigmesh\StreamAvatar\StreamAvatarBridge;
 
 /**
@@ -217,22 +218,447 @@ final class RigmeshMcpServer
         ],
     ];
 
+    /**
+     * Opt-in Agentic AI device-control MCP tools advertised only when a MeshAgentClient is attached.
+     *
+     * @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}>
+     */
+    public const array AGENT_TOOL_DEFINITIONS = [
+        'rigmesh_mesh_probe' => [
+            'description' => 'Probe local node and paired peers for reachability, RTT, and AI autonomy status.',
+            'allowed_args' => ['timeout_seconds'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'timeout_seconds' => ['type' => 'number', 'minimum' => 0.5, 'maximum' => 15],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_info' => [
+            'description' => 'Return sanitized agent control capabilities, autonomy tier, and E-Stop status for a device.',
+            'allowed_args' => ['target'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => ['target' => ['type' => 'string']],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_screenshot' => [
+            'description' => 'Capture a JPEG screenshot from a target device and return it as an MCP image content block.',
+            'allowed_args' => ['target', 'max_width', 'quality'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'max_width' => ['type' => 'integer', 'minimum' => 320, 'maximum' => 1920],
+                    'quality' => ['type' => 'integer', 'minimum' => 30, 'maximum' => 90],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_ui_tree' => [
+            'description' => 'Inspect the current Android Accessibility UI node tree (requires opt-in on device).',
+            'allowed_args' => ['target', 'max_nodes', 'include_invisible'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'max_nodes' => ['type' => 'integer', 'minimum' => 10, 'maximum' => 500],
+                    'include_invisible' => ['type' => 'boolean'],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_ui_action' => [
+            'description' => 'Invoke a semantic Accessibility action (click, long_click, set_text, scroll_forward, scroll_backward, focus) on an Android UI node.',
+            'allowed_args' => ['target', 'node_id', 'action', 'text'],
+            'required_args' => ['node_id', 'action'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'node_id' => ['type' => 'string', 'minLength' => 1],
+                    'action' => ['type' => 'string', 'enum' => ['click', 'long_click', 'set_text', 'scroll_forward', 'scroll_backward', 'focus']],
+                    'text' => ['type' => 'string', 'maxLength' => 4096],
+                ],
+                'required' => ['node_id', 'action'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_click' => [
+            'description' => 'Move pointer and click on a target device (normalized 0..1, pixel with screen_width/height, or 0..65535).',
+            'allowed_args' => ['target', 'x', 'y', 'button', 'double', 'screen_width', 'screen_height', 'normalized'],
+            'required_args' => ['x', 'y'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'x' => ['type' => 'number'],
+                    'y' => ['type' => 'number'],
+                    'button' => ['type' => 'string', 'enum' => ['left', 'right', 'middle']],
+                    'double' => ['type' => 'boolean'],
+                    'screen_width' => ['type' => 'integer', 'minimum' => 0],
+                    'screen_height' => ['type' => 'integer', 'minimum' => 0],
+                    'normalized' => ['type' => 'boolean'],
+                ],
+                'required' => ['x', 'y'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_move' => [
+            'description' => 'Move the pointer to coordinates on a target device.',
+            'allowed_args' => ['target', 'x', 'y', 'screen_width', 'screen_height', 'normalized'],
+            'required_args' => ['x', 'y'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'x' => ['type' => 'number'],
+                    'y' => ['type' => 'number'],
+                    'screen_width' => ['type' => 'integer', 'minimum' => 0],
+                    'screen_height' => ['type' => 'integer', 'minimum' => 0],
+                    'normalized' => ['type' => 'boolean'],
+                ],
+                'required' => ['x', 'y'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_drag' => [
+            'description' => 'Drag pointer from (from_x, from_y) to (to_x, to_y) on a target device.',
+            'allowed_args' => ['target', 'from_x', 'from_y', 'to_x', 'to_y', 'button', 'steps', 'screen_width', 'screen_height', 'normalized'],
+            'required_args' => ['from_x', 'from_y', 'to_x', 'to_y'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'from_x' => ['type' => 'number'],
+                    'from_y' => ['type' => 'number'],
+                    'to_x' => ['type' => 'number'],
+                    'to_y' => ['type' => 'number'],
+                    'button' => ['type' => 'string', 'enum' => ['left', 'right', 'middle']],
+                    'steps' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 60],
+                    'screen_width' => ['type' => 'integer', 'minimum' => 0],
+                    'screen_height' => ['type' => 'integer', 'minimum' => 0],
+                    'normalized' => ['type' => 'boolean'],
+                ],
+                'required' => ['from_x', 'from_y', 'to_x', 'to_y'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_scroll' => [
+            'description' => 'Scroll wheel or swipe scroll on a target device.',
+            'allowed_args' => ['target', 'dx', 'dy'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'dx' => ['type' => 'integer', 'minimum' => -1200, 'maximum' => 1200],
+                    'dy' => ['type' => 'integer', 'minimum' => -1200, 'maximum' => 1200],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_type_text' => [
+            'description' => 'Type text on the target device (HID US keyboard on Desktop; focused input on Android).',
+            'allowed_args' => ['target', 'text'],
+            'required_args' => ['text'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'text' => ['type' => 'string', 'maxLength' => 4096],
+                ],
+                'required' => ['text'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_hotkey' => [
+            'description' => 'Send a key chord / hotkey combination on a desktop target (e.g. ["ctrl", "l"]).',
+            'allowed_args' => ['target', 'keys'],
+            'required_args' => ['keys'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'keys' => ['type' => 'array', 'items' => ['type' => 'string'], 'minItems' => 1, 'maxItems' => 8],
+                ],
+                'required' => ['keys'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_android_nav' => [
+            'description' => 'Trigger Android global navigation action (back, home, recents, notifications, quick_settings).',
+            'allowed_args' => ['target', 'action'],
+            'required_args' => ['action'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'action' => ['type' => 'string', 'enum' => ['back', 'home', 'recents', 'notifications', 'quick_settings']],
+                ],
+                'required' => ['action'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_clipboard_get' => [
+            'description' => 'Read clipboard text from a target device (opt-in on device; capped at 64 KB; never logged).',
+            'allowed_args' => ['target'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => ['target' => ['type' => 'string']],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_clipboard_set' => [
+            'description' => 'Write clipboard text to a target device (opt-in on device; capped at 64 KB; never logged).',
+            'allowed_args' => ['target', 'text'],
+            'required_args' => ['text'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'text' => ['type' => 'string', 'maxLength' => 65536],
+                ],
+                'required' => ['text'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_windows_list' => [
+            'description' => 'List visible top-level windows on a desktop target.',
+            'allowed_args' => ['target'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => ['target' => ['type' => 'string']],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_window_focus' => [
+            'description' => 'Focus a window by title substring or window id on a desktop target.',
+            'allowed_args' => ['target', 'title'],
+            'required_args' => ['title'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
+                ],
+                'required' => ['title'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_apps_list' => [
+            'description' => 'List installed launchable applications on a target device.',
+            'allowed_args' => ['target'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => ['target' => ['type' => 'string']],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_launch_app' => [
+            'description' => 'Launch an application by executable/AppID (Desktop) or package name (Android).',
+            'allowed_args' => ['target', 'app', 'args'],
+            'required_args' => ['app'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'app' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 256],
+                    'args' => ['type' => 'array', 'items' => ['type' => 'string']],
+                ],
+                'required' => ['app'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_open_url' => [
+            'description' => 'Open an http:// or https:// URL on the target device.',
+            'allowed_args' => ['target', 'url'],
+            'required_args' => ['url'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'url' => ['type' => 'string', 'minLength' => 8, 'maxLength' => 2048],
+                ],
+                'required' => ['url'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_exec' => [
+            'description' => 'Execute a command on a desktop target (allowlisted commands at operator tier; shell/non-allowlisted requires full tier).',
+            'allowed_args' => ['target', 'command', 'args', 'cwd', 'timeout_seconds', 'shell'],
+            'required_args' => ['command'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'command' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 4096],
+                    'args' => ['type' => 'array', 'items' => ['type' => 'string']],
+                    'cwd' => ['type' => 'string'],
+                    'timeout_seconds' => ['type' => 'number', 'minimum' => 0.5, 'maximum' => 60],
+                    'shell' => ['type' => 'boolean'],
+                ],
+                'required' => ['command'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_file_list' => [
+            'description' => 'List files inside the device agent-workspace jail (never escapes root).',
+            'allowed_args' => ['target', 'path'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'path' => ['type' => 'string'],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_file_read' => [
+            'description' => 'Read a file (max 512 KB) inside the device agent-workspace jail.',
+            'allowed_args' => ['target', 'path', 'base64'],
+            'required_args' => ['path'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'path' => ['type' => 'string', 'minLength' => 1],
+                    'base64' => ['type' => 'boolean'],
+                ],
+                'required' => ['path'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_file_write' => [
+            'description' => 'Write a file (max 512 KB) inside the device agent-workspace jail.',
+            'allowed_args' => ['target', 'path', 'content', 'base64'],
+            'required_args' => ['path', 'content'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'path' => ['type' => 'string', 'minLength' => 1],
+                    'content' => ['type' => 'string'],
+                    'base64' => ['type' => 'boolean'],
+                ],
+                'required' => ['path', 'content'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_file_delete' => [
+            'description' => 'Delete a file or empty directory inside the device agent-workspace jail.',
+            'allowed_args' => ['target', 'path'],
+            'required_args' => ['path'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'path' => ['type' => 'string', 'minLength' => 1],
+                ],
+                'required' => ['path'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_audio_state' => [
+            'description' => 'Read audio mixer state, strips, buses, and devices from a target node.',
+            'allowed_args' => ['target'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => ['target' => ['type' => 'string']],
+                'additionalProperties' => false,
+            ],
+        ],
+        'device_audio_control' => [
+            'description' => 'Control audio mixer strips, buses, routing, mix-minus, scenes, or panic mute on a target node.',
+            'allowed_args' => ['target', 'action', 'channel_id', 'bus_id', 'strip_id', 'exclude_strip_id', 'updates', 'enabled', 'send_gain_db', 'pre_fader', 'name'],
+            'required_args' => ['action'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'action' => ['type' => 'string', 'enum' => ['devices', 'meters', 'strip_set', 'bus_set', 'route_set', 'mix_minus', 'scene_list', 'scene_save', 'scene_load', 'panic_mute']],
+                    'channel_id' => ['type' => 'string'],
+                    'bus_id' => ['type' => 'string'],
+                    'strip_id' => ['type' => 'string'],
+                    'exclude_strip_id' => ['type' => 'string'],
+                    'updates' => ['type' => 'object'],
+                    'enabled' => ['type' => 'boolean'],
+                    'send_gain_db' => ['type' => 'number'],
+                    'pre_fader' => ['type' => 'boolean'],
+                    'name' => ['type' => 'string'],
+                ],
+                'required' => ['action'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'rigmesh_estop' => [
+            'description' => 'Trigger or clear Emergency Stop on a target device (stopping is always allowed even at autonomy tier off).',
+            'allowed_args' => ['target', 'stopped'],
+            'required_args' => ['stopped'],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'stopped' => ['type' => 'boolean'],
+                ],
+                'required' => ['stopped'],
+                'additionalProperties' => false,
+            ],
+        ],
+        'rigmesh_agent_audit' => [
+            'description' => 'Fetch recent agent audit log entries and optionally verify the SHA-256 hash chain.',
+            'allowed_args' => ['target', 'limit', 'verify'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 500],
+                    'verify' => ['type' => 'boolean'],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+    ];
+
     /** @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}> */
     private array $activeToolDefinitions;
 
     /** @var array<string, callable(array<string, mixed>): array<string, mixed>> */
     private array $handlers;
 
+    /** @var array{data: string, mimeType: string}|null */
+    private ?array $pendingImageBlock = null;
+
     private McpServer $server;
 
     /**
      * @param array<string, callable(array<string, mixed>): array<string, mixed>> $handlers
      */
-    public function __construct(array $handlers = [], ?StreamAvatarBridge $avatarBridge = null)
-    {
-        $this->activeToolDefinitions = $avatarBridge !== null
-            ? array_merge(self::TOOL_DEFINITIONS, self::AVATAR_TOOL_DEFINITIONS)
-            : self::TOOL_DEFINITIONS;
+    public function __construct(
+        array $handlers = [],
+        ?StreamAvatarBridge $avatarBridge = null,
+        ?MeshAgentClient $agentClient = null,
+    ) {
+        $defs = self::TOOL_DEFINITIONS;
+        if ($avatarBridge !== null) {
+            $defs = array_merge($defs, self::AVATAR_TOOL_DEFINITIONS);
+        }
+        if ($agentClient !== null) {
+            $defs = array_merge($defs, self::AGENT_TOOL_DEFINITIONS);
+        }
+        $this->activeToolDefinitions = $defs;
         $this->handlers = [];
         foreach ($handlers as $tool => $handler) {
             if (!isset($this->activeToolDefinitions[$tool])) {
@@ -243,6 +669,11 @@ final class RigmeshMcpServer
 
         if ($avatarBridge !== null) {
             foreach (self::buildAvatarHandlers($avatarBridge) as $tool => $handler) {
+                $this->handlers[$tool] ??= $handler;
+            }
+        }
+        if ($agentClient !== null) {
+            foreach ($this->buildAgentHandlers($agentClient) as $tool => $handler) {
                 $this->handlers[$tool] ??= $handler;
             }
         }
@@ -277,6 +708,7 @@ final class RigmeshMcpServer
         ?callable $auditVerifier = null,
         ?string $auditFile = null,
         ?StreamAvatarBridge $avatarBridge = null,
+        ?MeshAgentClient $agentClient = null,
     ): self {
         $jobs = $jobManager ?? $node->jobManager();
 
@@ -428,7 +860,81 @@ final class RigmeshMcpServer
         // Unused state parameter kept for future read-only audit/peer inspection parity.
         unset($state);
 
-        return new self($handlers, $avatarBridge);
+        return new self($handlers, $avatarBridge, $agentClient);
+    }
+
+    /**
+     * Build synchronous MCP tool handlers backed by a MeshAgentClient router.
+     *
+     * @return array<string, callable(array<string, mixed>): array<string, mixed>>
+     */
+    private function buildAgentHandlers(MeshAgentClient $client): array
+    {
+        $forward = static function (MeshAgentClient $c, string $op, array $args): array {
+            $target = isset($args['target']) && is_string($args['target']) ? $args['target'] : 'local';
+            $payload = $args;
+            unset($payload['target']);
+
+            return $c->call($target, $op, $payload);
+        };
+
+        return [
+            'rigmesh_mesh_probe' => static fn (array $args): array => $client->probeMesh(
+                isset($args['timeout_seconds']) ? (float) $args['timeout_seconds'] : 3.0,
+            ),
+            'device_info' => static fn (array $args): array => $forward($client, 'agent_info', $args),
+            'device_screenshot' => function (array $args) use ($client, $forward): array {
+                $res = $forward($client, 'agent_screenshot', $args);
+                if (($res['ok'] ?? false) === true && is_string($res['image_b64'] ?? null) && $res['image_b64'] !== '') {
+                    $mime = is_string($res['mime_type'] ?? null) && $res['mime_type'] !== '' ? $res['mime_type'] : 'image/jpeg';
+                    $this->pendingImageBlock = [
+                        'data' => $res['image_b64'],
+                        'mimeType' => $mime,
+                    ];
+                    $summary = $res;
+                    unset($summary['image_b64']);
+                    $summary['image_attached'] = true;
+                    $summary['mime_type'] = $mime;
+
+                    return $summary;
+                }
+
+                return $res;
+            },
+            'device_ui_tree' => static fn (array $args): array => $forward($client, 'agent_ui_tree', $args),
+            'device_ui_action' => static fn (array $args): array => $forward($client, 'agent_ui_action', $args),
+            'device_click' => static fn (array $args): array => $forward($client, 'agent_click', $args),
+            'device_move' => static fn (array $args): array => $forward($client, 'agent_move', $args),
+            'device_drag' => static fn (array $args): array => $forward($client, 'agent_drag', $args),
+            'device_scroll' => static fn (array $args): array => $forward($client, 'agent_scroll', $args),
+            'device_type_text' => static fn (array $args): array => $forward($client, 'agent_type_text', $args),
+            'device_hotkey' => static fn (array $args): array => $forward($client, 'agent_hotkey', $args),
+            'device_android_nav' => static fn (array $args): array => $forward($client, 'agent_android_nav', $args),
+            'device_clipboard_get' => static fn (array $args): array => $forward($client, 'agent_clipboard_get', $args),
+            'device_clipboard_set' => static fn (array $args): array => $forward($client, 'agent_clipboard_set', $args),
+            'device_windows_list' => static fn (array $args): array => $forward($client, 'agent_windows_list', $args),
+            'device_window_focus' => static fn (array $args): array => $forward($client, 'agent_window_focus', $args),
+            'device_apps_list' => static fn (array $args): array => $forward($client, 'agent_apps_list', $args),
+            'device_launch_app' => static fn (array $args): array => $forward($client, 'agent_launch_app', $args),
+            'device_open_url' => static fn (array $args): array => $forward($client, 'agent_open_url', $args),
+            'device_exec' => static fn (array $args): array => $forward($client, 'agent_exec', $args),
+            'device_file_list' => static fn (array $args): array => $forward($client, 'agent_file_list', $args),
+            'device_file_read' => static fn (array $args): array => $forward($client, 'agent_file_read', $args),
+            'device_file_write' => static fn (array $args): array => $forward($client, 'agent_file_write', $args),
+            'device_file_delete' => static fn (array $args): array => $forward($client, 'agent_file_delete', $args),
+            'device_audio_state' => static fn (array $args): array => $forward($client, 'agent_audio_state', $args),
+            'device_audio_control' => static fn (array $args): array => $forward($client, 'agent_audio_control', $args),
+            'rigmesh_estop' => static fn (array $args): array => $forward($client, 'agent_estop', $args),
+            'rigmesh_agent_audit' => static function (array $args) use ($client, $forward): array {
+                $target = isset($args['target']) && is_string($args['target']) ? $args['target'] : 'local';
+                $tail = $client->call($target, 'agent_audit_tail', ['limit' => (int) ($args['limit'] ?? 50)]);
+                if (($args['verify'] ?? false) === true) {
+                    $tail['verification'] = $client->call($target, 'agent_audit_verify');
+                }
+
+                return $tail;
+            },
+        ];
     }
 
     /**
@@ -503,7 +1009,31 @@ final class RigmeshMcpServer
      */
     public function handleLine(string $line): ?string
     {
-        return $this->server->handleLine($line);
+        $this->pendingImageBlock = null;
+        $response = $this->server->handleLine($line);
+        $image = $this->pendingImageBlock;
+        $this->pendingImageBlock = null;
+
+        if ($response === null || $image === null) {
+            return $response;
+        }
+
+        try {
+            $decoded = json_decode($response, true, 32, JSON_THROW_ON_ERROR);
+            if (is_array($decoded) && isset($decoded['result']['content']) && is_array($decoded['result']['content'])) {
+                $decoded['result']['content'][] = [
+                    'type' => 'image',
+                    'data' => $image['data'],
+                    'mimeType' => $image['mimeType'],
+                ];
+
+                return (string) json_encode($decoded, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            }
+        } catch (JsonException) {
+            // Fall back to unmodified response.
+        }
+
+        return $response;
     }
 
     /**
@@ -514,7 +1044,15 @@ final class RigmeshMcpServer
      */
     public function runStdio($in = STDIN, $out = STDOUT): int
     {
-        return $this->server->runStdio($in, $out);
+        while (($line = fgets($in)) !== false) {
+            $response = $this->handleLine(rtrim($line, "\r\n"));
+            if ($response !== null) {
+                fwrite($out, $response . "\n");
+                fflush($out);
+            }
+        }
+
+        return 0;
     }
 
     /**

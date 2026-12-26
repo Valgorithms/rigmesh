@@ -13,6 +13,7 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\TrustedPeer;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Agent\AgentPolicy;
 use Valgorithms\Rigmesh\Stream\StreamPresets;
 
 /**
@@ -492,7 +493,11 @@ final class PersistentNodeState
      *   auto_reconnect: bool,
      *   auto_reconnect_peer_id: string,
      *   unattended_control: bool,
-     *   last_connected_peer_id: string
+     *   last_connected_peer_id: string,
+     *   ai_autonomy_tier: string,
+     *   agent_allow_clipboard: bool,
+     *   agent_file_root: string,
+     *   agent_exec_allowlist: list<string>
      * }
      */
     public function loadDesktopPrefs(): array
@@ -512,6 +517,10 @@ final class PersistentNodeState
             'auto_reconnect_peer_id' => '',
             'unattended_control' => false,
             'last_connected_peer_id' => '',
+            'ai_autonomy_tier' => AgentPolicy::TIER_OFF,
+            'agent_allow_clipboard' => false,
+            'agent_file_root' => '',
+            'agent_exec_allowlist' => AgentPolicy::DEFAULT_EXEC_ALLOWLIST,
         ];
         $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
         if (!is_file($path)) {
@@ -536,6 +545,12 @@ final class PersistentNodeState
             'auto_reconnect_peer_id' => substr(trim((string) ($data['auto_reconnect_peer_id'] ?? $defaults['auto_reconnect_peer_id'])), 0, 64),
             'unattended_control' => (bool) ($data['unattended_control'] ?? $defaults['unattended_control']),
             'last_connected_peer_id' => substr(trim((string) ($data['last_connected_peer_id'] ?? $defaults['last_connected_peer_id'])), 0, 64),
+            'ai_autonomy_tier' => AgentPolicy::normalizeTier((string) ($data['ai_autonomy_tier'] ?? $defaults['ai_autonomy_tier'])),
+            'agent_allow_clipboard' => (bool) ($data['agent_allow_clipboard'] ?? $defaults['agent_allow_clipboard']),
+            'agent_file_root' => substr(trim((string) ($data['agent_file_root'] ?? $defaults['agent_file_root'])), 0, 260),
+            'agent_exec_allowlist' => is_array($data['agent_exec_allowlist'] ?? null)
+                ? AgentPolicy::normalizeExecAllowlist($data['agent_exec_allowlist'])
+                : $defaults['agent_exec_allowlist'],
         ];
     }
 
@@ -587,6 +602,18 @@ final class PersistentNodeState
             'last_connected_peer_id' => array_key_exists('last_connected_peer_id', $prefs)
                 ? substr(trim((string) $prefs['last_connected_peer_id']), 0, 64)
                 : $current['last_connected_peer_id'],
+            'ai_autonomy_tier' => array_key_exists('ai_autonomy_tier', $prefs)
+                ? AgentPolicy::normalizeTier((string) $prefs['ai_autonomy_tier'])
+                : $current['ai_autonomy_tier'],
+            'agent_allow_clipboard' => array_key_exists('agent_allow_clipboard', $prefs)
+                ? (bool) $prefs['agent_allow_clipboard']
+                : $current['agent_allow_clipboard'],
+            'agent_file_root' => array_key_exists('agent_file_root', $prefs)
+                ? substr(trim((string) $prefs['agent_file_root']), 0, 260)
+                : $current['agent_file_root'],
+            'agent_exec_allowlist' => array_key_exists('agent_exec_allowlist', $prefs) && is_array($prefs['agent_exec_allowlist'])
+                ? AgentPolicy::normalizeExecAllowlist($prefs['agent_exec_allowlist'])
+                : $current['agent_exec_allowlist'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
     }
