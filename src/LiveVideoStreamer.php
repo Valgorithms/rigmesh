@@ -13,6 +13,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
 use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 
 /**
@@ -638,6 +639,89 @@ final class LiveVideoStreamer
     public function requestIdr(): bool
     {
         return $this->sendNativeCommand("IDR\n");
+    }
+
+    /**
+     * Apply a validated stream_feedback reply to an active session's stored profile
+     * and live capture backend without crashing on non-native ffmpeg or inactive streamers.
+     *
+     * @param array<string, mixed> $feedbackRaw
+     * @param array<string, mixed> $replyHeader
+     * @param array<string, mixed> $sessionMeta
+     * @return array{
+     *     profile: StreamProfile|null,
+     *     idr_requested: bool,
+     *     idr_applied: bool,
+     *     idr_reason: string|null,
+     *     bitrate_changed: bool,
+     *     bitrate_kbps: int|null,
+     *     bitrate_applied: bool,
+     *     bitrate_reason: string|null,
+     *     packet_loss_percent: float,
+     * }
+     */
+    public static function applyStreamFeedback(
+        array $feedbackRaw,
+        array $replyHeader,
+        array &$sessionMeta,
+        ?self $streamer,
+    ): array {
+        $feedback = ReceiverFeedback::fromArray($feedbackRaw);
+        $sessionMeta['last_seen_unix'] = time();
+
+        $storedProf = $sessionMeta['profile'] ?? null;
+        $newBr = (int) ($replyHeader['session']['profile']['bitrate_kbps'] ?? 0);
+        $bitrateChanged = false;
+        $bitrateApplied = false;
+        $bitrateReason = null;
+        $targetBitrate = null;
+
+        if ($newBr >= 500 && $storedProf instanceof StreamProfile) {
+            $targetBitrate = $newBr;
+            if ($newBr !== $storedProf->bitrateKbps) {
+                $bitrateChanged = true;
+                $storedProf = $storedProf->withBitrateKbps($newBr);
+                $sessionMeta['profile'] = $storedProf;
+                if ($streamer === null || !$streamer->isHealthy()) {
+                    $bitrateReason = 'streamer_inactive';
+                } elseif (!$streamer->isNativeHost()) {
+                    $bitrateReason = 'non_native_encoder';
+                } else {
+                    $bitrateApplied = $streamer->updateBitrate($newBr);
+                    if (!$bitrateApplied) {
+                        $bitrateReason = 'command_write_failed';
+                    }
+                }
+            }
+        }
+
+        $idrRequested = $feedback->requestIdr || (($replyHeader['idr_requested'] ?? false) === true);
+        $idrApplied = false;
+        $idrReason = null;
+        if ($idrRequested) {
+            if ($streamer === null || !$streamer->isHealthy()) {
+                $idrReason = 'streamer_inactive';
+            } elseif (!$streamer->isNativeHost()) {
+                $idrReason = 'non_native_encoder';
+            } else {
+                $idrApplied = $streamer->requestIdr();
+                if (!$idrApplied) {
+                    $idrReason = 'command_write_failed';
+                }
+            }
+        }
+
+        return [
+            'profile' => $storedProf instanceof StreamProfile ? $storedProf : null,
+            'idr_requested' => $idrRequested,
+            'idr_applied' => $idrApplied,
+            'idr_reason' => $idrReason,
+            'bitrate_changed' => $bitrateChanged,
+            'bitrate_kbps' => $targetBitrate,
+            'bitrate_applied' => $bitrateApplied,
+            'bitrate_reason' => $bitrateReason,
+            'packet_loss_percent' => $feedback->packetLossPercent,
+        ];
     }
 
     public function updateBitrate(int $bitrateKbps): bool

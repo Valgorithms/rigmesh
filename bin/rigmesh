@@ -1285,18 +1285,30 @@ if ($cmd === 'serve') {
                 }
 
                 $reply = $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
-                if ($op === 'stream_feedback' && is_array($frame->header['feedback'] ?? null)) {
+                if ($op === 'stream_feedback' && ($reply->header['ok'] ?? false) === true && is_array($frame->header['feedback'] ?? null)) {
                     $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
                     if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
-                        $activeStreamSessions[$sid]['last_seen_unix'] = time();
-                        $newBr = (int) ($reply->header['session']['profile']['bitrate_kbps'] ?? 0);
-                        $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
-                        if ($newBr >= 500 && $storedProf instanceof StreamProfile && $newBr !== $storedProf->bitrateKbps) {
-                            $activeStreamSessions[$sid]['profile'] = $storedProf->withBitrateKbps($newBr);
-                            if ($liveVideoStreamer !== null && $liveVideoStreamer->isHealthy() && $liveVideoStreamer->isNativeHost()) {
-                                $liveVideoStreamer->updateBitrate($newBr);
-                            }
+                        $applied = LiveVideoStreamer::applyStreamFeedback(
+                            $frame->header['feedback'],
+                            $reply->header,
+                            $activeStreamSessions[$sid],
+                            $liveVideoStreamer,
+                        );
+                        $extra = [
+                            'idr_requested' => $applied['idr_requested'],
+                            'idr_applied' => $applied['idr_applied'],
+                            'bitrate_changed' => $applied['bitrate_changed'],
+                            'bitrate_applied' => $applied['bitrate_applied'],
+                            'packet_loss_percent' => $applied['packet_loss_percent'],
+                        ];
+                        if ($applied['idr_reason'] !== null) {
+                            $extra['idr_reason'] = $applied['idr_reason'];
                         }
+                        if ($applied['bitrate_reason'] !== null) {
+                            $extra['bitrate_reason'] = $applied['bitrate_reason'];
+                        }
+
+                        return new Frame([...$reply->header, ...$extra], $reply->payload);
                     }
                 } elseif ($op === 'stream_request_idr') {
                     $sid = (string) ($frame->header['session_id'] ?? '');
@@ -2180,6 +2192,9 @@ if ($cmd === 'desktop') {
         $shutdownRuntime(\Valgorithms\Rigmesh\ReleaseUpdateWatcher::EXIT_CODE_UPDATE_RESTART, 'Restarting to apply update (' . $reason . ')...');
     };
 
+    /** @var array<string, LocalRm01WorkerClient> $workers */
+    $workers = [];
+
     $rpcHandler = static function (Frame $frame, string $remotePeerId) use (
         $osEnv,
         $identity,
@@ -2187,12 +2202,13 @@ if ($cmd === 'desktop') {
         $pool,
         $componentVersions,
         $updateWatcher,
+        $workers,
         $audioServer,
         &$activeStreamSessions,
         $viewerBridge,
         $triggerUpdateRestart,
         $loop,
-    ): Frame {
+    ): Frame|\React\Promise\PromiseInterface {
         $op = (string) ($frame->header['op'] ?? '');
         if ($op === 'ping') {
             return new Frame(['ok' => true, 'pong' => true, 'peer_id' => $identity->peerId]);
@@ -2383,18 +2399,30 @@ if ($cmd === 'desktop') {
                     }
 
                     $reply = $streamServer->handleFrame($frame, $remotePeerId, NetworkScope::WanDirect);
-                    if ($op === 'stream_feedback' && is_array($frame->header['feedback'] ?? null)) {
+                    if ($op === 'stream_feedback' && ($reply->header['ok'] ?? false) === true && is_array($frame->header['feedback'] ?? null)) {
                         $sid = (string) ($frame->header['feedback']['session_id'] ?? '');
                         if ($sid !== '' && isset($activeStreamSessions[$sid]) && $activeStreamSessions[$sid]['peer_id'] === $remotePeerId) {
-                            $activeStreamSessions[$sid]['last_seen_unix'] = time();
-                            $newBr = (int) ($reply->header['session']['profile']['bitrate_kbps'] ?? 0);
-                            $storedProf = $activeStreamSessions[$sid]['profile'] ?? null;
-                            if ($newBr >= 500 && $storedProf instanceof StreamProfile && $newBr !== $storedProf->bitrateKbps) {
-                                $activeStreamSessions[$sid]['profile'] = $storedProf->withBitrateKbps($newBr);
-                                if ($liveVideoStreamer !== null && $liveVideoStreamer->isHealthy() && $liveVideoStreamer->isNativeHost()) {
-                                    $liveVideoStreamer->updateBitrate($newBr);
-                                }
+                            $applied = LiveVideoStreamer::applyStreamFeedback(
+                                $frame->header['feedback'],
+                                $reply->header,
+                                $activeStreamSessions[$sid],
+                                $liveVideoStreamer,
+                            );
+                            $extra = [
+                                'idr_requested' => $applied['idr_requested'],
+                                'idr_applied' => $applied['idr_applied'],
+                                'bitrate_changed' => $applied['bitrate_changed'],
+                                'bitrate_applied' => $applied['bitrate_applied'],
+                                'packet_loss_percent' => $applied['packet_loss_percent'],
+                            ];
+                            if ($applied['idr_reason'] !== null) {
+                                $extra['idr_reason'] = $applied['idr_reason'];
                             }
+                            if ($applied['bitrate_reason'] !== null) {
+                                $extra['bitrate_reason'] = $applied['bitrate_reason'];
+                            }
+
+                            return new Frame([...$reply->header, ...$extra], $reply->payload);
                         }
                     } elseif ($op === 'stream_request_idr') {
                         $sid = (string) ($frame->header['session_id'] ?? '');
@@ -2455,7 +2483,7 @@ if ($cmd === 'desktop') {
                     $req = CapabilityRequirement::fromArray($frame->header['capability_requirement']);
                     if (!$req->isEmpty()) {
                         return $serveNode->localCapabilityProfile()->then(
-                            static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame {
+                            static function (NodeCapabilityProfile $profile) use ($matcher, $req, $rpcHandler, $frame, $remotePeerId): Frame|\React\Promise\PromiseInterface {
                                 $match = $matcher->evaluate($profile, $req, CapabilityScope::Compute);
                                 if (!$match->capable) {
                                     return new Frame([
