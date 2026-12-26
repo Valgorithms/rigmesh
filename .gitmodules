@@ -86,3 +86,7 @@
 	path = components/rigmesh-ml
 	url = https://github.com/Valgorithms/rigmesh-ml.git
 	branch = master
+[submodule "components/rigmesh-build"]
+	path = components/rigmesh-build
+	url = https://github.com/Valgorithms/rigmesh-build.git
+	branch = master

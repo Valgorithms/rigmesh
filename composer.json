@@ -213,6 +213,16 @@
                                                               "valgorithms/rigmesh-ml":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-build",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-build":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -224,6 +234,7 @@
                     "react/socket":  "^1.16",
                     "valgorithms/rigmesh-audio":  "@dev",
                     "valgorithms/rigmesh-bench":  "@dev",
+                    "valgorithms/rigmesh-build":  "@dev",
                     "valgorithms/rigmesh-byond":  "@dev",
                     "valgorithms/rigmesh-capture":  "@dev",
                     "valgorithms/rigmesh-client-php":  "@dev",
