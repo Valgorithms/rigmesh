@@ -16,7 +16,7 @@ When changes span multiple repositories, merge and release in layer order:
 1. Layer 0: `Valgorithms/rigmesh-protocol`
 2. Layer 1: `Valgorithms/rigmesh-env`, `rigmesh-security`, `rigmesh-placement`, `rigmesh-hardware`
 3. Layer 2: `Valgorithms/rigmesh-transport`, `rigmesh-discord`
-4. Layer 3 / Platform: `Valgorithms/rigmesh-bench`, `rigmesh-vgpu`, `rigmesh-android`, `rigmesh-storage`, `rigmesh-ram`, `rigmesh-peripherals`, `rigmesh-stream`, `rigmesh-audio`, `rigmesh-jobs`, `rigmesh-client-php`, `rigmesh-capture`, `rigmesh-byond`, `rigmesh-network`, `rigmesh-video`, `rigmesh-ml`
+4. Layer 3 / Platform: `Valgorithms/rigmesh-bench`, `rigmesh-vgpu`, `rigmesh-android`, `rigmesh-storage`, `rigmesh-ram`, `rigmesh-peripherals`, `rigmesh-stream`, `rigmesh-audio`, `rigmesh-jobs`, `rigmesh-client-php`, `rigmesh-capture`, `rigmesh-byond`, `rigmesh-network`, `rigmesh-video`, `rigmesh-ml`, `rigmesh-build`
 5. Umbrella: `Valgorithms/rigmesh` (advance submodule pointers, run `offline-integration`)
 
 ## Before Starting Work
