@@ -21,6 +21,7 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 | **3** | `components/rigmesh-capture` | Off-screen window capture host helper (`offscreen` default preserving GPU plane masters), integer-scale crop, shell-free `ffmpeg` builders, automated Take QA (FPS/hold/flash at playback speed), `BeatGrid`, `CutlistPlanner`, and `CaptureJobRunner` |
 | **3** | `components/rigmesh-byond` | BYOND toolchain discovery, content-addressed `HermeticBuilder`, backward-compatible `request.txt` `DirectorHandshake`, multi-cam `DreamSessionSupervisor` with disconnect auto-retry, `StoryboardScheduler`, and `ByondJobRunnerRegistrar` |
 | **3** | `components/rigmesh-network` | Scoped multiplexed AEAD tunnels, allowlisted LAN-peripheral forwarding, loopback `SOCKS5`/`HTTP CONNECT` exit-node proxies, adaptive public-network encryption (`RIGMESH-HS-V2` multi-cipher + bucketed padding + outer TLS 1.3 + directional rekey), SSRF/DNS-rebinding defense, and `ExitNodePool` failover |
+| **3** | `components/rigmesh-video` | OS-agnostic video and still-image probing (`MediaProbe`, `CodecCapabilityProbe`), `TranscodeSpec`, GOP/keyframe-aligned `ChunkPlanner`, shell-free `FfmpegPipelineBuilder` (including lossless PNG/TIFF/`rawvideo` frame extraction), `FrameQualityAnalyzer`/`SceneCutAnalyzer`, default-closed `VideoPolicy` with opt-in forensic `OpticalVibrationAnalyzer` (zero-dep Python 3 worker), and `VideoJobRunner` (`video.*` workloads) |
 
 ## Virtual Pooled GPU: Honest Boundaries
 

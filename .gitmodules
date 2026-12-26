@@ -78,3 +78,7 @@
 	path = components/rigmesh-network
 	url = https://github.com/Valgorithms/rigmesh-network.git
 	branch = master
+[submodule "components/rigmesh-video"]
+	path = components/rigmesh-video
+	url = https://github.com/Valgorithms/rigmesh-video.git
+	branch = master

@@ -193,6 +193,16 @@
                                                               "valgorithms/rigmesh-network":  "dev-master"
                                                           }
                                          }
+                         },
+                         {
+                             "type":  "path",
+                             "url":  "components/rigmesh-video",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-video":  "dev-master"
+                                                          }
+                                         }
                          }
                      ],
     "require":  {
@@ -220,7 +230,8 @@
                     "valgorithms/rigmesh-storage":  "@dev",
                     "valgorithms/rigmesh-stream":  "@dev",
                     "valgorithms/rigmesh-transport":  "@dev",
-                    "valgorithms/rigmesh-vgpu":  "@dev"
+                    "valgorithms/rigmesh-vgpu":  "@dev",
+                    "valgorithms/rigmesh-video":  "@dev"
                 },
     "require-dev":  {
                         "phpunit/phpunit":  "^12.0 || ^11.5"
