@@ -11,6 +11,7 @@ use Valgorithms\Rigmesh\LiveVideoStreamer;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe;
 use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
 
@@ -525,8 +526,30 @@ final class LiveVideoStreamerTest extends TestCase
                         $keyframes++;
                     }
                     if ($videoFrames === 2 && !$idrSent && $streamer !== null) {
-                        $idrSent = $streamer->requestIdr();
-                        $bitrateSent = $streamer->updateBitrate(12_000);
+                        $sessionMeta = [
+                            'peer_id' => 'peer-native',
+                            'last_seen_unix' => 0,
+                            'profile' => new StreamProfile(1280, 720, 30, 4000, VideoCodec::H264),
+                        ];
+                        $fbRes = LiveVideoStreamer::applyStreamFeedback(
+                            feedbackRaw: [
+                                'session_id' => 'sess-native',
+                                'loss_ratio' => 0.08,
+                                'request_idr' => true,
+                            ],
+                            replyHeader: [
+                                'ok' => true,
+                                'idr_requested' => true,
+                                'session' => [
+                                    'profile' => ['bitrate_kbps' => 12_000],
+                                ],
+                            ],
+                            sessionMeta: $sessionMeta,
+                            streamer: $streamer,
+                        );
+                        self::assertSame(8.0, $fbRes['packet_loss_percent']);
+                        $idrSent = $fbRes['idr_applied'];
+                        $bitrateSent = $fbRes['bitrate_applied'];
                     }
                     if ($keyframes >= 2 && $audioFrames >= 1) {
                         $loop->stop();
@@ -552,5 +575,159 @@ final class LiveVideoStreamerTest extends TestCase
         self::assertTrue($bitrateSent);
         self::assertGreaterThanOrEqual(2, $keyframes);
         self::assertGreaterThanOrEqual(1, $audioFrames);
+    }
+
+    public function testApplyStreamFeedbackParsesLossRatioAndHandlesInactiveStreamer(): void
+    {
+        $sessionMeta = [
+            'peer_id' => 'peer-a',
+            'last_seen_unix' => 0,
+            'profile' => new StreamProfile(1280, 720, 60, 8000, VideoCodec::H264),
+        ];
+
+        $lossRatioResult = LiveVideoStreamer::applyStreamFeedback(
+            feedbackRaw: [
+                'session_id' => 'sess-1',
+                'loss_ratio' => 0.08,
+                'rtt_ms' => 140.0,
+                'jitter_ms' => 18.0,
+                'request_idr' => true,
+            ],
+            replyHeader: [
+                'ok' => true,
+                'idr_requested' => false,
+                'session' => [
+                    'profile' => ['bitrate_kbps' => 5200],
+                ],
+            ],
+            sessionMeta: $sessionMeta,
+            streamer: null,
+        );
+
+        self::assertSame(8.0, $lossRatioResult['packet_loss_percent']);
+        self::assertTrue($lossRatioResult['idr_requested']);
+        self::assertFalse($lossRatioResult['idr_applied']);
+        self::assertSame('streamer_inactive', $lossRatioResult['idr_reason']);
+        self::assertTrue($lossRatioResult['bitrate_changed']);
+        self::assertSame(5200, $lossRatioResult['bitrate_kbps']);
+        self::assertFalse($lossRatioResult['bitrate_applied']);
+        self::assertSame('streamer_inactive', $lossRatioResult['bitrate_reason']);
+        self::assertSame(5200, $sessionMeta['profile']->bitrateKbps);
+        self::assertGreaterThan(0, $sessionMeta['last_seen_unix']);
+
+        // Explicit packet_loss_percent takes precedence over loss_ratio, and unchanged bitrate is a no-op.
+        $precedenceResult = LiveVideoStreamer::applyStreamFeedback(
+            feedbackRaw: [
+                'session_id' => 'sess-1',
+                'packet_loss_percent' => 1.25,
+                'loss_ratio' => 0.5,
+                'request_idr' => false,
+            ],
+            replyHeader: [
+                'ok' => true,
+                'idr_requested' => false,
+                'session' => [
+                    'profile' => ['bitrate_kbps' => 5200],
+                ],
+            ],
+            sessionMeta: $sessionMeta,
+            streamer: null,
+        );
+
+        self::assertSame(1.25, $precedenceResult['packet_loss_percent']);
+        self::assertFalse($precedenceResult['idr_requested']);
+        self::assertFalse($precedenceResult['idr_applied']);
+        self::assertNull($precedenceResult['idr_reason']);
+        self::assertFalse($precedenceResult['bitrate_changed']);
+        self::assertFalse($precedenceResult['bitrate_applied']);
+        self::assertNull($precedenceResult['bitrate_reason']);
+
+        // ReceiverFeedback::fromArray clamps out-of-range loss_ratio values.
+        $clamped = ReceiverFeedback::fromArray(['session_id' => 'sess-1', 'loss_ratio' => 1.5]);
+        self::assertSame(100.0, $clamped->packetLossPercent);
+    }
+
+    public function testApplyStreamFeedbackReportsNonNativeEncoderSafely(): void
+    {
+        $probe = NativeCaptureProbe::probeHost(HostOsDetector::detect());
+        if (!$probe['ffmpeg_available']) {
+            self::markTestSkipped('ffmpeg is not installed in this environment.');
+        }
+
+        $loop = LoopFactory::create();
+        $streamer = new LiveVideoStreamer(
+            loop: $loop,
+            osEnv: HostOsDetector::detect(),
+            encoder: 'libx264',
+            captureSource: 'lavfi',
+            onFrame: static function () use ($loop): void {
+                $loop->stop();
+            },
+        );
+        $profile = new StreamProfile(640, 360, 30, 4000, VideoCodec::H264);
+        $streamer->start($profile);
+        $loop->addTimer(3.0, static fn () => $loop->stop());
+        $loop->run();
+
+        try {
+            self::assertTrue($streamer->isHealthy());
+            self::assertFalse($streamer->isNativeHost());
+
+            $sessionMeta = [
+                'peer_id' => 'peer-b',
+                'last_seen_unix' => 0,
+                'profile' => $profile,
+            ];
+            $res = LiveVideoStreamer::applyStreamFeedback(
+                feedbackRaw: [
+                    'session_id' => 'sess-ff',
+                    'loss_ratio' => 0.06,
+                    'request_idr' => true,
+                ],
+                replyHeader: [
+                    'ok' => true,
+                    'idr_requested' => true,
+                    'session' => [
+                        'profile' => ['bitrate_kbps' => 2600],
+                    ],
+                ],
+                sessionMeta: $sessionMeta,
+                streamer: $streamer,
+            );
+
+            self::assertSame(6.0, $res['packet_loss_percent']);
+            self::assertTrue($res['idr_requested']);
+            self::assertFalse($res['idr_applied']);
+            self::assertSame('non_native_encoder', $res['idr_reason']);
+            self::assertTrue($res['bitrate_changed']);
+            self::assertFalse($res['bitrate_applied']);
+            self::assertSame('non_native_encoder', $res['bitrate_reason']);
+            self::assertSame(2600, $sessionMeta['profile']->bitrateKbps);
+            self::assertTrue($streamer->isHealthy());
+        } finally {
+            $streamer->stop();
+        }
+    }
+
+    public function testBinRigmeshDesktopClosureAndFeedbackWiring(): void
+    {
+        $binPath = dirname(__DIR__) . '/bin/rigmesh';
+        $src = file_get_contents($binPath);
+        self::assertIsString($src);
+
+        // Both serve and desktop must delegate stream_feedback handling to applyStreamFeedback().
+        self::assertSame(2, substr_count($src, 'LiveVideoStreamer::applyStreamFeedback('));
+
+        // Ensure the desktop command defines and captures $workers and allows PromiseInterface returns.
+        $desktopPos = strpos($src, "if (\$cmd === 'desktop')");
+        self::assertIsInt($desktopPos);
+        $desktopSrc = substr($src, $desktopPos);
+        $rpcPos = strpos($desktopSrc, '$rpcHandler = static function');
+        self::assertIsInt($rpcPos);
+        $beforeRpc = substr($desktopSrc, max(0, $rpcPos - 200), 200);
+        self::assertStringContainsString('$workers = [];', $beforeRpc);
+        $rpcHeader = substr($desktopSrc, $rpcPos, 500);
+        self::assertStringContainsString('$workers,', $rpcHeader);
+        self::assertStringContainsString('Frame|\React\Promise\PromiseInterface', $rpcHeader);
     }
 }
