@@ -6,6 +6,7 @@ namespace Valgorithms\Rigmesh\Agent;
 
 use InvalidArgumentException;
 use Throwable;
+use Valgorithms\Rigmesh\Doctor\DoctorRunner;
 use Valgorithms\Rigmesh\PersistentNodeState;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
@@ -20,8 +21,12 @@ final class AgentRpcHandler
     /** @var (callable(): ?string)|null */
     private $tierOverrideProvider;
 
+    /** @var (callable(): ?DoctorRunner)|null */
+    private $doctorRunnerProvider;
+
     /**
      * @param (callable(): ?string)|null $tierOverrideProvider optional CLI override for local-only MCP mode
+     * @param (callable(): ?DoctorRunner)|null $doctorRunnerProvider optional lazy provider for live bound-port diagnostics
      */
     public function __construct(
         private readonly DesktopAgentRuntime $runtime,
@@ -29,8 +34,11 @@ final class AgentRpcHandler
         private readonly PersistentNodeState $state,
         private readonly TrustStore $trustStore,
         ?callable $tierOverrideProvider = null,
+        private readonly ?DoctorRunner $doctorRunner = null,
+        ?callable $doctorRunnerProvider = null,
     ) {
         $this->tierOverrideProvider = $tierOverrideProvider;
+        $this->doctorRunnerProvider = $doctorRunnerProvider;
     }
 
     public function auditLogger(): AgentAuditLogger
@@ -217,8 +225,92 @@ final class AgentRpcHandler
                 'provenance' => 'measured',
             ],
             'agent_audit_verify' => $this->auditLogger->verify(),
+            'agent_doctor' => $this->runAgentDoctor($args),
+            'agent_doctor_fix' => $this->runAgentDoctorFix($args),
             default => ['ok' => false, 'error' => "unsupported agent op: {$op}"],
         };
+    }
+
+    private function resolveDoctorRunner(): ?DoctorRunner
+    {
+        if ($this->doctorRunnerProvider !== null) {
+            $provided = ($this->doctorRunnerProvider)();
+
+            return $provided instanceof DoctorRunner ? $provided : null;
+        }
+
+        return $this->doctorRunner;
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    private function runAgentDoctor(array $args): array
+    {
+        $runner = $this->resolveDoctorRunner();
+        if ($runner === null) {
+            return [
+                'ok' => false,
+                'error' => 'DoctorRunner is not configured on this node.',
+                'provenance' => 'untested',
+            ];
+        }
+        $onlyIds = null;
+        if (array_key_exists('only', $args) && $args['only'] !== null) {
+            if (!is_array($args['only']) || !array_is_list($args['only'])) {
+                throw new InvalidArgumentException('only must be a list of check ID strings.');
+            }
+            $onlyIds = [];
+            foreach ($args['only'] as $item) {
+                if (!is_string($item) || trim($item) === '') {
+                    throw new InvalidArgumentException('only must contain non-empty strings.');
+                }
+                $onlyIds[] = trim($item);
+            }
+            if (count($onlyIds) > 32) {
+                throw new InvalidArgumentException('only must contain at most 32 check IDs.');
+            }
+        }
+
+        return ['ok' => true, ...$runner->diagnose($onlyIds)->toArray()];
+    }
+
+    /**
+     * Always enforces allowElevated: false regardless of caller arguments.
+     *
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    private function runAgentDoctorFix(array $args): array
+    {
+        $runner = $this->resolveDoctorRunner();
+        if ($runner === null) {
+            return [
+                'ok' => false,
+                'error' => 'DoctorRunner is not configured on this node.',
+                'provenance' => 'untested',
+            ];
+        }
+        $checkIds = null;
+        if (array_key_exists('check_ids', $args) && $args['check_ids'] !== null) {
+            if (!is_array($args['check_ids']) || !array_is_list($args['check_ids'])) {
+                throw new InvalidArgumentException('check_ids must be a list of check ID strings.');
+            }
+            $checkIds = [];
+            foreach ($args['check_ids'] as $item) {
+                if (!is_string($item) || trim($item) === '') {
+                    throw new InvalidArgumentException('check_ids must contain non-empty strings.');
+                }
+                $checkIds[] = trim($item);
+            }
+            if (count($checkIds) > 32) {
+                throw new InvalidArgumentException('check_ids must contain at most 32 check IDs.');
+            }
+        }
+        $dryRun = array_key_exists('dry_run', $args) ? (bool) $args['dry_run'] : false;
+
+        return ['ok' => true, ...$runner->fix($checkIds, $dryRun, allowElevated: false)->toArray()];
     }
 
     /**

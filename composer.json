@@ -76,6 +76,16 @@
                          },
                          {
                              "type":  "path",
+                             "url":  "components/rigmesh-doctor",
+                             "options":  {
+                                             "symlink":  false,
+                                             "versions":  {
+                                                              "valgorithms/rigmesh-doctor":  "dev-master"
+                                                          }
+                                         }
+                         },
+                         {
+                             "type":  "path",
                              "url":  "components/rigmesh-bench",
                              "options":  {
                                              "symlink":  false,
@@ -269,6 +279,7 @@
                     "valgorithms/rigmesh-capture":  "@dev",
                     "valgorithms/rigmesh-client-php":  "@dev",
                     "valgorithms/rigmesh-discord":  "@dev",
+                    "valgorithms/rigmesh-doctor":  "dev-master",
                     "valgorithms/rigmesh-env":  "@dev",
                     "valgorithms/rigmesh-hardware":  "@dev",
                     "valgorithms/rigmesh-jobs":  "@dev",

@@ -396,10 +396,10 @@ final class AgentControlAndMcpTest extends TestCase
         $baseList = json_decode((string) $baseline->handleLine('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'), true);
         self::assertCount(8, $baseList['result']['tools']);
 
-        // Agent-enabled MCP server exposes 8 + 28 = 36 tools.
+        // Agent-enabled MCP server exposes 8 + 30 = 38 tools.
         $mcp = RigmeshMcpServer::fromNode($node, null, $ctrlState, null, null, null, $meshClient);
         $agentList = json_decode((string) $mcp->handleLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}'), true);
-        self::assertCount(36, $agentList['result']['tools']);
+        self::assertCount(38, $agentList['result']['tools']);
 
         try {
             // Probe mesh over encrypted RM01 TCP.
@@ -436,6 +436,133 @@ final class AgentControlAndMcpTest extends TestCase
             self::assertTrue($hostAudit->verify()['verified']);
         } finally {
             $server->close();
+        }
+    }
+
+    public function testDoctorPolicyHandlerAndMcpValidation(): void
+    {
+        self::assertSame(AgentPolicy::TIER_OBSERVE, AgentPolicy::requiredTierForOp('agent_doctor'));
+        self::assertSame(CapabilityScope::Observe, AgentPolicy::requiredScopeForOp('agent_doctor'));
+        self::assertSame(AgentPolicy::TIER_OPERATOR, AgentPolicy::requiredTierForOp('agent_doctor_fix'));
+        self::assertSame(CapabilityScope::Control, AgentPolicy::requiredScopeForOp('agent_doctor_fix'));
+
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-doc-mcp-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0700, true);
+        try {
+            $state = new PersistentNodeState($tmpDir);
+            $identity = $state->loadOrCreateIdentity();
+            $trust = $state->loadTrustStore();
+            $peerIdObj = DeviceIdentity::generate();
+            $trust->trust($peerIdObj->publicKey, 'peer-op', [CapabilityScope::Observe, CapabilityScope::Control]);
+            $state->saveTrustStore($trust);
+            $state->saveDesktopPrefs(['ai_autonomy_tier' => AgentPolicy::TIER_OPERATOR]);
+
+            $audit = new AgentAuditLogger($tmpDir);
+            $policy = SharePolicy::localOnly();
+            $runtime = new DesktopAgentRuntime(
+                stateDir: $tmpDir,
+                osEnv: OsEnvironment::LinuxNative,
+                peerId: $identity->peerId,
+                label: 'host',
+                policy: $policy,
+                injector: new VirtualInputInjector(),
+            );
+
+            // Null doctorRunner fails gracefully with provenance untested.
+            $nullHandler = new AgentRpcHandler($runtime, $audit, $state, $trust);
+            $nullResp = $nullHandler->handleFrame(new Frame(['op' => 'agent_doctor']), $peerIdObj->peerId);
+            self::assertFalse($nullResp->header['ok']);
+            self::assertSame('untested', $nullResp->header['provenance']);
+
+            // Spy check records allowElevated passed to fix().
+            $capturedElevated = null;
+            $spyCheck = new class ($capturedElevated) implements \Valgorithms\Rigmesh\Doctor\DiagnosticCheckInterface {
+                public function __construct(public ?bool &$captured) {}
+                public function id(): string { return 'spy_elevated'; }
+                public function title(): string { return 'Spy Elevated'; }
+                public function fixRiskTier(): \Valgorithms\Rigmesh\Doctor\Enum\FixRiskTier { return \Valgorithms\Rigmesh\Doctor\Enum\FixRiskTier::Safe; }
+                public function diagnose(): \Valgorithms\Rigmesh\Doctor\Dto\CheckResult {
+                    return new \Valgorithms\Rigmesh\Doctor\Dto\CheckResult(
+                        id: 'spy_elevated',
+                        title: 'Spy Elevated',
+                        severity: \Valgorithms\Rigmesh\Doctor\Enum\CheckSeverity::Warn,
+                        summary: 'needs safe check',
+                        fixRiskTier: \Valgorithms\Rigmesh\Doctor\Enum\FixRiskTier::Safe,
+                        fixAvailable: true,
+                    );
+                }
+                public function fix(bool $dryRun = false, bool $allowElevated = false): \Valgorithms\Rigmesh\Doctor\Dto\FixResult {
+                    $this->captured = $allowElevated;
+                    return new \Valgorithms\Rigmesh\Doctor\Dto\FixResult(
+                        checkId: 'spy_elevated',
+                        attempted: true,
+                        applied: !$dryRun,
+                        dryRun: $dryRun,
+                        riskTier: \Valgorithms\Rigmesh\Doctor\Enum\FixRiskTier::Safe,
+                        message: 'spy fix ran',
+                    );
+                }
+            };
+            $runner = new \Valgorithms\Rigmesh\Doctor\DoctorRunner([$spyCheck], OsEnvironment::LinuxNative);
+            $handler = new AgentRpcHandler($runtime, $audit, $state, $trust, null, $runner);
+
+            // Observe tier allows agent_doctor but denies agent_doctor_fix.
+            $state->saveDesktopPrefs(['ai_autonomy_tier' => AgentPolicy::TIER_OBSERVE]);
+            $diagResp = $handler->handleFrame(new Frame(['op' => 'agent_doctor', 'args' => []]), $peerIdObj->peerId);
+            self::assertTrue($diagResp->header['ok']);
+            self::assertSame('rigmesh.doctor.report.v1', $diagResp->header['schema']);
+            $deniedFix = $handler->handleFrame(new Frame(['op' => 'agent_doctor_fix', 'args' => []]), $peerIdObj->peerId);
+            self::assertFalse($deniedFix->header['ok']);
+
+            // Operator tier allows agent_doctor_fix, but allow_elevated is ALWAYS forced false.
+            $state->saveDesktopPrefs(['ai_autonomy_tier' => AgentPolicy::TIER_OPERATOR]);
+            $fixResp = $handler->handleFrame(new Frame(['op' => 'agent_doctor_fix', 'args' => ['allow_elevated' => true, 'dry_run' => false]]), $peerIdObj->peerId);
+            self::assertTrue($fixResp->header['ok']);
+            self::assertFalse($capturedElevated);
+            self::assertFalse($fixResp->header['allow_elevated']);
+            self::assertTrue($audit->verify()['verified']);
+
+            // MCP server rejects allow_elevated and bad argument types with -32602.
+            $meshClient = new MeshAgentClient($identity, $trust, $state, $handler);
+            $envDoc = new EnvDoctor([
+                new PhpToolchainProvider(
+                    policy: new PhpVersionPolicy('8.6.1'),
+                    versionOverride: '8.6.1',
+                    loadedExtensionsOverride: ['curl', 'mbstring', 'openssl', 'sockets', 'sodium', 'zip'],
+                ),
+            ], OsEnvironment::LinuxNative, Provenance::Simulated);
+            $node = new Node(
+                doctor: $envDoc,
+                hardware: new HardwareRegistry([new PhpCpuBackend(OsEnvironment::LinuxNative, Provenance::Simulated)]),
+                osEnv: OsEnvironment::LinuxNative,
+                provenance: Provenance::Simulated,
+                trustStore: $trust,
+                doctorRunner: $runner,
+            );
+            $mcp = RigmeshMcpServer::fromNode($node, null, $state, null, null, null, $meshClient);
+
+            foreach ([
+                ['name' => 'rigmesh_doctor_fix', 'arguments' => ['allow_elevated' => true]],
+                ['name' => 'rigmesh_doctor', 'arguments' => ['only' => 'spy_elevated']],
+                ['name' => 'rigmesh_doctor_fix', 'arguments' => ['check_ids' => [123]]],
+                ['name' => 'rigmesh_doctor_fix', 'arguments' => ['dry_run' => 'yes']],
+            ] as $badIdx => $badParams) {
+                $raw = $mcp->handleLine((string) json_encode([
+                    'jsonrpc' => '2.0',
+                    'id' => 100 + $badIdx,
+                    'method' => 'tools/call',
+                    'params' => $badParams,
+                ], JSON_UNESCAPED_SLASHES));
+                $decoded = json_decode((string) $raw, true);
+                self::assertSame(-32602, $decoded['error']['code'] ?? null, "Expected -32602 for case {$badIdx}: {$raw}");
+            }
+
+            $okMcpFix = $this->callMcpTool($mcp, 'rigmesh_doctor_fix', ['check_ids' => ['spy_elevated'], 'dry_run' => true]);
+            self::assertTrue($okMcpFix['structuredContent']['ok']);
+            self::assertTrue($okMcpFix['structuredContent']['dry_run']);
+            self::assertFalse($okMcpFix['structuredContent']['allow_elevated']);
+        } finally {
+            $this->removeDir($tmpDir);
         }
     }
 
