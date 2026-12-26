@@ -50,6 +50,7 @@ final class DesktopAppBridge
     private ?TimerInterface $stateTimer = null;
     private bool $lastPairingOpen = false;
     private int $lastActiveIncomingStreams = 0;
+    private bool $doctorBusy = false;
 
     /**
      * @param array<string, callable> $callbacks
@@ -925,6 +926,100 @@ final class DesktopAppBridge
             return;
         }
 
+        if ($type === 'doctor_run') {
+            $onlyIds = null;
+            if (array_key_exists('only', $msg) && $msg['only'] !== null) {
+                $onlyIds = self::normalizeDoctorIdList($msg['only']);
+                if ($onlyIds === false) {
+                    $this->sendWsJsonToId($connId, [
+                        'type' => 'doctor_result',
+                        'ok' => false,
+                        'error' => 'Invalid only check ID list.',
+                    ]);
+
+                    return;
+                }
+            }
+            if ($this->doctorBusy) {
+                $this->sendWsJsonToId($connId, [
+                    'type' => 'doctor_result',
+                    'ok' => false,
+                    'error' => 'Diagnostics already running.',
+                ]);
+
+                return;
+            }
+            $this->doctorBusy = true;
+            $this->pushLog('info', 'Running Rigmesh system diagnostics...');
+            $this->loop->addTimer(0.01, function () use ($connId, $onlyIds): void {
+                try {
+                    $res = $this->invokeSync('doctor_run', [$onlyIds], ['ok' => false, 'error' => 'Diagnostics unavailable.']);
+                    if (($res['ok'] ?? false) === true) {
+                        $healthy = ($res['healthy'] ?? false) === true;
+                        $failCount = (int) ($res['summary']['fail'] ?? 0);
+                        $warnCount = (int) ($res['summary']['warn'] ?? 0);
+                        $this->pushLog($healthy ? 'info' : 'warn', "Diagnostics finished (fail={$failCount}, warn={$warnCount}).");
+                    } else {
+                        $this->pushLog('error', 'Diagnostics failed: ' . (string) ($res['error'] ?? 'error'));
+                    }
+                    $this->sendWsJsonToId($connId, [...$res, 'type' => 'doctor_result']);
+                    $this->broadcastDesktopStatus();
+                } finally {
+                    $this->doctorBusy = false;
+                }
+            });
+
+            return;
+        }
+
+        if ($type === 'doctor_fix') {
+            $checkIds = null;
+            if (array_key_exists('check_ids', $msg) && $msg['check_ids'] !== null) {
+                $checkIds = self::normalizeDoctorIdList($msg['check_ids']);
+                if ($checkIds === false) {
+                    $this->sendWsJsonToId($connId, [
+                        'type' => 'doctor_fix_result',
+                        'ok' => false,
+                        'error' => 'Invalid check_ids list.',
+                    ]);
+
+                    return;
+                }
+            }
+            $dryRun = (bool) ($msg['dry_run'] ?? false);
+            if ($this->doctorBusy) {
+                $this->sendWsJsonToId($connId, [
+                    'type' => 'doctor_fix_result',
+                    'ok' => false,
+                    'error' => 'Diagnostics already running.',
+                ]);
+
+                return;
+            }
+            $this->doctorBusy = true;
+            $this->pushLog('info', $dryRun ? 'Running safe diagnostics fix dry-run...' : 'Applying safe diagnostics fixes...');
+            $this->loop->addTimer(0.01, function () use ($connId, $checkIds, $dryRun): void {
+                try {
+                    // Always hardcode allowElevated = false on the Desktop WS bridge.
+                    $res = $this->invokeSync('doctor_fix', [$checkIds, $dryRun, false], ['ok' => false, 'error' => 'Diagnostics fix unavailable.']);
+                    if (($res['ok'] ?? false) === true) {
+                        $applied = (int) ($res['summary']['applied'] ?? 0);
+                        $verified = (int) ($res['summary']['verified_fixed'] ?? 0);
+                        $skipped = (int) ($res['summary']['skipped'] ?? 0);
+                        $this->pushLog('info', ($dryRun ? 'Dry-run complete' : 'Safe fixes complete') . " (applied={$applied}, verified={$verified}, skipped={$skipped}).");
+                    } else {
+                        $this->pushLog('error', 'Diagnostics fix failed: ' . (string) ($res['error'] ?? 'error'));
+                    }
+                    $this->sendWsJsonToId($connId, [...$res, 'type' => 'doctor_fix_result']);
+                    $this->broadcastDesktopStatus();
+                } finally {
+                    $this->doctorBusy = false;
+                }
+            });
+
+            return;
+        }
+
         if ($type === 'apply_local_update') {
             $this->pushLog('info', 'Applying Rigmesh update and restarting...');
             $this->broadcastNotice('restarting_for_update', ['message' => 'Applying Rigmesh update and restarting...']);
@@ -1030,6 +1125,29 @@ final class DesktopAppBridge
             $this->broadcastNotice('shutting_down', ['message' => 'Shutting down Rigmesh Desktop...']);
             $this->invokeSync('shutdown_app', [], []);
         }
+    }
+
+    /**
+     * @return list<string>|false
+     */
+    private static function normalizeDoctorIdList(mixed $raw): array|false
+    {
+        if (!is_array($raw) || !array_is_list($raw) || count($raw) > 32) {
+            return false;
+        }
+        $out = [];
+        foreach ($raw as $item) {
+            if (!is_string($item)) {
+                return false;
+            }
+            $clean = trim($item);
+            if ($clean === '' || strlen($clean) > 64 || !preg_match('/^[a-z0-9_.-]+$/i', $clean)) {
+                return false;
+            }
+            $out[] = $clean;
+        }
+
+        return $out;
     }
 
     /**

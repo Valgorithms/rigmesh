@@ -630,6 +630,33 @@ final class RigmeshMcpServer
                 'additionalProperties' => false,
             ],
         ],
+        'rigmesh_doctor' => [
+            'description' => 'Run read-only Rigmesh system diagnostics (9 checks) and return a sanitized report.',
+            'allowed_args' => ['target', 'only'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'only' => ['type' => 'array', 'items' => ['type' => 'string'], 'maxItems' => 32],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
+        'rigmesh_doctor_fix' => [
+            'description' => 'Apply safe-tier Rigmesh diagnostics fixes only (never runs elevated or manual fixes).',
+            'allowed_args' => ['target', 'check_ids', 'dry_run'],
+            'required_args' => [],
+            'schema' => [
+                'type' => 'object',
+                'properties' => [
+                    'target' => ['type' => 'string'],
+                    'check_ids' => ['type' => 'array', 'items' => ['type' => 'string'], 'maxItems' => 32],
+                    'dry_run' => ['type' => 'boolean'],
+                ],
+                'additionalProperties' => false,
+            ],
+        ],
     ];
 
     /** @var array<string, array{description: string, allowed_args: list<string>, required_args: list<string>, schema: array<string, mixed>}> */
@@ -934,6 +961,21 @@ final class RigmeshMcpServer
 
                 return $tail;
             },
+            'rigmesh_doctor' => static fn (array $args): array => $forward($client, 'agent_doctor', $args),
+            'rigmesh_doctor_fix' => static function (array $args) use ($forward, $client): array {
+                $clean = [];
+                if (array_key_exists('target', $args)) {
+                    $clean['target'] = $args['target'];
+                }
+                if (array_key_exists('check_ids', $args)) {
+                    $clean['check_ids'] = $args['check_ids'];
+                }
+                if (array_key_exists('dry_run', $args)) {
+                    $clean['dry_run'] = (bool) $args['dry_run'];
+                }
+
+                return $forward($client, 'agent_doctor_fix', $clean);
+            },
         ];
     }
 
@@ -1209,6 +1251,8 @@ final class RigmeshMcpServer
             'rigmesh_job_status' => self::validateJobStatusArgs($args),
             'rigmesh_job_cancel' => self::validateJobCancelArgs($args),
             'rigmesh_audit_verify' => self::validateAuditVerifyArgs($args),
+            'rigmesh_doctor' => self::validateDoctorArgs($args),
+            'rigmesh_doctor_fix' => self::validateDoctorFixArgs($args),
             'avatar_move' => self::validateAvatarMoveArgs($args),
             'avatar_preset' => self::validateAvatarPresetArgs($args),
             default => null,
@@ -1334,6 +1378,59 @@ final class RigmeshMcpServer
     {
         if (array_key_exists('entries', $args) && (!is_array($args['entries']) || !array_is_list($args['entries']))) {
             return 'entries must be an array of objects.';
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     */
+    private static function validateDoctorArgs(array $args): ?string
+    {
+        if (array_key_exists('target', $args) && (!is_string($args['target']) || trim($args['target']) === '')) {
+            return 'target must be a non-empty string.';
+        }
+        if (array_key_exists('only', $args)) {
+            if (!is_array($args['only']) || !array_is_list($args['only'])) {
+                return 'only must be a list of check ID strings.';
+            }
+            if (count($args['only']) > 32) {
+                return 'only must contain at most 32 check IDs.';
+            }
+            foreach ($args['only'] as $item) {
+                if (!is_string($item) || trim($item) === '') {
+                    return 'only must contain only non-empty strings.';
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     */
+    private static function validateDoctorFixArgs(array $args): ?string
+    {
+        if (array_key_exists('target', $args) && (!is_string($args['target']) || trim($args['target']) === '')) {
+            return 'target must be a non-empty string.';
+        }
+        if (array_key_exists('check_ids', $args)) {
+            if (!is_array($args['check_ids']) || !array_is_list($args['check_ids'])) {
+                return 'check_ids must be a list of check ID strings.';
+            }
+            if (count($args['check_ids']) > 32) {
+                return 'check_ids must contain at most 32 check IDs.';
+            }
+            foreach ($args['check_ids'] as $item) {
+                if (!is_string($item) || trim($item) === '') {
+                    return 'check_ids must contain only non-empty strings.';
+                }
+            }
+        }
+        if (array_key_exists('dry_run', $args) && !is_bool($args['dry_run'])) {
+            return 'dry_run must be a boolean.';
         }
 
         return null;

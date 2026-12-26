@@ -44,6 +44,7 @@ use Valgorithms\Rigmesh\Discord\AuthorizationGate;
 use Valgorithms\Rigmesh\Discord\CommandRouter;
 use Valgorithms\Rigmesh\Discord\DiscordLogSink;
 use Valgorithms\Rigmesh\Discord\MessagePublisherInterface;
+use Valgorithms\Rigmesh\Doctor\DoctorRunner;
 use Valgorithms\Rigmesh\Env\EnvDoctor;
 use Valgorithms\Rigmesh\Env\HostOsDetector;
 use Valgorithms\Rigmesh\Env\Updater\AutoUpdater;
@@ -282,6 +283,7 @@ final class Node
         ?AudioServer $audioServer = null,
         ?JobDispatcher $jobDispatcher = null,
         ?ProximityVoiceRouter $voiceRouter = null,
+        private readonly ?DoctorRunner $doctorRunner = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -1598,11 +1600,29 @@ final class Node
     }
 
     /**
+     * @param list<string>|null $onlyIds
      * @return array<string, mixed>
      */
-    public function doctorReport(): array
+    public function doctorReport(?array $onlyIds = null): array
     {
+        if ($this->doctorRunner !== null) {
+            return $this->doctorRunner->diagnose($onlyIds)->toArray();
+        }
+
         return $this->doctor->run();
+    }
+
+    /**
+     * @param list<string>|null $checkIds
+     * @return array<string, mixed>
+     */
+    public function doctorFix(?array $checkIds = null, bool $dryRun = false, bool $allowElevated = false): array
+    {
+        if ($this->doctorRunner === null) {
+            throw new RuntimeException('DoctorRunner is not configured on this node.');
+        }
+
+        return $this->doctorRunner->fix($checkIds, $dryRun, $allowElevated)->toArray();
     }
 
     public function vgpuPool(): ?VirtualGpuPool

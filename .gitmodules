@@ -102,3 +102,7 @@
 	path = components/rigmesh-stream-avatar
 	url = https://github.com/Valgorithms/rigmesh-stream-avatar.git
 	branch = master
+[submodule "components/rigmesh-doctor"]
+	path = components/rigmesh-doctor
+	url = https://github.com/Valgorithms/rigmesh-doctor.git
+	branch = master
