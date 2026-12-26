@@ -836,7 +836,7 @@ if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
             wanEnabled: true,
             allowGuestSharing: false,
         );
-        $localAudioTrust = new TrustStore();
+        $localAudioTrust = new \Valgorithms\Rigmesh\Security\TrustStore();
         $localAudioTrust->trust($identity->publicKey, 'local-owner', CapabilityScope::cases());
         $localAudioDriver = new VirtualAudioDriver($identity->peerId, $osEnv);
         $localAudioMixer = AudioMixerEngine::createDefaultStudio($identity->peerId);
