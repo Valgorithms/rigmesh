@@ -482,6 +482,125 @@ final class DesktopAppBridgeTest extends TestCase
         self::assertStringNotContainsString('PHP Warning', $stderr);
     }
 
+    public function testDesktopUiDiscoverResultHandlesPairedAndClosedWindows(): void
+    {
+        $uiPath = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'DesktopUi.html';
+        $html = file_get_contents($uiPath);
+        self::assertIsString($html);
+
+        $discPos = strpos($html, "case 'discover_result':");
+        self::assertIsInt($discPos);
+        $nextCasePos = strpos($html, "case 'prefs_saved':", $discPos);
+        self::assertIsInt($nextCasePos);
+        $discBlock = substr($html, $discPos, $nextCasePos - $discPos);
+
+        self::assertStringContainsString('PAIRED', $discBlock);
+        self::assertStringContainsString('PAIRING OPEN', $discBlock);
+        self::assertStringContainsString('data-disc-connect=', $discBlock);
+        self::assertStringContainsString('placeholder="Pairing closed"', $discBlock);
+        self::assertStringContainsString('disabled>Pair</button>', $discBlock);
+        self::assertStringContainsString('desktopState?.peers', $discBlock);
+
+        $clickPos = strpos($html, "$('discoveredList').addEventListener('click'");
+        self::assertIsInt($clickPos);
+        $clickBlock = substr($html, $clickPos, 700);
+        self::assertStringContainsString("button[data-disc-connect]", $clickBlock);
+        self::assertStringContainsString('connectToPeer(pid)', $clickBlock);
+        self::assertStringContainsString('btn.disabled', $clickBlock);
+    }
+
+    public function testPeerGrantScopeCliCommand(): void
+    {
+        $stateDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-cli-grant-' . bin2hex(random_bytes(4));
+        mkdir($stateDir, 0700, true);
+        $bin = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'rigmesh';
+
+        $runCli = static function (array $args) use ($bin, $stateDir): array {
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, $bin, '--state-dir', $stateDir, ...$args],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                dirname(__DIR__),
+                null,
+                ['bypass_shell' => true],
+            );
+            self::assertIsResource($proc);
+            fclose($pipes[0]);
+            $stdout = (string) stream_get_contents($pipes[1]);
+            $stderr = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exit = proc_close($proc);
+
+            return ['exit' => $exit, 'stdout' => $stdout, 'stderr' => $stderr];
+        };
+
+        try {
+            $state = new PersistentNodeState($stateDir);
+            $activePeer = DeviceIdentity::generate();
+            $revokedPeer = DeviceIdentity::generate();
+            $expiresAt = time() + 3600;
+
+            $trust = $state->loadTrustStore();
+            $trust->trust(
+                $activePeer->publicKey,
+                'Desk-Host',
+                [CapabilityScope::Observe, CapabilityScope::StreamView],
+                \Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier::TrustedFriend,
+                $expiresAt,
+                ['editor.exe'],
+            );
+            $trust->trust($revokedPeer->publicKey, 'Revoked-Host', [CapabilityScope::Observe]);
+            $trust->revoke($revokedPeer->peerId);
+            $state->saveTrustStore($trust);
+
+            // Grant input_keyboard via case-insensitive label match.
+            $grant = $runCli(['peer-grant-scope', 'desk-host', 'input_keyboard']);
+            self::assertSame(0, $grant['exit'], $grant['stderr']);
+            $grantJson = json_decode($grant['stdout'], true);
+            self::assertIsArray($grantJson);
+            self::assertTrue($grantJson['ok']);
+            self::assertSame($activePeer->peerId, $grantJson['peer_id']);
+            self::assertSame('Desk-Host', $grantJson['label']);
+            self::assertSame(['input_keyboard'], $grantJson['added_scopes']);
+            self::assertSame(['observe', 'stream_view', 'input_keyboard'], $grantJson['scopes']);
+
+            // Verify trust tier, expiry, and allowed applications are preserved on disk.
+            $reloaded = $state->loadTrustStore()->get($activePeer->peerId);
+            self::assertNotNull($reloaded);
+            self::assertSame(\Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier::TrustedFriend, $reloaded->trustTier);
+            self::assertSame($expiresAt, $reloaded->expiresAtUnix);
+            self::assertSame(['editor.exe'], $reloaded->allowedApplications);
+            self::assertTrue($reloaded->hasScope(CapabilityScope::InputKeyboard));
+
+            // Idempotent re-run reports no newly added scopes.
+            $idem = $runCli(['peer-grant-scope', $activePeer->peerId, 'input_keyboard,observe']);
+            self::assertSame(0, $idem['exit'], $idem['stderr']);
+            $idemJson = json_decode($idem['stdout'], true);
+            self::assertIsArray($idemJson);
+            self::assertTrue($idemJson['ok']);
+            self::assertSame([], $idemJson['added_scopes']);
+            self::assertSame(['observe', 'stream_view', 'input_keyboard'], $idemJson['scopes']);
+
+            // Invalid scope is rejected with non-zero exit and JSON error.
+            $badScope = $runCli(['peer-grant-scope', $activePeer->peerId, 'not_a_real_scope']);
+            self::assertNotSame(0, $badScope['exit']);
+            $badScopeJson = json_decode($badScope['stderr'], true);
+            self::assertIsArray($badScopeJson);
+            self::assertFalse($badScopeJson['ok']);
+
+            // Revoked peer is rejected with non-zero exit and JSON error.
+            $revokedRes = $runCli(['peer-grant-scope', $revokedPeer->peerId, 'input_keyboard']);
+            self::assertNotSame(0, $revokedRes['exit']);
+            $revokedJson = json_decode($revokedRes['stderr'], true);
+            self::assertIsArray($revokedJson);
+            self::assertFalse($revokedJson['ok']);
+        } finally {
+            $this->removeDir($stateDir);
+        }
+    }
+
     private static function encodeMaskedWsClientFrame(string $payload, int $opcode = 0x1): string
     {
         $mask = "\x12\x34\x56\x78";

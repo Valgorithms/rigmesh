@@ -729,5 +729,69 @@ final class LiveVideoStreamerTest extends TestCase
         $rpcHeader = substr($desktopSrc, $rpcPos, 500);
         self::assertStringContainsString('$workers,', $rpcHeader);
         self::assertStringContainsString('Frame|\React\Promise\PromiseInterface', $rpcHeader);
+
+        // verify_encoders must preserve native-host capture source selection and refresh caches.
+        $verifyPos = strpos($desktopSrc, "'verify_encoders' => static function");
+        self::assertIsInt($verifyPos);
+        $nextHandlerPos = strpos($desktopSrc, "'check_updates' =>", $verifyPos);
+        self::assertIsInt($nextHandlerPos);
+        $verifyBlock = substr($desktopSrc, $verifyPos, $nextHandlerPos - $verifyPos);
+        self::assertStringContainsString('$streamHostBin,', $verifyBlock);
+        self::assertStringContainsString('&$ffmpegFilters,', $verifyBlock);
+        self::assertStringContainsString('LiveVideoStreamer::resetNativeHostCache();', $verifyBlock);
+        self::assertStringContainsString('LiveVideoStreamer::resetZeroCopyCache();', $verifyBlock);
+        self::assertStringContainsString(
+            'LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters, $streamHostBin)',
+            $verifyBlock,
+        );
+        self::assertStringContainsString("'capture_source' => \$captureSource", $verifyBlock);
+        self::assertStringContainsString("'stream_encoder' => \$streamEncoderName", $verifyBlock);
+        $selectPos = strpos($verifyBlock, 'selectBestH264Encoder(');
+        $resolvePos = strpos($verifyBlock, 'resolveDefaultCaptureSource(');
+        self::assertIsInt($selectPos);
+        self::assertIsInt($resolvePos);
+        self::assertLessThan($resolvePos, $selectPos);
+    }
+
+    public function testResolveDefaultCaptureSourceReturnsNativeHostOnWindowsAfterReset(): void
+    {
+        $fakeBin = tempnam(sys_get_temp_dir(), 'rigmesh-stream-host-');
+        self::assertIsString($fakeBin);
+        try {
+            LiveVideoStreamer::resetNativeHostCache();
+            self::assertSame(
+                LiveVideoStreamer::CAPTURE_NATIVE_HOST,
+                LiveVideoStreamer::resolveDefaultCaptureSource(
+                    OsEnvironment::Windows,
+                    true,
+                    'h264_nvenc',
+                    ['ddagrab', 'hwmap', 'scale_cuda'],
+                    $fakeBin,
+                ),
+            );
+            self::assertSame(
+                LiveVideoStreamer::CAPTURE_NATIVE_HOST,
+                LiveVideoStreamer::resolveDefaultCaptureSource(
+                    OsEnvironment::Windows,
+                    false,
+                    'libx264',
+                    [],
+                    $fakeBin,
+                ),
+            );
+            self::assertSame(
+                'ddagrab',
+                LiveVideoStreamer::resolveDefaultCaptureSource(
+                    OsEnvironment::Windows,
+                    true,
+                    'libx264',
+                    ['ddagrab'],
+                    $fakeBin . '.missing',
+                ),
+            );
+        } finally {
+            @unlink($fakeBin);
+            LiveVideoStreamer::resetNativeHostCache();
+        }
     }
 }

@@ -1061,6 +1061,124 @@ if ($cmd === 'peers') {
     exit(0);
 }
 
+if ($cmd === 'peer-grant-scope') {
+    $opts = parseCliArgs($cmdArgs);
+    if (in_array('--help', $cmdArgs, true) || in_array('-h', $cmdArgs, true) || isset($opts['flags']['help'])) {
+        fwrite(STDOUT, "Usage: php bin/rigmesh [--state-dir <dir>] peer-grant-scope <peer_id_or_label> <scope[,scope...]>\n");
+        fwrite(STDOUT, 'Scopes: ' . implode(', ', array_map(static fn (CapabilityScope $s): string => $s->value, CapabilityScope::cases())) . "\n");
+        exit(0);
+    }
+    $targetQuery = trim((string) ($opts['positionals'][0] ?? ''));
+    $rawScopes = trim((string) ($opts['positionals'][1] ?? ''));
+    if ($targetQuery === '' || $rawScopes === '') {
+        fwrite(STDERR, json_encode([
+            'ok' => false,
+            'error' => 'Usage: php bin/rigmesh [--state-dir <dir>] peer-grant-scope <peer_id_or_label> <scope[,scope...]>',
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+        exit(1);
+    }
+
+    $requestedScopes = [];
+    foreach (explode(',', $rawScopes) as $segment) {
+        $scopeName = trim($segment);
+        if ($scopeName === '') {
+            fwrite(STDERR, json_encode([
+                'ok' => false,
+                'error' => 'Scope list contains an empty scope name.',
+            ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            exit(1);
+        }
+        $parsed = CapabilityScope::tryFrom($scopeName);
+        if ($parsed === null) {
+            fwrite(STDERR, json_encode([
+                'ok' => false,
+                'error' => "Invalid capability scope '{$scopeName}'.",
+            ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            exit(1);
+        }
+        $requestedScopes[] = $parsed;
+    }
+
+    $exactMatch = $trustStore->get($targetQuery);
+    if ($exactMatch !== null) {
+        $target = $exactMatch;
+    } else {
+        $needle = strtolower($targetQuery);
+        $matches = [];
+        foreach ($trustStore->all() as $peer) {
+            if (strtolower(trim($peer->label)) === $needle) {
+                $matches[] = $peer;
+            }
+        }
+        if ($matches === []) {
+            fwrite(STDERR, json_encode([
+                'ok' => false,
+                'error' => "Peer not found: {$targetQuery}",
+            ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            exit(1);
+        }
+        if (count($matches) > 1) {
+            fwrite(STDERR, json_encode([
+                'ok' => false,
+                'error' => "Ambiguous peer label '{$targetQuery}'; specify peer_id.",
+            ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            exit(1);
+        }
+        $target = $matches[0];
+    }
+
+    if ($target->revoked) {
+        fwrite(STDERR, json_encode([
+            'ok' => false,
+            'error' => "Peer '{$target->peerId}' is revoked and cannot be granted scopes.",
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+        exit(1);
+    }
+    if ($target->isExpired()) {
+        fwrite(STDERR, json_encode([
+            'ok' => false,
+            'error' => "Peer '{$target->peerId}' is expired and cannot be granted scopes.",
+        ], JSON_UNESCAPED_SLASHES) . PHP_EOL);
+        exit(1);
+    }
+
+    $mergedScopes = [];
+    $seenScopes = [];
+    foreach ($target->grantedScopes as $existing) {
+        if (!isset($seenScopes[$existing->value])) {
+            $mergedScopes[] = $existing;
+            $seenScopes[$existing->value] = true;
+        }
+    }
+    $addedScopes = [];
+    foreach ($requestedScopes as $scope) {
+        if (!isset($seenScopes[$scope->value])) {
+            $mergedScopes[] = $scope;
+            $seenScopes[$scope->value] = true;
+            $addedScopes[] = $scope->value;
+        }
+    }
+
+    $trustStore->trust(
+        $target->publicKey,
+        $target->label,
+        $mergedScopes,
+        $target->trustTier,
+        $target->expiresAtUnix,
+        $target->allowedApplications,
+    );
+    $state->saveTrustStore($trustStore);
+
+    echo json_encode([
+        'ok' => true,
+        'peer_id' => $target->peerId,
+        'label' => $target->label,
+        'added_scopes' => $addedScopes,
+        'scopes' => array_map(static fn (CapabilityScope $s): string => $s->value, $mergedScopes),
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    exit(0);
+}
+
 function bindDiscoverySocket(
     \React\EventLoop\LoopInterface $loop,
     LanPairingService $lanPairing,
@@ -3515,8 +3633,10 @@ if ($cmd === 'desktop') {
             $serveNode,
             $captureSourceArg,
             $requestedEncoder,
+            $streamHostBin,
             &$verifiedFeatures,
             &$ffmpegAvailable,
+            &$ffmpegFilters,
             &$captureSource,
             &$streamEncoderName,
             $rebuildLiveVideoStreamer,
@@ -3533,19 +3653,24 @@ if ($cmd === 'desktop') {
             $verifiedFeatures = $verified;
             $state->saveVerifiedFeatures($verifiedFeatures);
 
+            $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
             $ffmpegAvailable = NativeCaptureProbe::probeHost($osEnv)['ffmpeg_available'];
+            $ffmpegFilters = $ffmpegAvailable ? NativeCaptureProbe::probeFfmpegFilters() : [];
+            LiveVideoStreamer::resetNativeHostCache();
+            LiveVideoStreamer::resetZeroCopyCache();
             if ($captureSourceArg === 'auto' || $captureSourceArg === '') {
-                $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable);
+                $captureSource = LiveVideoStreamer::resolveDefaultCaptureSource($osEnv, $ffmpegAvailable, $streamEncoderName, $ffmpegFilters, $streamHostBin);
             } else {
                 $captureSource = $captureSourceArg;
             }
-            $streamEncoderName = LiveVideoStreamer::selectBestH264Encoder($verifiedFeatures, $requestedEncoder);
             $rebuildLiveVideoStreamer();
 
             return [
                 'ok' => true,
                 'verified_encoders' => $verified,
                 'benchmarks' => $benchmarks,
+                'capture_source' => $captureSource,
+                'stream_encoder' => $streamEncoderName,
             ];
         },
         'check_updates' => static function (bool $force) use ($updateWatcher, &$activeStreamSessions, $viewerBridge): array {
