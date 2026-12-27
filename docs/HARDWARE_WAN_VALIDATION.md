@@ -93,4 +93,4 @@ All entries below reflect sanitized results between a Windows host and an Androi
 
 ### Untested / Remaining Items
 
-- Explicit Android Battery Saver mode stress-test on `RigmeshHostStreamService` (`UDP :45120`) remains `untested` (on-device `HostPowerLocks` under lock screen on `RigmeshNodeService` and `Wake+WiFi+Screen lock` during active `RigmeshHostStreamService` screen sharing are `measured` above).
+- Explicit Android Battery Saver mode stress-testing of `HostPowerLocks` on both `RigmeshNodeService` (`TCP :45120`) and `RigmeshHostStreamService` (`UDP :45120`) remains `untested` (on-device `HostPowerLocks` under Android lock screen on `RigmeshNodeService` and `Wake+WiFi+Screen lock` during active `RigmeshHostStreamService` screen sharing are `measured` above).
