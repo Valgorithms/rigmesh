@@ -77,6 +77,7 @@ use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\Model\VideoCodec;
 use Valgorithms\Rigmesh\Stream\Packet\MediaPacketCodec;
+use Valgorithms\Rigmesh\Transport\BluetoothTransport;
 use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
@@ -252,6 +253,21 @@ function findTunBridgeBinary(string $root): ?string
         $root . '/components/rigmesh-network/native/tun_bridge/build/Release/rigmesh_tun_bridge.exe',
         $root . '/components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge.exe',
         $root . '/components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge',
+    ] as $candidate) {
+        if (is_file($candidate)) {
+            return $candidate;
+        }
+    }
+
+    return null;
+}
+
+function findBtBridgeBinary(string $root): ?string
+{
+    foreach ([
+        $root . '/components/rigmesh-network/native/bt_bridge/build/Release/rigmesh_bt_bridge.exe',
+        $root . '/components/rigmesh-network/native/bt_bridge/build/rigmesh_bt_bridge.exe',
+        $root . '/components/rigmesh-network/native/bt_bridge/build/rigmesh_bt_bridge',
     ] as $candidate) {
         if (is_file($candidate)) {
             return $candidate;
@@ -4417,6 +4433,9 @@ if ($cmd === 'serve-network') {
             'profile',
             'allow-proxy-ports',
             'tun-bridge',
+            'bt-bridge',
+            'bt-uuid',
+            'bt-channel',
             'max-streams',
             'max-bitrate-kbps',
             'status-interval',
@@ -4433,7 +4452,12 @@ if ($cmd === 'serve-network') {
         fwrite(STDOUT, "Options:\n");
         fwrite(STDOUT, "  --listen=<host:port|off>        Plaintext TCP listener (default: 0.0.0.0:45130)\n");
         fwrite(STDOUT, "  --tls-listen=<host:port|off>    Outer TLS 1.3 listener (default: 0.0.0.0:45131)\n");
-        fwrite(STDOUT, "  --profile=<name>                Traffic profile: auto|direct_lan|public_wifi|strict_firewall|cellular_metered (default: public_wifi)\n");
+        fwrite(STDOUT, "  --profile=<name>                Traffic profile: auto|direct_lan|bluetooth|public_wifi|strict_firewall|cellular_metered (default: public_wifi)\n");
+        fwrite(STDOUT, "  --bt-listen                     Enable native Bluetooth RFCOMM SPP listener (implies --bt-bridge=auto)\n");
+        fwrite(STDOUT, "  --bt-bridge=<path|auto>         Optional native rigmesh_bt_bridge binary ('auto' finds installed build) for RFCOMM SPP\n");
+        fwrite(STDOUT, "  --bt-uuid=<uuid>                Bluetooth RFCOMM SPP service UUID (default: " . BluetoothTransport::RIGMESH_SPP_UUID . ")\n");
+        fwrite(STDOUT, "  --bt-channel=<1..30>            Optional fixed Bluetooth RFCOMM channel (default: OS auto-assign + SDP)\n");
+        fwrite(STDOUT, "  --bt-pan                        Advertise Bluetooth PAN path capability in exit descriptor\n");
         fwrite(STDOUT, "  --with-echo / --no-echo         Enable/disable loopback echo route 'echo' (default: enabled)\n");
         fwrite(STDOUT, "  --allow-tunnel-port=<port>      Repeatable allowlisted loopback tunnel port (1..65535)\n");
         fwrite(STDOUT, "  --allow-lan=<cidr:port>         Repeatable allowlisted LAN peripheral target\n");
@@ -4462,6 +4486,35 @@ if ($cmd === 'serve-network') {
     $allowProxy = isset($opts['flags']['allow-proxy']);
     $allowVpn = isset($opts['flags']['allow-vpn']);
     $persistGrants = isset($opts['flags']['persist-grants']);
+    $btPanEnabled = isset($opts['flags']['bt-pan']) || $trafficProfile === TrafficProfile::Bluetooth;
+    $btListenFlag = isset($opts['flags']['bt-listen']);
+    $btBridgePath = isset($opts['values']['bt-bridge']) && trim($opts['values']['bt-bridge']) !== ''
+        ? trim($opts['values']['bt-bridge'])
+        : ($btListenFlag ? 'auto' : null);
+    $btUuid = isset($opts['values']['bt-uuid']) && trim($opts['values']['bt-uuid']) !== ''
+        ? strtolower(trim($opts['values']['bt-uuid']))
+        : BluetoothTransport::RIGMESH_SPP_UUID;
+    if (!BluetoothTransport::isValidUuid($btUuid)) {
+        fwrite(STDERR, 'Invalid --bt-uuid value (expected standard 8-4-4-4-12 UUID).' . PHP_EOL);
+        exit(1);
+    }
+    $btChannel = null;
+    if (isset($opts['values']['bt-channel']) && trim($opts['values']['bt-channel']) !== '') {
+        $rawBtChannel = trim($opts['values']['bt-channel']);
+        if (!ctype_digit($rawBtChannel) || !BluetoothTransport::isValidRfcommChannel((int) $rawBtChannel)) {
+            fwrite(STDERR, 'Invalid --bt-channel value (must be 1..30).' . PHP_EOL);
+            exit(1);
+        }
+        $btChannel = (int) $rawBtChannel;
+    }
+    if ($btBridgePath !== null && strtolower($btBridgePath) === 'auto') {
+        $resolvedBtBridge = findBtBridgeBinary($root);
+        if ($resolvedBtBridge === null) {
+            fwrite(STDERR, 'No native rigmesh_bt_bridge binary found for --bt-bridge=auto (run `php bin/rigmesh update-binaries` or build components/rigmesh-network/native/bt_bridge).' . PHP_EOL);
+            exit(1);
+        }
+        $btBridgePath = $resolvedBtBridge;
+    }
     $tunBridgePath = isset($opts['values']['tun-bridge']) && trim($opts['values']['tun-bridge']) !== ''
         ? trim($opts['values']['tun-bridge'])
         : null;
@@ -4708,7 +4761,11 @@ if ($cmd === 'serve-network') {
 
     $tcpPort = null;
     $tlsPort = null;
+    $btListening = false;
     try {
+        if ($btPanEnabled) {
+            $netServer->enableBluetoothPan(true);
+        }
         if (strtolower($tcpListen) !== 'off') {
             $tcpAddr = $netServer->listen($tcpListen);
             $parsedPort = parse_url($tcpAddr, PHP_URL_PORT);
@@ -4719,6 +4776,10 @@ if ($cmd === 'serve-network') {
             $parsedTlsPort = parse_url($tlsAddr, PHP_URL_PORT);
             $tlsPort = is_int($parsedTlsPort) ? $parsedTlsPort : null;
         }
+        if ($btBridgePath !== null) {
+            $netServer->listenBluetooth($btBridgePath, $btUuid, $btChannel);
+            $btListening = true;
+        }
     } catch (Throwable $e) {
         $tunAdapter?->close();
         $netServer->close();
@@ -4727,11 +4788,11 @@ if ($cmd === 'serve-network') {
         exit(1);
     }
 
-    if ($tcpPort === null && $tlsPort === null) {
+    if ($tcpPort === null && $tlsPort === null && !$btListening) {
         $tunAdapter?->close();
         $netServer->close();
         $echoServer?->close();
-        fwrite(STDERR, 'Both --listen and --tls-listen are disabled; nothing to serve.' . PHP_EOL);
+        fwrite(STDERR, 'All of --listen, --tls-listen, and --bt-listen are disabled; nothing to serve.' . PHP_EOL);
         exit(1);
     }
 
@@ -4740,6 +4801,9 @@ if ($cmd === 'serve-network') {
         'schema' => 'rigmesh.serve_network.v1',
         'tcp_port' => $tcpPort,
         'tls_port' => $tlsPort,
+        'listening_bluetooth' => $btListening,
+        'bluetooth_uuid' => $btListening ? $btUuid : null,
+        'bluetooth_pan_enabled' => $btPanEnabled,
         'profile' => $trafficProfile->value,
         'allow_proxy' => $allowProxy,
         'allow_proxy_ports' => $allowedProxyPorts,
