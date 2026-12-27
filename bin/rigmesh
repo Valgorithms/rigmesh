@@ -782,8 +782,26 @@ if ($cmd === 'build') {
     }
 }
 
+/**
+ * Resolve optional physical host failure-domain token (CLI flag > RIGMESH_HOST_DOMAIN > desktop_prefs.json).
+ *
+ * @param array<string, mixed> $prefs
+ */
+function resolveConfiguredHostDomain(?string $cliValue, array $prefs): ?string
+{
+    $raw = $cliValue;
+    if ($raw === null || trim($raw) === '') {
+        $envVal = getenv('RIGMESH_HOST_DOMAIN');
+        $raw = is_string($envVal) && trim($envVal) !== ''
+            ? $envVal
+            : (is_string($prefs['host_domain'] ?? null) ? $prefs['host_domain'] : null);
+    }
+
+    return \Valgorithms\Rigmesh\Protocol\HostDomain::normalize($raw);
+}
+
 if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
-    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file', 'http', 'token', 'agent-tier', ...domainRunnerValueOptions()]);
+    $opts = parseCliArgs($cmdArgs, ['jobs-file', 'audit-file', 'http', 'token', 'agent-tier', 'host-domain', ...domainRunnerValueOptions()]);
     $agentControlEnabled = ($cmd === 'agent-mcp')
         || isset($opts['flags']['agent-control'])
         || isset($opts['flags']['enable-agent-control']);
@@ -833,6 +851,7 @@ if ($cmd === 'mcp' || $cmd === 'agent-mcp') {
         metricsDiskPath: $stateDirOverride ?? $root,
         jobManager: $jobManager,
     );
+    $mcpNode->setHostDomain(resolveConfiguredHostDomain($opts['values']['host-domain'] ?? null, $state->loadDesktopPrefs()));
     try {
         configureOptionalDomainRunners($mcpNode, $opts);
     } catch (Throwable $e) {
@@ -1143,6 +1162,7 @@ $node = new Node(
     localFeatures: $verifiedFeatures,
     metricsDiskPath: $stateDirOverride ?? $root,
 );
+$node->setHostDomain(resolveConfiguredHostDomain(null, $state->loadDesktopPrefs()));
 
 if ($cmd === 'identity') {
     echo json_encode([
@@ -1606,6 +1626,7 @@ if ($cmd === 'serve') {
         'jobs-file',
         'jobs-config',
         'jobs-concurrency',
+        'host-domain',
         ...domainRunnerValueOptions(),
     ], ['worker']);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
@@ -1788,6 +1809,7 @@ if ($cmd === 'serve') {
         metricsDiskPath: ($ipcState !== null && $ipcState !== '') ? $ipcState : ($stateDirOverride ?? $root),
         audioServer: $audioServer,
     );
+    $serveNode->setHostDomain(resolveConfiguredHostDomain($opts['values']['host-domain'] ?? null, $serveDesktopPrefs));
 
     $loop = Loop::get();
     $jobManager = new JobManager($jobsFileOpt);
@@ -2739,6 +2761,7 @@ if ($cmd === 'desktop') {
         'preset',
         'auto-update-interval',
         'pair-ttl',
+        'host-domain',
     ]);
     $listen = $opts['values']['listen'] ?? '0.0.0.0:45120';
     $label = trim((string) ($opts['values']['label'] ?? ($osEnv->value . '-node')));
@@ -2931,6 +2954,7 @@ if ($cmd === 'desktop') {
         localFeatures: $verifiedFeatures,
         audioServer: $audioServer,
     );
+    $serveNode->setHostDomain(resolveConfiguredHostDomain($opts['values']['host-domain'] ?? null, $desktopPrefs));
 
     $loop = Loop::get();
     /** @var LanPairingService|null $lanPairing */

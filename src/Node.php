@@ -95,6 +95,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 use Valgorithms\Rigmesh\Protocol\Enum\VerdictKind;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Ram\Bridge\IscsiBlockServer;
 use Valgorithms\Rigmesh\Ram\Bridge\NbdBlockServer;
@@ -177,6 +178,7 @@ final class Node
     private readonly CapabilityMatcher $capabilityMatcher;
     /** @var list<string> */
     private array $localFeatures = [];
+    private ?string $hostDomain = null;
 
     private bool $stopped = false;
     private ?TcpTransportServer $networkServer = null;
@@ -1559,6 +1561,7 @@ final class Node
             'audio_attached' => $this->audioServer !== null,
             'audio_listening' => $this->audioServer !== null && $this->audioServer->isListening(),
             'audio_master_muted' => $this->audioServer !== null && $this->audioServer->mixer->isMasterMuted(),
+            'host_domain' => $this->hostDomain,
             'host_metrics' => $this->hostMetrics(),
         ]);
     }
@@ -2471,6 +2474,7 @@ final class Node
             isLocal: true,
             estimatedRttMs: 0.0,
             provenance: $this->provenance,
+            hostDomain: $this->hostDomain,
         );
     }
 
@@ -2906,6 +2910,16 @@ final class Node
         }
     }
 
+    public function setHostDomain(?string $hostDomain): void
+    {
+        $this->hostDomain = HostDomain::normalize($hostDomain);
+    }
+
+    public function hostDomain(): ?string
+    {
+        return $this->hostDomain;
+    }
+
     /**
      * Build a sanitized NodeCapabilityProfile representing this node's hardware and advertised features.
      *
@@ -2924,6 +2938,7 @@ final class Node
             isLocal: true,
             estimatedRttMs: 0.0,
             provenance: $this->provenance,
+            hostDomain: $this->hostDomain,
         ));
     }
 

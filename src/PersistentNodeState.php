@@ -9,6 +9,7 @@ use JsonException;
 use RuntimeException;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\TrustedPeer;
@@ -497,7 +498,8 @@ final class PersistentNodeState
      *   ai_autonomy_tier: string,
      *   agent_allow_clipboard: bool,
      *   agent_file_root: string,
-     *   agent_exec_allowlist: list<string>
+     *   agent_exec_allowlist: list<string>,
+     *   host_domain: string
      * }
      */
     public function loadDesktopPrefs(): array
@@ -521,6 +523,7 @@ final class PersistentNodeState
             'agent_allow_clipboard' => false,
             'agent_file_root' => '',
             'agent_exec_allowlist' => AgentPolicy::DEFAULT_EXEC_ALLOWLIST,
+            'host_domain' => '',
         ];
         $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
         if (!is_file($path)) {
@@ -551,6 +554,7 @@ final class PersistentNodeState
             'agent_exec_allowlist' => is_array($data['agent_exec_allowlist'] ?? null)
                 ? AgentPolicy::normalizeExecAllowlist($data['agent_exec_allowlist'])
                 : $defaults['agent_exec_allowlist'],
+            'host_domain' => self::normalizeHostDomainPref($data['host_domain'] ?? $defaults['host_domain']),
         ];
     }
 
@@ -614,8 +618,23 @@ final class PersistentNodeState
             'agent_exec_allowlist' => array_key_exists('agent_exec_allowlist', $prefs) && is_array($prefs['agent_exec_allowlist'])
                 ? AgentPolicy::normalizeExecAllowlist($prefs['agent_exec_allowlist'])
                 : $current['agent_exec_allowlist'],
+            'host_domain' => array_key_exists('host_domain', $prefs)
+                ? self::normalizeHostDomainPref($prefs['host_domain'])
+                : $current['host_domain'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
+    }
+
+    private static function normalizeHostDomainPref(mixed $raw): string
+    {
+        if (!is_string($raw)) {
+            return '';
+        }
+        try {
+            return HostDomain::normalize($raw) ?? '';
+        } catch (InvalidArgumentException) {
+            return '';
+        }
     }
 
     /**
