@@ -13,7 +13,7 @@ use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
 /**
  * Downloads, SHA-256 verifies, atomically swaps, and health-checks prebuilt native binaries
- * (HID bridge, stream host, audio engine, TUN bridge, and optional Vulkan ICD proxy) published on GitHub Releases.
+ * (HID bridge, stream host, audio engine, TUN bridge, Bluetooth bridge, and optional Vulkan ICD proxy) published on GitHub Releases.
  */
 final class NativeBinaryUpdater
 {
@@ -136,7 +136,7 @@ final class NativeBinaryUpdater
             $stagingDir = $targetDir . DIRECTORY_SEPARATOR . '.rigmesh-staging-' . bin2hex(random_bytes(4));
             try {
                 $verifiedPath = $this->updater->downloadAndVerify($release, $stagingDir);
-                if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge'], true)) {
+                if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge', 'bt_bridge'], true)) {
                     @chmod($verifiedPath, 0755);
                 }
 
@@ -144,7 +144,7 @@ final class NativeBinaryUpdater
                 $swap = $this->updater->applyAtomically($verifiedPath, $targetPath, $healthCheck);
 
                 if ($swap['applied']) {
-                    if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge'], true)) {
+                    if ($this->osEnv !== OsEnvironment::Windows && in_array($type, ['hid_bridge', 'stream_host', 'audio_engine', 'tun_bridge', 'bt_bridge'], true)) {
                         @chmod($targetPath, 0755);
                     }
                     file_put_contents($versionFile, (string) $check->latestVersion . "\n");
@@ -288,6 +288,13 @@ final class NativeBinaryUpdater
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'tun_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_tun_bridge.exe',
                 'type' => 'tun_bridge',
             ];
+            $targets[] = [
+                'id' => 'bt_bridge',
+                'repository' => 'Valgorithms/rigmesh-network',
+                'pattern' => '/rigmesh-bt-bridge-.*-windows-x86_64\.exe$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'bt_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'Release' . DIRECTORY_SEPARATOR . 'rigmesh_bt_bridge.exe',
+                'type' => 'bt_bridge',
+            ];
             if ($includeVgpuIcd) {
                 $targets[] = [
                     'id' => 'vgpu_icd',
@@ -325,6 +332,13 @@ final class NativeBinaryUpdater
                 'pattern' => '/rigmesh-tun-bridge-.*-linux-x86_64$/',
                 'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'tun_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_tun_bridge',
                 'type' => 'tun_bridge',
+            ];
+            $targets[] = [
+                'id' => 'bt_bridge',
+                'repository' => 'Valgorithms/rigmesh-network',
+                'pattern' => '/rigmesh-bt-bridge-.*-linux-x86_64$/',
+                'target_path' => $root . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-network' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . 'bt_bridge' . DIRECTORY_SEPARATOR . 'build' . DIRECTORY_SEPARATOR . 'rigmesh_bt_bridge',
+                'type' => 'bt_bridge',
             ];
             if ($includeVgpuIcd) {
                 $targets[] = [
@@ -368,7 +382,7 @@ final class NativeBinaryUpdater
             };
         }
 
-        if ($type === 'tun_bridge') {
+        if ($type === 'tun_bridge' || $type === 'bt_bridge') {
             return static function (string $path): bool {
                 $pipes = [];
                 $proc = @proc_open(

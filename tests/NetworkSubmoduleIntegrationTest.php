@@ -358,10 +358,22 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         self::assertStringContainsString('--allow-proxy', $help['stdout']);
         self::assertStringContainsString('--allow-vpn', $help['stdout']);
         self::assertStringContainsString('--tun-bridge=<path|auto>', $help['stdout']);
+        self::assertStringContainsString('--bt-listen', $help['stdout']);
+        self::assertStringContainsString('--bt-bridge=<path|auto>', $help['stdout']);
+        self::assertStringContainsString('--bt-pan', $help['stdout']);
+        self::assertStringContainsString('bluetooth', $help['stdout']);
 
         $badProfile = $runCli(['serve-network', '--profile=bogus']);
         self::assertNotSame(0, $badProfile['code']);
         self::assertStringContainsString('Invalid --profile', $badProfile['stderr']);
+
+        $badBtChannel = $runCli(['serve-network', '--bt-channel=99']);
+        self::assertNotSame(0, $badBtChannel['code']);
+        self::assertStringContainsString('Invalid --bt-channel', $badBtChannel['stderr']);
+
+        $badBtUuid = $runCli(['serve-network', '--bt-uuid=not-a-uuid']);
+        self::assertNotSame(0, $badBtUuid['code']);
+        self::assertStringContainsString('Invalid --bt-uuid', $badBtUuid['stderr']);
     }
 
     public function testNativeBinaryUpdaterHandlesTunBridgeTargetAndDefaults(): void
@@ -378,9 +390,10 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
 
             public function fetchLatest(string $repository, bool $allowPrerelease = false, ?string $assetPattern = null): ?ReleaseInfo
             {
+                $prefix = str_contains((string) $assetPattern, 'bt-bridge') ? 'rigmesh-bt-bridge' : 'rigmesh-tun-bridge';
                 $asset = str_contains((string) $assetPattern, 'windows')
-                    ? "rigmesh-tun-bridge-{$this->tag}-windows-x86_64.exe"
-                    : "rigmesh-tun-bridge-{$this->tag}-linux-x86_64";
+                    ? "{$prefix}-{$this->tag}-windows-x86_64.exe"
+                    : "{$prefix}-{$this->tag}-linux-x86_64";
 
                 return new ReleaseInfo(
                     repository: $repository,
@@ -419,16 +432,24 @@ final class NetworkSubmoduleIntegrationTest extends TestCase
         ]];
 
         try {
-            // Verify default targets include tun_bridge on both Linux and Windows dry-run.
+            // Verify default targets include tun_bridge and bt_bridge on both Linux and Windows dry-run.
             $linuxDry = $linuxUpdater->sync(dryRun: true);
             self::assertArrayHasKey('tun_bridge', $linuxDry['results']);
             self::assertSame('Valgorithms/rigmesh-network', $linuxDry['results']['tun_bridge']['repository']);
             self::assertSame('update_available', $linuxDry['results']['tun_bridge']['status']);
+            self::assertArrayHasKey('bt_bridge', $linuxDry['results']);
+            self::assertSame('Valgorithms/rigmesh-network', $linuxDry['results']['bt_bridge']['repository']);
+            self::assertSame('update_available', $linuxDry['results']['bt_bridge']['status']);
+            self::assertStringStartsWith('rigmesh-bt-bridge-', (string) $linuxDry['results']['bt_bridge']['asset_name']);
 
             $winDry = $winUpdater->sync(dryRun: true);
             self::assertArrayHasKey('tun_bridge', $winDry['results']);
             self::assertSame('Valgorithms/rigmesh-network', $winDry['results']['tun_bridge']['repository']);
             self::assertStringEndsWith('-windows-x86_64.exe', (string) $winDry['results']['tun_bridge']['asset_name']);
+            self::assertArrayHasKey('bt_bridge', $winDry['results']);
+            self::assertSame('Valgorithms/rigmesh-network', $winDry['results']['bt_bridge']['repository']);
+            self::assertStringStartsWith('rigmesh-bt-bridge-', (string) $winDry['results']['bt_bridge']['asset_name']);
+            self::assertStringEndsWith('-windows-x86_64.exe', (string) $winDry['results']['bt_bridge']['asset_name']);
 
             // Fresh install, idempotent skip, tamper rejection, and health-check rollback.
             $r1 = $linuxUpdater->sync(targetsOverride: $targets);
