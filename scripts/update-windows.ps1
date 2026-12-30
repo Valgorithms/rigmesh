@@ -33,6 +33,55 @@ function Refresh-ComposerDeps {
     Invoke-Checked composer @('--working-dir', $Dir, 'install', '--no-interaction') | Out-Host
 }
 
+function Repair-AutoUpdateTaskLauncher {
+    $taskName = 'RigmeshAutoUpdate'
+    try {
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    } catch {
+        return
+    }
+
+    $launcher = Join-Path $PSScriptRoot 'launch-update.vbs'
+    $selfUpdateScript = Join-Path $PSScriptRoot 'update-windows.ps1'
+    if (-not (Test-Path $launcher)) {
+        return
+    }
+
+    foreach ($existingAction in @($task.Actions)) {
+        if ($existingAction.Execute -ieq 'wscript.exe' -and
+            $existingAction.Arguments -match 'launch-update\.vbs') {
+            return
+        }
+    }
+
+    foreach ($existingAction in @($task.Actions)) {
+        if ($existingAction.Execute -notmatch '^(?:.*\\)?powershell(?:\.exe)?$') {
+            continue
+        }
+        if ($existingAction.Arguments -notmatch '-File\s+"([^"]*update-windows\.ps1)"\s*(.*)$') {
+            continue
+        }
+        $configuredScript = $Matches[1]
+        $extraArgs = $Matches[2].Trim()
+        if (-not [string]::Equals($configuredScript, $selfUpdateScript, [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
+        $newArgs = "`"$launcher`""
+        if ($extraArgs) {
+            $newArgs += " $extraArgs"
+        }
+        try {
+            $newAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $newArgs -WorkingDirectory $RepoDir
+            Set-ScheduledTask -TaskName $taskName -Action $newAction -ErrorAction Stop | Out-Null
+            Write-Log "Updated scheduled task '$taskName' to launch hidden via wscript.exe."
+        } catch {
+            Write-Log "Could not update scheduled task '$taskName' launcher: $($_.Exception.Message)"
+        }
+        return
+    }
+}
+
 if (Test-Path (Join-Path $PhpDir 'php.exe')) {
     $env:Path = "$PhpDir;$env:Path"
 }
@@ -60,6 +109,8 @@ try {
         Write-Log 'Another Rigmesh update is already running; skipping.'
         exit 0
     }
+
+    Repair-AutoUpdateTaskLauncher
 
     if (-not (Test-Path (Join-Path $RepoDir '.git'))) {
         throw "Repository directory '$RepoDir' does not contain a .git checkout."

@@ -255,11 +255,17 @@ if (-not $DisableAutoUpdateTask) {
     } else {
         [Math]::Max(5, $UpdateIntervalMinutes)
     }
-    $taskArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$updateScript`" -RepoDir `"$InstallDir`" -PhpDir `"$PhpDir`" -SkipTests -Quiet"
+    $updateLauncher = Join-Path $InstallDir 'scripts\launch-update.vbs'
+    if (-not (Test-Path $updateLauncher)) {
+        throw "Expected update launcher not found at $updateLauncher."
+    }
+    $taskArgs = "`"$updateLauncher`" -RepoDir `"$InstallDir`" -PhpDir `"$PhpDir`" -SkipTests -Quiet"
     if ($IncludeVgpuIcd) {
         $taskArgs += ' -IncludeVgpuIcd'
     }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs
+    # Launch through wscript.exe with a hidden window style so Windows Terminal
+    # never opens a visible console window for the recurring update check.
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $taskArgs -WorkingDirectory $InstallDir
     $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
     $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes $effectiveMinutes)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
