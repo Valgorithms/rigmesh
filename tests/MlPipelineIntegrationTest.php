@@ -190,6 +190,10 @@ final class MlPipelineIntegrationTest extends TestCase
         self::assertSame(JobManager::STATE_SUCCEEDED, $benchJob['state'] ?? null);
 
         // Live PHP <-> Python RM01 loopback parity check.
+        $pyCmd = LoopbackMlWorkerClient::defaultPythonCommand();
+        if (!LoopbackMlWorkerClient::isPython3Available($pyCmd)) {
+            self::markTestSkipped('Python 3 runtime unavailable on this host (untested).');
+        }
         $token = bin2hex(random_bytes(16));
         $script = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'rigmesh-ml' . DIRECTORY_SEPARATOR . 'python' . DIRECTORY_SEPARATOR . 'rigmesh_ml_worker.py';
         $stdoutFile = $modelDir . DIRECTORY_SEPARATOR . 'worker.out';
@@ -198,7 +202,7 @@ final class MlPipelineIntegrationTest extends TestCase
 
         $pipes = [];
         $proc = proc_open(
-            [...LoopbackMlWorkerClient::defaultPythonCommand(), $script, '--serve', '--host', '127.0.0.1', '--port', '0'],
+            [...$pyCmd, $script, '--serve', '--host', '127.0.0.1', '--port', '0'],
             [0 => ['pipe', 'r'], 1 => ['file', $stdoutFile, 'wb'], 2 => ['file', $stderrFile, 'wb']],
             $pipes,
             null,

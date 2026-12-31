@@ -26,6 +26,9 @@ final class HttpMcpServer
     private string $boundHost = '127.0.0.1';
     private int $boundPort = 0;
 
+    /** @var array<int, ConnectionInterface> */
+    private array $connections = [];
+
     public function __construct(
         private readonly RigmeshMcpServer $mcpServer,
         ?string $token = null,
@@ -87,57 +90,132 @@ final class HttpMcpServer
             $this->server->close();
             $this->server = null;
         }
+        $active = $this->connections;
+        $this->connections = [];
+        foreach ($active as $conn) {
+            $conn->close();
+        }
+    }
+
+    public static function isAllowedLoopbackOrigin(string $origin): bool
+    {
+        $trimmed = trim($origin);
+        if ($trimmed === '') {
+            return true;
+        }
+        $parsed = parse_url($trimmed);
+        if (!is_array($parsed)) {
+            return false;
+        }
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        if ($scheme !== 'http') {
+            return false;
+        }
+        if (isset($parsed['user']) || isset($parsed['pass']) || isset($parsed['query']) || isset($parsed['fragment'])) {
+            return false;
+        }
+        $originPath = (string) ($parsed['path'] ?? '');
+        if ($originPath !== '' && $originPath !== '/') {
+            return false;
+        }
+        $originHost = strtolower(trim((string) ($parsed['host'] ?? ''), '[]'));
+        if (!in_array($originHost, ['127.0.0.1', 'localhost', '::1'], true)) {
+            return false;
+        }
+        if (isset($parsed['port']) && ($parsed['port'] < 1 || $parsed['port'] > 65535)) {
+            return false;
+        }
+
+        return true;
     }
 
     private function handleConnection(ConnectionInterface $conn): void
     {
+        $connId = spl_object_id($conn);
+        $this->connections[$connId] = $conn;
+        $conn->on('close', function () use ($connId): void {
+            unset($this->connections[$connId]);
+        });
+
         $buffer = '';
         $responded = false;
+        $parsedHeaderMeta = null;
 
-        $conn->on('data', function (string $chunk) use ($conn, &$buffer, &$responded): void {
+        $conn->on('data', function (string $chunk) use ($conn, &$buffer, &$responded, &$parsedHeaderMeta): void {
             if ($responded) {
                 return;
             }
             $buffer .= $chunk;
-            $headerEnd = strpos($buffer, "\r\n\r\n");
-            if ($headerEnd === false) {
-                if (strlen($buffer) > self::MAX_HEADER_BYTES) {
+
+            if ($parsedHeaderMeta === null) {
+                $headerEnd = strpos($buffer, "\r\n\r\n");
+                if ($headerEnd === false) {
+                    if (strlen($buffer) > self::MAX_HEADER_BYTES) {
+                        $responded = true;
+                        $this->send($conn, 431, 'Request Header Fields Too Large', 'application/json', '{"error":"headers too large"}');
+                    }
+
+                    return;
+                }
+                if ($headerEnd > self::MAX_HEADER_BYTES) {
                     $responded = true;
                     $this->send($conn, 431, 'Request Header Fields Too Large', 'application/json', '{"error":"headers too large"}');
+
+                    return;
                 }
 
-                return;
-            }
+                $rawHeader = substr($buffer, 0, $headerEnd);
+                $buffer = substr($buffer, $headerEnd + 4);
+                $lines = explode("\r\n", $rawHeader);
+                $requestLine = array_shift($lines) ?? '';
+                $parts = explode(' ', $requestLine);
+                $method = strtoupper($parts[0] ?? '');
+                $rawTarget = $parts[1] ?? '/';
 
-            $rawHeader = substr($buffer, 0, $headerEnd);
-            $body = substr($buffer, $headerEnd + 4);
-            $lines = explode("\r\n", $rawHeader);
-            $requestLine = array_shift($lines) ?? '';
-            $parts = explode(' ', $requestLine);
-            $method = strtoupper($parts[0] ?? '');
-            $rawTarget = $parts[1] ?? '/';
-
-            $headers = [];
-            foreach ($lines as $line) {
-                $colon = strpos($line, ':');
-                if ($colon === false) {
-                    continue;
+                $headers = [];
+                foreach ($lines as $line) {
+                    $colon = strpos($line, ':');
+                    if ($colon === false) {
+                        continue;
+                    }
+                    $headers[strtolower(trim(substr($line, 0, $colon)))] = trim(substr($line, $colon + 1));
                 }
-                $headers[strtolower(trim(substr($line, 0, $colon)))] = trim(substr($line, $colon + 1));
+
+                $hasContentLength = isset($headers['content-length']);
+                $contentLength = $hasContentLength ? max(0, (int) $headers['content-length']) : 0;
+                if ($contentLength > self::MAX_BODY_BYTES) {
+                    $responded = true;
+                    $this->send($conn, 413, 'Payload Too Large', 'application/json', '{"error":"payload too large"}');
+
+                    return;
+                }
+
+                $parsedHeaderMeta = [
+                    'method' => $method,
+                    'raw_target' => $rawTarget,
+                    'headers' => $headers,
+                    'has_content_length' => $hasContentLength,
+                    'content_length' => $contentLength,
+                ];
             }
 
-            $contentLength = isset($headers['content-length']) ? max(0, (int) $headers['content-length']) : 0;
-            if ($contentLength > self::MAX_BODY_BYTES || strlen($body) > self::MAX_BODY_BYTES) {
+            $contentLength = $parsedHeaderMeta['content_length'];
+            if (strlen($buffer) > self::MAX_BODY_BYTES && (!$parsedHeaderMeta['has_content_length'] || $contentLength > self::MAX_BODY_BYTES)) {
                 $responded = true;
                 $this->send($conn, 413, 'Payload Too Large', 'application/json', '{"error":"payload too large"}');
 
                 return;
             }
-            if (strlen($body) < $contentLength) {
+            if (strlen($buffer) < $contentLength) {
                 return;
             }
 
             $responded = true;
+            $method = $parsedHeaderMeta['method'];
+            $rawTarget = $parsedHeaderMeta['raw_target'];
+            $headers = $parsedHeaderMeta['headers'];
+            $body = $parsedHeaderMeta['has_content_length'] ? substr($buffer, 0, $contentLength) : $buffer;
+
             $parsedUrl = parse_url($rawTarget);
             $path = is_array($parsedUrl) ? (string) ($parsedUrl['path'] ?? '/') : '/';
             $query = [];
@@ -146,15 +224,10 @@ final class HttpMcpServer
             }
 
             $origin = $headers['origin'] ?? '';
-            if ($origin !== '') {
-                $normOrigin = strtolower(rtrim($origin, '/'));
-                $okOrigin = str_starts_with($normOrigin, 'http://127.0.0.1')
-                    || str_starts_with($normOrigin, 'http://localhost');
-                if (!$okOrigin) {
-                    $this->send($conn, 403, 'Forbidden', 'application/json', '{"error":"cross-origin request rejected"}');
+            if ($origin !== '' && !self::isAllowedLoopbackOrigin($origin)) {
+                $this->send($conn, 403, 'Forbidden', 'application/json', '{"error":"cross-origin request rejected"}');
 
-                    return;
-                }
+                return;
             }
 
             if ($method === 'GET' && $path === '/health') {

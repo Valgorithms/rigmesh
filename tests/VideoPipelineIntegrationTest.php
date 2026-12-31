@@ -198,6 +198,9 @@ final class VideoPipelineIntegrationTest extends TestCase
         self::assertSame(JobManager::STATE_FAILED, $blockedJob['state'] ?? null);
 
         // Verify explicit forensic opt-in runs the real zero-dependency Python analyzer cleanly.
+        if (!\Valgorithms\Rigmesh\Video\Analysis\OpticalVibrationAnalyzer::isPython3Available()) {
+            self::markTestSkipped('Python 3 runtime unavailable on this host (untested).');
+        }
         $optInRegistry = new RunnerRegistry();
         VideoJobRunner::registerAll(
             registry: $optInRegistry,

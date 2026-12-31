@@ -206,7 +206,7 @@ final class HostMetrics
 
         $max = null;
         foreach ($files as $tempFile) {
-            if (!is_file($tempFile) || !is_readable($tempFile)) {
+            if (!is_file($tempFile)) {
                 continue;
             }
             $raw = @file_get_contents($tempFile);

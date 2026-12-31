@@ -364,6 +364,7 @@ final class StreamPresetsTest extends TestCase
 
         $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-js-check-' . bin2hex(random_bytes(4));
         mkdir($tmpDir, 0700, true);
+        file_put_contents($tmpDir . DIRECTORY_SEPARATOR . 'package.json', '{"type":"commonjs"}');
         try {
             foreach ($matches[1] as $idx => $scriptBody) {
                 $jsFile = $tmpDir . DIRECTORY_SEPARATOR . "script_{$idx}.js";
@@ -479,6 +480,7 @@ JS);
 
         $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-zoom-check-' . bin2hex(random_bytes(4));
         mkdir($tmpDir, 0700, true);
+        file_put_contents($tmpDir . DIRECTORY_SEPARATOR . 'package.json', '{"type":"commonjs"}');
         try {
             $evalFile = $tmpDir . DIRECTORY_SEPARATOR . 'zoom_check.js';
             file_put_contents($evalFile, $fnBlock . "\n" . <<<'JS'

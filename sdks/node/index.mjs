@@ -212,7 +212,9 @@ export function sendRequest({ host = IPC_HOST, port, token, op, params = {}, pay
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let buf = Buffer.alloc(0);
+    const chunks = [];
+    let totalBytes = 0;
+    let expectedFrameBytes = -1;
     const finish = (err, val) => {
       if (settled) {
         return;
@@ -233,7 +235,35 @@ export function sendRequest({ host = IPC_HOST, port, token, op, params = {}, pay
       socket.write(wire);
     });
     socket.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+      if (totalBytes < PREFIX_BYTES) {
+        return;
+      }
+      if (expectedFrameBytes < 0) {
+        const prefix = chunks.length === 1 && chunks[0].length >= PREFIX_BYTES
+          ? chunks[0]
+          : Buffer.concat(chunks, totalBytes);
+        if (chunks.length > 1) {
+          chunks.length = 0;
+          chunks.push(prefix);
+        }
+        if (!prefix.subarray(0, 4).equals(MAGIC)) {
+          finish(new Error('Invalid RM01 frame magic.'));
+          return;
+        }
+        const headerLen = prefix.readUInt32BE(4);
+        const payloadLen = prefix.readUInt32BE(8);
+        if (headerLen > DEFAULT_MAX_HEADER_BYTES || payloadLen > DEFAULT_MAX_PAYLOAD_BYTES) {
+          finish(new Error('RM01 frame exceeds maximum allowed size.'));
+          return;
+        }
+        expectedFrameBytes = PREFIX_BYTES + headerLen + payloadLen;
+      }
+      if (totalBytes < expectedFrameBytes) {
+        return;
+      }
+      const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
       let drained;
       try {
         drained = drainFrames(buf);
@@ -241,7 +271,6 @@ export function sendRequest({ host = IPC_HOST, port, token, op, params = {}, pay
         finish(err);
         return;
       }
-      buf = drained.rest;
       if (drained.frames.length > 0) {
         const reply = drained.frames[0];
         if (reply.header === null || typeof reply.header !== 'object' || Array.isArray(reply.header)) {

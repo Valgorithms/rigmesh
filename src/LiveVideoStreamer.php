@@ -1189,16 +1189,14 @@ final class LiveVideoStreamer
      */
     private static function findStartCode(string $buffer, int $offset): ?array
     {
-        $pos4 = strpos($buffer, "\x00\x00\x00\x01", $offset);
         $pos3 = strpos($buffer, "\x00\x00\x01", $offset);
-
-        if ($pos4 === false && $pos3 === false) {
+        if ($pos3 === false) {
             return null;
         }
-        if ($pos4 !== false && ($pos3 === false || $pos4 < $pos3)) {
-            return [$pos4, 4];
+        if ($pos3 > $offset && $buffer[$pos3 - 1] === "\x00") {
+            return [$pos3 - 1, 4];
         }
 
-        return [(int) $pos3, 3];
+        return [$pos3, 3];
     }
 }
