@@ -501,6 +501,42 @@ final class AudioIntegrationTest extends TestCase
         }
     }
 
+    public function testPersistentAudioMixerStateAndDefaultIdleEnginePref(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-audio-state-' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0750, true);
+        try {
+            $state = new \Valgorithms\Rigmesh\PersistentNodeState($tmpDir);
+            $prefs = $state->loadDesktopPrefs();
+            self::assertFalse($prefs['audio_engine_enabled']);
+            self::assertNull($state->loadAudioMixerState());
+
+            $state->saveDesktopPrefs(['audio_engine_enabled' => true]);
+            self::assertTrue($state->loadDesktopPrefs()['audio_engine_enabled']);
+
+            $mixer = AudioMixerEngine::createDefaultStudio('persist-peer');
+            $mixer->updateStrip('VIRT1', ['muted' => true, 'source_device_id' => null]);
+            $mixer->updateBus('A1', ['muted' => true, 'output_device_id' => 'wasapi:render:custom-headphones']);
+            $mixer->updateBus('A2', ['muted' => true, 'output_device_id' => null]);
+            $mixer->setRoute('VIRT1', 'A1', false);
+            $state->saveAudioMixerState($mixer->exportSnapshot());
+
+            $loaded = $state->loadAudioMixerState();
+            self::assertIsArray($loaded);
+
+            $restored = AudioMixerEngine::createDefaultStudio('persist-peer');
+            $restored->importSnapshot($loaded);
+            self::assertTrue($restored->getStrip('VIRT1')?->muted ?? false);
+            self::assertNull($restored->getStrip('VIRT1')?->sourceDeviceId);
+            self::assertTrue($restored->getBus('A1')?->muted ?? false);
+            self::assertSame('wasapi:render:custom-headphones', $restored->getBus('A1')?->outputDeviceId);
+            self::assertTrue($restored->getBus('A2')?->muted ?? false);
+            self::assertNull($restored->getBus('A2')?->outputDeviceId);
+        } finally {
+            self::removeDir($tmpDir);
+        }
+    }
+
     public function testNativeBinaryUpdaterHandlesAudioEngineTarget(): void
     {
         $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-audio-bin-upd-' . bin2hex(random_bytes(4));

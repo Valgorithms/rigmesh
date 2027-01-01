@@ -1731,6 +1731,17 @@ if ($cmd === 'serve') {
         allowGuestSharing: true,
     );
 
+    $persistAudioMixer = static function () use ($state, $audioMixer): void {
+        try {
+            $state->saveAudioMixerState($audioMixer->exportSnapshot());
+        } catch (Throwable) {
+        }
+    };
+    $savedServeAudio = $state->loadAudioMixerState();
+    if ($savedServeAudio !== null) {
+        $audioMixer->importSnapshot($savedServeAudio);
+    }
+
     $audioServer = new AudioServer(
         driver: $audioDriver,
         mixer: $audioMixer,
@@ -1740,12 +1751,21 @@ if ($cmd === 'serve') {
         scenes: $audioScenes,
         localPeerId: $identity->peerId,
         osEnv: $osEnv,
+        onStateChange: $persistAudioMixer,
     );
+    $startServeAudioEngine = isset($opts['flags']['start-audio-engine'])
+        || (!isset($opts['flags']['stop-audio-engine']) && ($serveDesktopPrefs['audio_engine_enabled'] ?? false) === true);
     if ($audioDriver instanceof NativeAudioBridgeDriver && !$audioDriver->isUsingFallback()) {
         $audioDevices = $audioDriver->listDevices();
         if (!$audioDriver->isUsingFallback()) {
-            $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
-            $engineStart = $audioServer->startNativeEngine();
+            $bindResult = ['updated_strips' => [], 'updated_buses' => []];
+            if ($savedServeAudio === null) {
+                $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
+                $persistAudioMixer();
+            }
+            $engineStart = $startServeAudioEngine
+                ? $audioServer->startNativeEngine()
+                : $audioServer->syncNativeEngine();
             fwrite(STDERR, sprintf(
                 "[rigmesh] Native audio engine: running=%s (bound %d strip(s), %d bus(es))\n",
                 !empty($engineStart['running']) ? 'true' : 'false',
@@ -2855,6 +2875,17 @@ if ($cmd === 'desktop') {
         allowGuestSharing: true,
     );
 
+    $persistDesktopAudioMixer = static function () use ($state, $audioMixer): void {
+        try {
+            $state->saveAudioMixerState($audioMixer->exportSnapshot());
+        } catch (Throwable) {
+        }
+    };
+    $savedDesktopAudio = $state->loadAudioMixerState();
+    if ($savedDesktopAudio !== null) {
+        $audioMixer->importSnapshot($savedDesktopAudio);
+    }
+
     $audioServer = new AudioServer(
         driver: $audioDriver,
         mixer: $audioMixer,
@@ -2864,16 +2895,26 @@ if ($cmd === 'desktop') {
         scenes: $audioScenes,
         localPeerId: $identity->peerId,
         osEnv: $osEnv,
+        onStateChange: $persistDesktopAudioMixer,
     );
+    $startDesktopAudioEngine = isset($opts['flags']['start-audio-engine'])
+        || (!isset($opts['flags']['stop-audio-engine']) && ($desktopPrefs['audio_engine_enabled'] ?? false) === true);
     $audioStartupLog = null;
     if ($audioDriver instanceof NativeAudioBridgeDriver && !$audioDriver->isUsingFallback()) {
         $audioDevices = $audioDriver->listDevices();
         if (!$audioDriver->isUsingFallback()) {
-            $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
-            $engineStart = $audioServer->startNativeEngine();
+            $bindResult = ['updated_strips' => [], 'updated_buses' => []];
+            if ($savedDesktopAudio === null) {
+                $bindResult = $audioMixer->autoBindHardwareDefaults($audioDevices);
+                $persistDesktopAudioMixer();
+            }
+            $engineStart = $startDesktopAudioEngine
+                ? $audioServer->startNativeEngine()
+                : $audioServer->syncNativeEngine();
             $audioStartupLog = sprintf(
-                'Native audio engine: %s (auto-bound %d strip(s), %d bus(es)).',
+                'Native audio engine: %s (%s; auto-bound %d strip(s), %d bus(es)).',
                 !empty($engineStart['running']) ? 'LIVE' : 'IDLE',
+                $savedDesktopAudio !== null ? 'restored saved mixer state' : 'initialized default studio',
                 count($bindResult['updated_strips']),
                 count($bindResult['updated_buses']),
             );
@@ -3968,7 +4009,7 @@ if ($cmd === 'desktop') {
                 ...$audioServer->liveMeters(),
             ];
         },
-        'audio_strip_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
+        'audio_strip_set' => static function (array $msg) use ($audioMixer, $audioServer, $persistDesktopAudioMixer): array {
             $channelId = (string) ($msg['channel_id'] ?? '');
             if ($audioMixer->getStrip($channelId) === null) {
                 return ['ok' => false, 'error' => "Unknown strip '{$channelId}'."];
@@ -3978,10 +4019,11 @@ if ($cmd === 'desktop') {
                 : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'source_device_id', 'dsp']));
             $updated = $audioMixer->updateStrip($channelId, $updates);
             $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return ['ok' => true, 'strip' => $updated->toArray()];
         },
-        'audio_bus_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
+        'audio_bus_set' => static function (array $msg) use ($audioMixer, $audioServer, $persistDesktopAudioMixer): array {
             $busId = (string) ($msg['bus_id'] ?? '');
             if ($audioMixer->getBus($busId) === null) {
                 return ['ok' => false, 'error' => "Unknown bus '{$busId}'."];
@@ -3991,10 +4033,11 @@ if ($cmd === 'desktop') {
                 : array_intersect_key($msg, array_flip(['gain_db', 'pan', 'muted', 'solo', 'mono', 'label', 'output_device_id', 'limiter_enabled', 'mix_minus_exclude_strip_id', 'dsp']));
             $updated = $audioMixer->updateBus($busId, $updates);
             $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return ['ok' => true, 'bus' => $updated->toArray()];
         },
-        'audio_route_set' => static function (array $msg) use ($audioMixer, $audioServer): array {
+        'audio_route_set' => static function (array $msg) use ($audioMixer, $audioServer, $persistDesktopAudioMixer): array {
             $route = $audioMixer->setRoute(
                 (string) ($msg['strip_id'] ?? ''),
                 (string) ($msg['bus_id'] ?? ''),
@@ -4003,16 +4046,18 @@ if ($cmd === 'desktop') {
                 (bool) ($msg['pre_fader'] ?? false),
             );
             $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return ['ok' => true, 'route' => $route->toArray()];
         },
-        'audio_mix_minus' => static function (array $msg) use ($audioMixer, $audioServer): array {
+        'audio_mix_minus' => static function (array $msg) use ($audioMixer, $audioServer, $persistDesktopAudioMixer): array {
             $busId = (string) ($msg['bus_id'] ?? '');
             $exclude = isset($msg['exclude_strip_id']) && is_string($msg['exclude_strip_id'])
                 ? $msg['exclude_strip_id']
                 : null;
             $audioMixer->applyMixMinus($busId, $exclude);
             $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return ['ok' => true, 'bus' => $audioMixer->getBus($busId)?->toArray()];
         },
@@ -4032,9 +4077,10 @@ if ($cmd === 'desktop') {
                 'scenes' => $audioScenes->listScenes(),
             ];
         },
-        'audio_scene_load' => static function (array $msg) use ($audioMixer, $audioScenes, $audioServer): array {
+        'audio_scene_load' => static function (array $msg) use ($audioMixer, $audioScenes, $audioServer, $persistDesktopAudioMixer): array {
             $applied = $audioScenes->applyScene((string) ($msg['name'] ?? ''), $audioMixer);
             $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return [
                 'ok' => true,
@@ -4061,7 +4107,7 @@ if ($cmd === 'desktop') {
 
             return ['ok' => true, 'recorder' => $audioRecorder->stop()];
         },
-        'audio_engine_toggle' => static function (array $msg) use ($audioServer): array {
+        'audio_engine_toggle' => static function (array $msg) use ($audioServer, $state): array {
             $action = strtolower(trim((string) ($msg['action'] ?? 'toggle')));
             if (!in_array($action, ['start', 'stop', 'toggle'], true)) {
                 return ['ok' => false, 'error' => "Invalid audio engine action '{$action}'."];
@@ -4073,18 +4119,24 @@ if ($cmd === 'desktop') {
             $engine = $action === 'stop'
                 ? $audioServer->stopNativeEngine()
                 : $audioServer->startNativeEngine();
+            $running = (bool) ($engine['running'] ?? false);
+            try {
+                $state->saveDesktopPrefs(['audio_engine_enabled' => $action === 'start' && $running]);
+            } catch (Throwable) {
+            }
 
             return [
                 'ok' => true,
                 'action' => $action,
                 'engine' => $engine,
-                'engine_running' => (bool) ($engine['running'] ?? false),
+                'engine_running' => $running,
             ];
         },
-        'audio_auto_bind' => static function () use ($audioDriver, $audioMixer, $audioServer): array {
+        'audio_auto_bind' => static function () use ($audioDriver, $audioMixer, $audioServer, $persistDesktopAudioMixer): array {
             $devices = $audioDriver->listDevices();
             $updated = $audioMixer->autoBindHardwareDefaults($devices);
             $sync = $audioServer->syncNativeEngine();
+            $persistDesktopAudioMixer();
 
             return [
                 'ok' => true,
@@ -4092,12 +4144,18 @@ if ($cmd === 'desktop') {
                 'engine' => $sync,
             ];
         },
-        'audio_panic_mute' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $servePolicy, $cancelAudioRecorderTimer): array {
+        'audio_panic_mute' => static function () use ($audioDriver, $audioMixer, $audioRecorder, $audioServer, $servePolicy, $cancelAudioRecorderTimer, $persistDesktopAudioMixer, $state): array {
             $cancelAudioRecorderTimer();
             if ($audioDriver instanceof NativeAudioBridgeDriver) {
                 $audioDriver->panicMuteNative();
             }
+            $audioServer->stopNativeEngine();
             $audioMixer->panicMuteAll();
+            $persistDesktopAudioMixer();
+            try {
+                $state->saveDesktopPrefs(['audio_engine_enabled' => false]);
+            } catch (Throwable) {
+            }
             if ($audioRecorder->isActive()) {
                 $audioRecorder->stop();
             }

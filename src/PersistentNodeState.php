@@ -499,7 +499,8 @@ final class PersistentNodeState
      *   agent_allow_clipboard: bool,
      *   agent_file_root: string,
      *   agent_exec_allowlist: list<string>,
-     *   host_domain: string
+     *   host_domain: string,
+     *   audio_engine_enabled: bool
      * }
      */
     public function loadDesktopPrefs(): array
@@ -524,6 +525,7 @@ final class PersistentNodeState
             'agent_file_root' => '',
             'agent_exec_allowlist' => AgentPolicy::DEFAULT_EXEC_ALLOWLIST,
             'host_domain' => '',
+            'audio_engine_enabled' => false,
         ];
         $path = $this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json';
         if (!is_file($path)) {
@@ -555,6 +557,7 @@ final class PersistentNodeState
                 ? AgentPolicy::normalizeExecAllowlist($data['agent_exec_allowlist'])
                 : $defaults['agent_exec_allowlist'],
             'host_domain' => self::normalizeHostDomainPref($data['host_domain'] ?? $defaults['host_domain']),
+            'audio_engine_enabled' => (bool) ($data['audio_engine_enabled'] ?? $defaults['audio_engine_enabled']),
         ];
     }
 
@@ -621,8 +624,44 @@ final class PersistentNodeState
             'host_domain' => array_key_exists('host_domain', $prefs)
                 ? self::normalizeHostDomainPref($prefs['host_domain'])
                 : $current['host_domain'],
+            'audio_engine_enabled' => array_key_exists('audio_engine_enabled', $prefs)
+                ? (bool) $prefs['audio_engine_enabled']
+                : $current['audio_engine_enabled'],
         ];
         $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'desktop_prefs.json', $merged);
+    }
+
+    /**
+     * Load persisted AudioMixerEngine snapshot (mutes, gains, device bindings, routing matrix, active scene).
+     *
+     * @return array<string, mixed>|null
+     */
+    public function loadAudioMixerState(): ?array
+    {
+        $path = $this->stateDir . DIRECTORY_SEPARATOR . 'audio_mixer.json';
+        if (!is_file($path)) {
+            return null;
+        }
+        $data = $this->readJsonFile($path);
+        if (!isset($data['strips']) || !is_array($data['strips']) || !isset($data['buses']) || !is_array($data['buses'])) {
+            return null;
+        }
+
+        return $data;
+    }
+
+    /**
+     * Persist AudioMixerEngine::exportSnapshot() atomically so mutes and output bindings survive restarts.
+     *
+     * @param array<string, mixed> $snapshot
+     */
+    public function saveAudioMixerState(array $snapshot): void
+    {
+        $this->writeJsonFile($this->stateDir . DIRECTORY_SEPARATOR . 'audio_mixer.json', [
+            'schema' => 'rigmesh.audio_mixer.v1',
+            'updated_at_unix' => time(),
+            ...$snapshot,
+        ]);
     }
 
     private static function normalizeHostDomainPref(mixed $raw): string
