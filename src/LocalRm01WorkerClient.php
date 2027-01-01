@@ -226,7 +226,8 @@ final class LocalRm01WorkerClient implements LoopbackRm01ClientInterface
 
         $this->connecting = true;
         $connectGen = ++$this->connectionGeneration;
-        $connectHost = str_contains($this->host, ':') ? "[{$this->host}]" : $this->host;
+        $dialHost = $this->host === 'localhost' ? '127.0.0.1' : $this->host;
+        $connectHost = str_contains($dialHost, ':') ? "[{$dialHost}]" : $dialHost;
 
         $this->connector->connect("tcp://{$connectHost}:{$this->port}")->then(
             function (ConnectionInterface $conn) use ($connectGen): void {
@@ -309,6 +310,7 @@ final class LocalRm01WorkerClient implements LoopbackRm01ClientInterface
                 'op' => 'run',
                 'token' => $this->token,
                 'workload_id' => $entry->workload_id,
+                'keep_alive' => true,
             ], $entry->payload)));
         } catch (Throwable $e) {
             $this->handleConnectionLoss($this->connectionGeneration, 'local worker connection error: ' . $e->getMessage());

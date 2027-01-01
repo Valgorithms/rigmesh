@@ -1188,7 +1188,7 @@ final class RigmeshMcpServer
                 'provenance' => Provenance::Measured->value,
             ];
         }
-        if (!is_file($auditFile) || !is_readable($auditFile)) {
+        if (!is_file($auditFile)) {
             return [
                 'ok' => true,
                 'verified' => false,
@@ -1200,7 +1200,7 @@ final class RigmeshMcpServer
         }
 
         $entries = [];
-        $lines = file($auditFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        $lines = @file($auditFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         if ($lines === false) {
             return [
                 'ok' => true,

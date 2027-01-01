@@ -16,6 +16,11 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 | **3** | `components/rigmesh-bench` | Synthetic workload archetypes, load stressors, WSL2 `tc netem` profiles, accuracy gate, provenance-labeled contributor benchmarks |
 | **3** | `components/rigmesh-vgpu` | `VirtualGpuPool` coordinator, host-mirrored shadow resources, live frame-boundary backend hot-switching, native C11 Vulkan ICD proxy, and anti-cheat remote-stream fallback planner |
 | **3** | `components/rigmesh-android` | Kotlin/Gradle Android APK worker & pool client with wire-compatible RM01 + AEAD crypto, Vulkan/GLES/NNAPI discovery, battery/thermal guardrails, and verified GitHub Releases APK self-updater |
+| **3** | `components/rigmesh-storage` | Confined storage shares (`PathConfinement`, `JailedFilesystemStore`), content-addressed chunk store, replicated `VirtualStoragePool`, and incremental `CheckpointSyncService` |
+| **3** | `components/rigmesh-ram` | Cross-OS `MemoryPressureMonitor`, LZ4/zlib-capable `LocalRamSlab`, replicated `VirtualRamPool`, `RamCacheStore`, and loopback `NbdBlockServer`/`IscsiBlockServer` bridges |
+| **3** | `components/rigmesh-peripherals` | Low-latency 54-byte `RMHI` v1 UDP peripheral datagram codec, capability-scoped `PeripheralServer`, `FocusRouter`, and cross-OS C11 `rigmesh_hid_bridge` (`SendInput` / `/dev/uinput`) |
+| **3** | `components/rigmesh-stream` | Low-latency `RMMS` v1 media packet codec, out-of-order `FrameReassembler` with IDR recovery signaling, adaptive bitrate `StreamPresets`, and hardware capture/encode probing |
+| **3** | `components/rigmesh-audio` | Multi-bus DSP `AudioMixerEngine`, `AudioPacketCodec` + `ImaAdpcmCodec`, adaptive `AudioJitterBuffer`, `AudioSceneManager`, and `WavRecorder` |
 | **3** | `components/rigmesh-jobs` | Durable job queue (`JobManager`), strict allowlisted `CommandSpec`/`JobManifestLoader`, cross-OS non-blocking `AllowlistedProcessRunner`, `TcpRemoteJobForwarder`, and bounded-concurrency `JobDispatcher` |
 | **3** | `components/rigmesh-client-php` | Reusable **PHP 8.2+** async RM01 loopback IPC client SDK (`RigmeshIpcClient`, `IpcDiscovery`, `PrivacyRedactor`, `HashChainAuditTrail`, `JsonStateBackup`, `ClientSelfTest`) shared across PHP 8.2–8.6 apps and bots |
 | **3** | `components/rigmesh-capture` | Off-screen window capture host helper (`offscreen` default preserving GPU plane masters), integer-scale crop, shell-free `ffmpeg` builders, automated Take QA (FPS/hold/flash at playback speed), `BeatGrid`, `CutlistPlanner`, and `CaptureJobRunner` |
@@ -27,6 +32,7 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 | **3** | `components/rigmesh-mcp` | Fail-closed JSON-RPC 2.0 stdio MCP server framework (`McpServer`, `McpToolDefinition`, `McpSanitizer`) reusable across Rigmesh and external PHP apps |
 | **3** | `components/rigmesh-web` | RFC 6455 WebSocket framing (`WsFrameCodec`), loopback/LAN `HostClassifier`, binary viewer control/media codec (`ViewerControlCodec`), and hardened `LoopbackAuthHelper` |
 | **3** | `components/rigmesh-stream-avatar` | Opt-in loopback-only `RM01` Stream Avatar control bridge (`StreamAvatarBridge`, `LoopbackRm01ClientInterface`, `LoopbackRm01Client`) with secret/media scrubbing and DiscordPHP router wiring |
+| **3** | `components/rigmesh-doctor` | Fail-closed host & mesh diagnostic and self-healing runner (`DoctorRunner`, `StateIntegrityCheck`, `AuditChainCheck`, `StaleLocksCheck`, `GitHygieneCheck`) with risk-tiered remediation |
 
 ## Virtual Pooled GPU: Honest Boundaries
 
@@ -35,7 +41,7 @@ OS-agnostic distributed hardware-sharing and remote-control framework built on *
 
 ## Auto-Updating & Automated CI Releases
 
-- Every `rigmesh*` repository includes `.github/workflows/release.yml` to run verification tests and automatically publish SemVer GitHub Releases (with source/binary/APK artifacts, `release-manifest.json`, and `SHA256SUMS.txt`) when Conventional Commits (`feat:`, `fix:`, `perf:`, breaking changes) merge to `master`.
+- Distributable `rigmesh*` repositories include `.github/workflows/release.yml` to run verification tests and automatically publish SemVer GitHub Releases (with source/binary/APK artifacts, `release-manifest.json`, and `SHA256SUMS.txt`) when Conventional Commits (`feat:`, `fix:`, `perf:`, breaking changes) merge to `master`.
 - `rigmesh-env`'s `AutoUpdater` and `rigmesh-android`'s `GitHubApkUpdater` verify `SHA256SUMS.txt` digests before applying updates, and `AutoUpdater` rolls back automatically if a post-update health check fails.
 
 ## Quick Start (Submodule Usage)
@@ -47,7 +53,7 @@ composer install
 composer test
 ```
 
-Consume as a submodule in another project (either the full umbrella or any individual `Valgorithms/rigmesh-*` repository), e.g., Python applications use `python/src/rigmesh_client` against `Node::startLocalIpcServer()`:
+Consume as a submodule in another project (either the full umbrella or any individual `Valgorithms/rigmesh-*` repository), e.g., Python applications use `sdks/python/rigmesh_sdk` against `Node::startLocalIpcServer()`:
 
 ```bash
 git submodule add https://github.com/Valgorithms/rigmesh.git external/rigmesh

@@ -415,19 +415,23 @@ final class Node
         }
 
         $stripped = (string) preg_replace('#^tcp://#i', '', trim($uri));
+        $ipcPortSuffix = ':0';
         if (str_starts_with($stripped, '[')) {
             $close = strpos($stripped, ']');
             $ipcHost = $close !== false ? strtolower(substr($stripped, 1, $close - 1)) : '';
+            $ipcPortSuffix = $close !== false ? substr($stripped, $close + 1) : ':0';
         } else {
             $colon = strrpos($stripped, ':');
             $ipcHost = $colon !== false ? strtolower(substr($stripped, 0, $colon)) : strtolower($stripped);
+            $ipcPortSuffix = $colon !== false ? substr($stripped, $colon) : ':0';
         }
         if (!in_array($ipcHost, ['127.0.0.1', 'localhost', '::1'], true)) {
             throw new RuntimeException('Local IPC server only allows loopback bind addresses.');
         }
+        $bindUri = ($ipcHost === '::1' ? '[::1]' : '127.0.0.1') . ($ipcPortSuffix !== '' ? $ipcPortSuffix : ':0');
 
         $codec = new FrameCodec();
-        $server = new SocketServer($uri, [], $this->loop);
+        $server = new SocketServer($bindUri, [], $this->loop);
         $server->on('connection', function (ConnectionInterface $conn) use ($codec, $authToken, $runHandler): void {
             if ($this->stopped) {
                 $conn->close();
@@ -585,7 +589,8 @@ final class Node
                         return;
                     }
                     try {
-                        $entries = $this->storageStore->list((string) ($req->header['share_id'] ?? ''), (string) ($req->header['path'] ?? ''));
+                        $shareId = (string) ($req->header['share_id'] ?? $req->header['share'] ?? '');
+                        $entries = $this->storageStore->list($shareId, (string) ($req->header['path'] ?? ''));
                         $send($codec->encode(new Frame([
                             'ok' => true,
                             'entries' => array_map(static fn ($e): array => $e->toArray(), $entries),
@@ -601,7 +606,7 @@ final class Node
                     }
                     try {
                         $entry = $this->storageStore->stat(
-                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['share_id'] ?? $req->header['share'] ?? ''),
                             (string) ($req->header['path'] ?? ''),
                             (bool) ($req->header['include_hash'] ?? false),
                         );
@@ -617,7 +622,7 @@ final class Node
                     }
                     try {
                         $range = $this->storageStore->readRange(
-                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['share_id'] ?? $req->header['share'] ?? ''),
                             (string) ($req->header['path'] ?? ''),
                             max(0, (int) ($req->header['offset'] ?? 0)),
                             max(0, (int) ($req->header['length'] ?? 1_048_576)),
@@ -640,7 +645,7 @@ final class Node
                         return;
                     }
                     try {
-                        $shareId = (string) ($req->header['share_id'] ?? '');
+                        $shareId = (string) ($req->header['share_id'] ?? $req->header['share'] ?? '');
                         $path = (string) ($req->header['path'] ?? '');
                         $payload = $req->payload;
                         $begin = $this->storageStore->beginUpload($shareId, $path, strlen($payload), hash('sha256', $payload));
@@ -661,7 +666,7 @@ final class Node
                     }
                     try {
                         $deleted = $this->storageStore->delete(
-                            (string) ($req->header['share_id'] ?? ''),
+                            (string) ($req->header['share_id'] ?? $req->header['share'] ?? ''),
                             (string) ($req->header['path'] ?? ''),
                             (bool) ($req->header['recursive'] ?? false),
                         );
@@ -988,7 +993,7 @@ final class Node
                     $capReq = is_array($rawReq) ? CapabilityRequirement::fromArray($rawReq) : new CapabilityRequirement();
                     $spec = new WorkloadSpec(id: $wid, capabilityRequirement: $capReq);
                     $localRunner = $runHandler !== null
-                        ? static fn (string $bytes): string => $runHandler($wid, $bytes)
+                        ? static fn (string $bytes): string|Frame|PromiseInterface => $runHandler($wid, $bytes)
                         : null;
                     $preferScore = (bool) ($req->header['prefer_higher_score'] ?? false);
                     $this->delegateWorkload($spec, $req->payload, $localRunner, $capReq, null, $preferScore)->then(
@@ -3011,198 +3016,254 @@ final class Node
             $localFailed = false;
             $activePlan = $plan;
 
-            if ($plan->executeLocally && !$plan->degradedLocalFallback && $localRunner !== null) {
-                try {
-                    $out = $localRunner($payload);
-                    $attempts[] = [
-                        'peer_id' => $localProfile->peerId,
-                        'target' => 'local',
-                        'ok' => true,
-                    ];
-
-                    return resolve([
-                        'ok' => true,
-                        'result' => $out,
-                        'executed_on' => 'local',
-                        'executed_peer_id' => $localProfile->peerId,
-                        'delegated_due_to_local_incapability' => false,
-                        'local_failed_at_runtime' => false,
-                        'degraded_local_fallback' => false,
-                        'attempts' => $attempts,
-                        'plan' => $plan->toArray(),
-                    ]);
-                } catch (Throwable $e) {
-                    $localFailed = true;
-                    $attempts[] = [
-                        'peer_id' => $localProfile->peerId,
-                        'target' => 'local',
-                        'ok' => false,
-                        'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
-                    ];
-                    $activePlan = $this->delegationPlanner->plan(
-                        spec: $effectiveSpec,
-                        localProfile: $localProfile,
-                        remoteProfiles: $trustedRemotes,
-                        excludedPeerIds: $excluded,
-                        localFailedAtRuntime: true,
-                        requiredScope: CapabilityScope::Compute,
-                        preferHigherCapabilityScore: $preferHigherCapabilityScore,
-                    );
+            $invokeLocal = static function () use ($localRunner, $payload): PromiseInterface {
+                if ($localRunner === null) {
+                    return reject(new RuntimeException('no local runner configured'));
                 }
-            }
+                try {
+                    $raw = $localRunner($payload);
+                } catch (Throwable $e) {
+                    return reject($e);
+                }
+                $promise = $raw instanceof PromiseInterface ? $raw : resolve($raw);
 
-            $targets = $activePlan->rankedPeerIds;
-            $tryNext = function (int $idx) use (
-                &$tryNext,
+                return $promise->then(static function (mixed $val): string {
+                    if ($val instanceof Frame) {
+                        if (isset($val->header['error']) || ($val->header['ok'] ?? true) === false) {
+                            throw new RuntimeException((string) ($val->header['error'] ?? 'local worker returned error frame'));
+                        }
+
+                        return $val->payload;
+                    }
+
+                    return (string) $val;
+                });
+            };
+
+            $runRemoteChain = function (\Valgorithms\Rigmesh\Placement\DelegationPlan $activePlan, bool $localFailed) use (
                 &$attempts,
-                $targets,
                 $effectiveSpec,
                 $req,
                 $payload,
                 $localRunner,
+                $invokeLocal,
                 $localProfile,
                 $plan,
-                $activePlan,
-                $localFailed,
                 $now
             ): PromiseInterface {
-                if ($idx >= count($targets)) {
-                    if ($req->allowDegradedLocalFallback && $localRunner !== null && !$localFailed) {
-                        try {
-                            $out = $localRunner($payload);
+                $targets = $activePlan->rankedPeerIds;
+                $tryNext = function (int $idx) use (
+                    &$tryNext,
+                    &$attempts,
+                    $targets,
+                    $effectiveSpec,
+                    $req,
+                    $payload,
+                    $localRunner,
+                    $invokeLocal,
+                    $localProfile,
+                    $plan,
+                    $activePlan,
+                    $localFailed,
+                    $now
+                ): PromiseInterface {
+                    if ($idx >= count($targets)) {
+                        $buildFailure = static fn (): array => [
+                            'ok' => false,
+                            'result' => '',
+                            'executed_on' => 'none',
+                            'executed_peer_id' => null,
+                            'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
+                            'local_failed_at_runtime' => $localFailed,
+                            'degraded_local_fallback' => false,
+                            'error' => PrivacySanitizer::sanitizeString(
+                                $targets === [] ? $activePlan->reason : 'All capable remote peers failed during execution.'
+                            ),
+                            'attempts' => $attempts,
+                            'plan' => $activePlan->toArray(),
+                        ];
+
+                        if ($req->allowDegradedLocalFallback && $localRunner !== null && !$localFailed) {
+                            return $invokeLocal()->then(
+                                static function (string $out) use (&$attempts, $localProfile, $plan, $activePlan): array {
+                                    $attempts[] = [
+                                        'peer_id' => $localProfile->peerId,
+                                        'target' => 'degraded-local-fallback',
+                                        'ok' => true,
+                                    ];
+
+                                    return [
+                                        'ok' => true,
+                                        'result' => $out,
+                                        'executed_on' => 'degraded-local-fallback',
+                                        'executed_peer_id' => $localProfile->peerId,
+                                        'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
+                                        'local_failed_at_runtime' => false,
+                                        'degraded_local_fallback' => true,
+                                        'attempts' => $attempts,
+                                        'plan' => $activePlan->toArray(),
+                                    ];
+                                },
+                                static function (Throwable $e) use (&$attempts, $localProfile, $buildFailure): array {
+                                    $attempts[] = [
+                                        'peer_id' => $localProfile->peerId,
+                                        'target' => 'degraded-local-fallback',
+                                        'ok' => false,
+                                        'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                                    ];
+
+                                    return $buildFailure();
+                                },
+                            );
+                        }
+
+                        return resolve($buildFailure());
+                    }
+
+                    $peerId = $targets[$idx];
+                    if (!$this->trustStore->isTrusted($peerId)) {
+                        $attempts[] = [
+                            'peer_id' => $peerId,
+                            'target' => 'remote',
+                            'ok' => false,
+                            'error' => 'peer untrusted or revoked',
+                        ];
+
+                        return $tryNext($idx + 1);
+                    }
+
+                    $transport = $this->peerDirectory->transportFor($peerId);
+                    if ($transport === null) {
+                        $attempts[] = [
+                            'peer_id' => $peerId,
+                            'target' => 'remote',
+                            'ok' => false,
+                            'error' => 'missing peer transport',
+                        ];
+
+                        return $tryNext($idx + 1);
+                    }
+
+                    $header = [
+                        'op' => 'run',
+                        'workload_id' => $effectiveSpec->id,
+                    ];
+                    if (!$req->isEmpty()) {
+                        $header['capability_requirement'] = $req->toArray();
+                    }
+
+                    return $transport->sendFrame(new Frame($header, $payload))->then(
+                        function (Frame $reply) use (
+                            &$attempts,
+                            $tryNext,
+                            $idx,
+                            $peerId,
+                            $plan,
+                            $activePlan,
+                            $localFailed,
+                            $now
+                        ): PromiseInterface {
+                            if (isset($reply->header['error'])) {
+                                $err = PrivacySanitizer::sanitizeString((string) $reply->header['error']);
+                                $attempts[] = [
+                                    'peer_id' => $peerId,
+                                    'target' => 'remote',
+                                    'ok' => false,
+                                    'error' => $err,
+                                ];
+                                $this->peerDirectory->markPeerFailure($peerId, 30.0, $now);
+
+                                return $tryNext($idx + 1);
+                            }
+
+                            $this->peerDirectory->clearPeerCooldown($peerId);
                             $attempts[] = [
-                                'peer_id' => $localProfile->peerId,
-                                'target' => 'degraded-local-fallback',
+                                'peer_id' => $peerId,
+                                'target' => 'remote',
                                 'ok' => true,
                             ];
 
                             return resolve([
                                 'ok' => true,
-                                'result' => $out,
-                                'executed_on' => 'degraded-local-fallback',
-                                'executed_peer_id' => $localProfile->peerId,
-                                'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
-                                'local_failed_at_runtime' => false,
-                                'degraded_local_fallback' => true,
+                                'result' => $reply->payload,
+                                'executed_on' => 'remote',
+                                'executed_peer_id' => $peerId,
+                                'delegated_due_to_local_incapability' => $plan->delegatedDueToLocalIncapability,
+                                'local_failed_at_runtime' => $localFailed,
+                                'degraded_local_fallback' => false,
                                 'attempts' => $attempts,
                                 'plan' => $activePlan->toArray(),
                             ]);
-                        } catch (Throwable $e) {
-                            $attempts[] = [
-                                'peer_id' => $localProfile->peerId,
-                                'target' => 'degraded-local-fallback',
-                                'ok' => false,
-                                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
-                            ];
-                        }
-                    }
-
-                    return resolve([
-                        'ok' => false,
-                        'result' => '',
-                        'executed_on' => 'none',
-                        'executed_peer_id' => null,
-                        'delegated_due_to_local_incapability' => !$plan->localEvaluation->capable,
-                        'local_failed_at_runtime' => $localFailed,
-                        'degraded_local_fallback' => false,
-                        'error' => PrivacySanitizer::sanitizeString(
-                            $targets === [] ? $activePlan->reason : 'All capable remote peers failed during execution.'
-                        ),
-                        'attempts' => $attempts,
-                        'plan' => $activePlan->toArray(),
-                    ]);
-                }
-
-                $peerId = $targets[$idx];
-                if (!$this->trustStore->isTrusted($peerId)) {
-                    $attempts[] = [
-                        'peer_id' => $peerId,
-                        'target' => 'remote',
-                        'ok' => false,
-                        'error' => 'peer untrusted or revoked',
-                    ];
-
-                    return $tryNext($idx + 1);
-                }
-
-                $transport = $this->peerDirectory->transportFor($peerId);
-                if ($transport === null) {
-                    $attempts[] = [
-                        'peer_id' => $peerId,
-                        'target' => 'remote',
-                        'ok' => false,
-                        'error' => 'missing peer transport',
-                    ];
-
-                    return $tryNext($idx + 1);
-                }
-
-                $header = [
-                    'op' => 'run',
-                    'workload_id' => $effectiveSpec->id,
-                ];
-                if (!$req->isEmpty()) {
-                    $header['capability_requirement'] = $req->toArray();
-                }
-
-                return $transport->sendFrame(new Frame($header, $payload))->then(
-                    function (Frame $reply) use (
-                        &$attempts,
-                        $tryNext,
-                        $idx,
-                        $peerId,
-                        $plan,
-                        $activePlan,
-                        $localFailed,
-                        $now
-                    ): PromiseInterface {
-                        if (isset($reply->header['error'])) {
-                            $err = PrivacySanitizer::sanitizeString((string) $reply->header['error']);
+                        },
+                        function (Throwable $e) use (&$attempts, $tryNext, $idx, $peerId, $now): PromiseInterface {
                             $attempts[] = [
                                 'peer_id' => $peerId,
                                 'target' => 'remote',
                                 'ok' => false,
-                                'error' => $err,
+                                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
                             ];
                             $this->peerDirectory->markPeerFailure($peerId, 30.0, $now);
 
                             return $tryNext($idx + 1);
                         }
+                    );
+                };
 
-                        $this->peerDirectory->clearPeerCooldown($peerId);
+                return $tryNext(0);
+            };
+
+            if ($plan->executeLocally && !$plan->degradedLocalFallback && $localRunner !== null) {
+                return $invokeLocal()->then(
+                    static function (string $out) use (&$attempts, $localProfile, $plan): array {
                         $attempts[] = [
-                            'peer_id' => $peerId,
-                            'target' => 'remote',
+                            'peer_id' => $localProfile->peerId,
+                            'target' => 'local',
                             'ok' => true,
                         ];
 
-                        return resolve([
+                        return [
                             'ok' => true,
-                            'result' => $reply->payload,
-                            'executed_on' => 'remote',
-                            'executed_peer_id' => $peerId,
-                            'delegated_due_to_local_incapability' => $plan->delegatedDueToLocalIncapability,
-                            'local_failed_at_runtime' => $localFailed,
+                            'result' => $out,
+                            'executed_on' => 'local',
+                            'executed_peer_id' => $localProfile->peerId,
+                            'delegated_due_to_local_incapability' => false,
+                            'local_failed_at_runtime' => false,
                             'degraded_local_fallback' => false,
                             'attempts' => $attempts,
-                            'plan' => $activePlan->toArray(),
-                        ]);
+                            'plan' => $plan->toArray(),
+                        ];
                     },
-                    function (Throwable $e) use (&$attempts, $tryNext, $idx, $peerId, $now): PromiseInterface {
+                    function (Throwable $e) use (
+                        &$attempts,
+                        $localProfile,
+                        $effectiveSpec,
+                        $trustedRemotes,
+                        $excluded,
+                        $preferHigherCapabilityScore,
+                        $runRemoteChain
+                    ): PromiseInterface {
                         $attempts[] = [
-                            'peer_id' => $peerId,
-                            'target' => 'remote',
+                            'peer_id' => $localProfile->peerId,
+                            'target' => 'local',
                             'ok' => false,
                             'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
                         ];
-                        $this->peerDirectory->markPeerFailure($peerId, 30.0, $now);
+                        $fallbackPlan = $this->delegationPlanner->plan(
+                            spec: $effectiveSpec,
+                            localProfile: $localProfile,
+                            remoteProfiles: $trustedRemotes,
+                            excludedPeerIds: $excluded,
+                            localFailedAtRuntime: true,
+                            requiredScope: CapabilityScope::Compute,
+                            preferHigherCapabilityScore: $preferHigherCapabilityScore,
+                        );
 
-                        return $tryNext($idx + 1);
-                    }
+                        return $runRemoteChain($fallbackPlan, true);
+                    },
                 );
-            };
+            }
 
-            return $tryNext(0);
+            return $runRemoteChain($plan, false);
         });
     }
 

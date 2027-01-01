@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  createClient,
   createClientFromStateDir,
   decodeSingle,
   drainFrames,
@@ -155,6 +156,41 @@ test('loopback mock round-trip with bsm.* and job.* helpers', async () => {
     assert.equal((await client.jobCancel('job_n1', 'stop')).job.state, 'canceled');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('sendRequest reassembles multi-chunk fragmented RM01 replies without quadratic concat', async () => {
+  const token = 'b'.repeat(64);
+  const bigPayload = Buffer.alloc(96 * 1024, 0x5a);
+  const server = net.createServer((socket) => {
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const { frames } = drainFrames(buf);
+      if (frames.length === 0) return;
+      const wire = encodeFrame({ ok: true, size: bigPayload.length }, bigPayload);
+      // Trickle header in tiny slices followed by 8 KiB payload slices
+      socket.write(wire.subarray(0, 5));
+      setTimeout(() => {
+        socket.write(wire.subarray(5, 19));
+        for (let off = 19; off < wire.length; off += 8192) {
+          socket.write(wire.subarray(off, Math.min(wire.length, off + 8192)));
+        }
+        socket.end();
+      }, 5);
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const client = createClient({ port, token, timeoutMs: 2000 });
+    const reply = await client.request('blob.fetch');
+    assert.equal(reply.header.ok, true);
+    assert.equal(reply.header.size, bigPayload.length);
+    assert.equal(Buffer.compare(reply.payload, bigPayload), 0);
+  } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });

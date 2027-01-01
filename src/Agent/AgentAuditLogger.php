@@ -121,13 +121,48 @@ final class AgentAuditLogger
     public function tail(int $limit = 50): array
     {
         $clamped = max(1, min(500, $limit));
-        if (is_link($this->filePath) || !is_file($this->filePath) || !is_readable($this->filePath)) {
+        if (is_link($this->filePath) || !is_file($this->filePath)) {
             return [];
         }
-        $lines = @file($this->filePath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        if (!is_array($lines) || $lines === []) {
+        $fh = @fopen($this->filePath, 'rb');
+        if (!is_resource($fh)) {
             return [];
         }
+
+        try {
+            $stat = fstat($fh);
+            $size = is_array($stat) ? (int) ($stat['size'] ?? 0) : 0;
+            if ($size <= 0) {
+                return [];
+            }
+
+            $window = min($size, max(16_384, $clamped * 512));
+            $lines = [];
+            while (true) {
+                fseek($fh, -$window, SEEK_END);
+                $chunk = stream_get_contents($fh);
+                if (!is_string($chunk) || $chunk === '') {
+                    return [];
+                }
+                if ($window < $size) {
+                    $firstNl = strpos($chunk, "\n");
+                    if ($firstNl === false) {
+                        $window = min($size, $window * 2);
+                        continue;
+                    }
+                    $chunk = substr($chunk, $firstNl + 1);
+                }
+                $rawLines = preg_split('/\r?\n/', trim($chunk)) ?: [];
+                $lines = array_values(array_filter($rawLines, static fn (string $l): bool => trim($l) !== ''));
+                if (count($lines) >= $clamped || $window >= $size) {
+                    break;
+                }
+                $window = min($size, $window * 2);
+            }
+        } finally {
+            fclose($fh);
+        }
+
         $slice = array_slice($lines, -$clamped);
         $out = [];
         foreach ($slice as $line) {
@@ -216,19 +251,34 @@ final class AgentAuditLogger
             return $zero;
         }
 
-        $readBytes = min($size, 16_384);
-        fseek($fh, -$readBytes, SEEK_END);
-        $tailChunk = stream_get_contents($fh);
-        if (!is_string($tailChunk) || trim($tailChunk) === '') {
-            return $zero;
+        $window = min($size, 16_384);
+        $lastLine = '';
+        while (true) {
+            fseek($fh, -$window, SEEK_END);
+            $tailChunk = stream_get_contents($fh);
+            if (!is_string($tailChunk)) {
+                throw new RuntimeException('Failed to read existing agent audit log tail.');
+            }
+            $trimmed = rtrim($tailChunk, "\r\n");
+            if ($trimmed === '') {
+                if ($window >= $size) {
+                    return $zero;
+                }
+                $window = min($size, $window * 2);
+                continue;
+            }
+            $nlPos = strrpos($trimmed, "\n");
+            if ($nlPos !== false) {
+                $lastLine = trim(substr($trimmed, $nlPos + 1));
+                break;
+            }
+            if ($window >= $size) {
+                $lastLine = trim($trimmed);
+                break;
+            }
+            $window = min($size, $window * 2);
         }
 
-        $lines = preg_split('/\r?\n/', trim($tailChunk));
-        if (!is_array($lines) || $lines === []) {
-            return $zero;
-        }
-
-        $lastLine = trim((string) end($lines));
         if ($lastLine === '') {
             return $zero;
         }
@@ -236,10 +286,13 @@ final class AgentAuditLogger
         try {
             $decoded = json_decode($lastLine, true, 16, JSON_THROW_ON_ERROR);
         } catch (JsonException) {
-            return $zero;
+            throw new RuntimeException('Corrupted tail entry in agent audit log.');
         }
         $lastHash = is_array($decoded) && is_string($decoded['hash'] ?? null) ? $decoded['hash'] : '';
+        if (preg_match('/^[0-9a-f]{64}$/i', $lastHash) !== 1) {
+            throw new RuntimeException('Invalid hash in tail entry of agent audit log.');
+        }
 
-        return strlen($lastHash) === 64 ? $lastHash : $zero;
+        return strtolower($lastHash);
     }
 }
