@@ -100,6 +100,11 @@ final class AgentPolicy
             'agent_file_delete',
             'agent_audio_control',
             'agent_doctor_fix' => self::TIER_OPERATOR,
+            'agent_virtual_session' => match (strtolower(trim((string) ($args['action'] ?? 'status')))) {
+                'status', 'uia_list' => self::TIER_OBSERVE,
+                'cdp_eval' => self::TIER_FULL,
+                default => self::TIER_OPERATOR,
+            },
             'agent_exec' => (($args['shell'] ?? false) === true) ? self::TIER_FULL : self::TIER_OPERATOR,
             default => self::TIER_FULL,
         };
@@ -135,6 +140,9 @@ final class AgentPolicy
             'agent_open_url',
             'agent_exec',
             'agent_doctor_fix' => CapabilityScope::Control,
+            'agent_virtual_session' => in_array(strtolower(trim((string) ($args['action'] ?? 'status'))), ['status', 'uia_list'], true)
+                ? CapabilityScope::Observe
+                : CapabilityScope::Control,
             'agent_file_list',
             'agent_file_read' => CapabilityScope::StorageRead,
             'agent_file_write' => CapabilityScope::StorageWrite,

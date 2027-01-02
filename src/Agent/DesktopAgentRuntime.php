@@ -33,6 +33,8 @@ final class DesktopAgentRuntime
 
     private int $nextSeq = 1;
 
+    private VirtualInputBackend $virtualBackend;
+
     /** @var (callable(list<string>, ?string, float): array{exit_code: int, stdout: string, stderr: string, timed_out: bool})|null */
     private $commandRunner;
 
@@ -119,6 +121,66 @@ final class DesktopAgentRuntime
     ) {
         $this->commandRunner = $commandRunner;
         $this->emergencyStopCallback = $emergencyStopCallback;
+        $this->virtualBackend = new VirtualInputBackend(
+            $this->osEnv,
+            fn (array $cmd, ?string $stdin, float $timeout): array => $this->runExternal($cmd, $stdin, $timeout),
+        );
+    }
+
+    public function virtualBackend(): VirtualInputBackend
+    {
+        return $this->virtualBackend;
+    }
+
+    /**
+     * Configure or inspect the non-intrusive virtual remote-control session
+     * (Windows HWND background input / Linux Xvfb virtual display / takeover opt-in).
+     *
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    public function virtualSession(array $args): array
+    {
+        $action = strtolower(trim((string) ($args['action'] ?? 'status')));
+
+        return match ($action) {
+            'status' => $this->virtualBackend->status(),
+            'bind_window' => $this->virtualBackend->bindWindow(
+                hwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+                title: isset($args['title']) && is_string($args['title']) ? $args['title'] : null,
+            ),
+            'unbind_window' => $this->virtualBackend->unbindWindow(),
+            'bind_cdp' => $this->virtualBackend->bindCdp((string) ($args['cdp_url'] ?? '')),
+            'cdp_eval' => $this->virtualBackend->cdpEval(
+                expression: (string) ($args['expression'] ?? ''),
+                overrideCdpUrl: isset($args['cdp_url']) && is_string($args['cdp_url']) ? $args['cdp_url'] : null,
+            ),
+            'uia_list' => $this->virtualBackend->uiaListControls(
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
+            'uia_invoke' => $this->virtualBackend->uiaAction(
+                action: 'invoke',
+                name: (string) ($args['name'] ?? ''),
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
+            'uia_set_text' => $this->virtualBackend->uiaAction(
+                action: 'set_text',
+                name: (string) ($args['name'] ?? ''),
+                text: (string) ($args['text'] ?? ''),
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
+            'start_display' => $this->virtualBackend->startVirtualDisplay(
+                display: (string) ($args['display'] ?? ':99'),
+                width: (int) ($args['width'] ?? 1280),
+                height: (int) ($args['height'] ?? 720),
+            ),
+            'stop_display' => $this->virtualBackend->stopVirtualDisplay(),
+            'set_mode' => [
+                ...$this->virtualBackend->status(),
+                'mode' => $this->virtualBackend->setMode((string) ($args['mode'] ?? VirtualInputBackend::MODE_VIRTUAL)),
+            ],
+            default => throw new InvalidArgumentException("Unsupported virtual_session action '{$action}'."),
+        };
     }
 
     public function setFileRootOverride(string $override): void
@@ -181,6 +243,8 @@ final class DesktopAgentRuntime
             'ai_autonomy_tier' => AgentPolicy::normalizeTier($activeTier),
             'emergency_stopped' => $this->policy->isEmergencyStopped(),
             'hid_mode' => $hidMode,
+            'input_mode' => $this->virtualBackend->mode(),
+            'virtual_session' => $this->virtualBackend->status(),
             'allow_clipboard' => $allowClipboard,
             'audio_available' => $this->audioServer !== null,
             'exec_allowlist_count' => count($execAllowlist),
@@ -188,6 +252,7 @@ final class DesktopAgentRuntime
                 'screenshot' => true,
                 'ui_tree' => false,
                 'input_hid' => true,
+                'virtual_input' => true,
                 'clipboard' => $allowClipboard,
                 'windows' => true,
                 'apps' => true,
@@ -296,12 +361,23 @@ final class DesktopAgentRuntime
     /**
      * @return array<string, mixed>
      */
-    public function move(float|int $x, float|int $y, int $screenWidth = 0, int $screenHeight = 0, bool $normalized = false): array
-    {
+    public function move(
+        float|int $x,
+        float|int $y,
+        int $screenWidth = 0,
+        int $screenHeight = 0,
+        bool $normalized = false,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
+    ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->move($x, $y, $normalized, $windowHandle, $virtualDisplay);
+        }
         $abs = self::toAbs65535($x, $y, $screenWidth, $screenHeight, $normalized);
         $this->emit(new HidEvent($this->seq(), $this->nowUs(), InputEventKind::PointerMoveAbs, dx: $abs['x'], dy: $abs['y']));
 
-        return ['ok' => true, 'x_abs' => $abs['x'], 'y_abs' => $abs['y'], 'provenance' => $this->injector->provenance()->value];
+        return ['ok' => true, 'x_abs' => $abs['x'], 'y_abs' => $abs['y'], 'input_mode' => 'takeover', 'provenance' => $this->injector->provenance()->value];
     }
 
     /**
@@ -315,7 +391,13 @@ final class DesktopAgentRuntime
         int $screenWidth = 0,
         int $screenHeight = 0,
         bool $normalized = false,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
     ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->click($x, $y, $button, $double, $normalized, $windowHandle, $virtualDisplay);
+        }
         $btnCode = self::parseMouseButton($button);
         $abs = self::toAbs65535($x, $y, $screenWidth, $screenHeight, $normalized);
         $this->emit(new HidEvent($this->seq(), $this->nowUs(), InputEventKind::PointerMoveAbs, dx: $abs['x'], dy: $abs['y']));
@@ -331,6 +413,7 @@ final class DesktopAgentRuntime
             'y_abs' => $abs['y'],
             'button' => strtolower(trim($button)) ?: 'left',
             'clicks' => $count,
+            'input_mode' => 'takeover',
             'provenance' => $this->injector->provenance()->value,
         ];
     }
@@ -348,7 +431,13 @@ final class DesktopAgentRuntime
         int $screenWidth = 0,
         int $screenHeight = 0,
         bool $normalized = false,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
     ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->drag($fromX, $fromY, $toX, $toY, $button, $steps, $normalized, $windowHandle, $virtualDisplay);
+        }
         $btnCode = self::parseMouseButton($button);
         $a = self::toAbs65535($fromX, $fromY, $screenWidth, $screenHeight, $normalized);
         $b = self::toAbs65535($toX, $toY, $screenWidth, $screenHeight, $normalized);
@@ -369,6 +458,7 @@ final class DesktopAgentRuntime
             'from_abs' => $a,
             'to_abs' => $b,
             'steps' => $clampedSteps,
+            'input_mode' => 'takeover',
             'provenance' => $this->injector->provenance()->value,
         ];
     }
@@ -376,20 +466,35 @@ final class DesktopAgentRuntime
     /**
      * @return array<string, mixed>
      */
-    public function scroll(int $dx = 0, int $dy = 0): array
-    {
+    public function scroll(
+        int $dx = 0,
+        int $dy = 0,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
+    ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->scroll($dx, $dy, $windowHandle, $virtualDisplay);
+        }
         $cx = max(-1200, min(1200, $dx));
         $cy = max(-1200, min(1200, $dy));
         $this->emit(new HidEvent($this->seq(), $this->nowUs(), InputEventKind::PointerWheel, wheelX: $cx, wheelY: $cy));
 
-        return ['ok' => true, 'wheel_x' => $cx, 'wheel_y' => $cy, 'provenance' => $this->injector->provenance()->value];
+        return ['ok' => true, 'wheel_x' => $cx, 'wheel_y' => $cy, 'input_mode' => 'takeover', 'provenance' => $this->injector->provenance()->value];
     }
 
     /**
      * @return array<string, mixed>
      */
-    public function typeText(string $text): array
-    {
+    public function typeText(
+        string $text,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
+    ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->typeText($text, $windowHandle, $virtualDisplay);
+        }
         if (strlen($text) > 4096) {
             throw new InvalidArgumentException('text exceeds 4096-byte limit.');
         }
@@ -419,6 +524,7 @@ final class DesktopAgentRuntime
             'ok' => true,
             'typed_chars' => $typed,
             'skipped_chars' => $skipped,
+            'input_mode' => 'takeover',
             'provenance' => $this->injector->provenance()->value,
         ];
     }
@@ -427,8 +533,15 @@ final class DesktopAgentRuntime
      * @param list<string> $keys
      * @return array<string, mixed>
      */
-    public function hotkey(array $keys): array
-    {
+    public function hotkey(
+        array $keys,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
+    ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->hotkey($keys, $windowHandle, $virtualDisplay);
+        }
         if ($keys === [] || count($keys) > 8) {
             throw new InvalidArgumentException('keys must contain between 1 and 8 key names.');
         }
@@ -451,6 +564,7 @@ final class DesktopAgentRuntime
             'ok' => true,
             'keys' => array_values($keys),
             'key_count' => count($usages),
+            'input_mode' => 'takeover',
             'provenance' => $this->injector->provenance()->value,
         ];
     }
@@ -463,8 +577,16 @@ final class DesktopAgentRuntime
     /**
      * @return array<string, mixed>
      */
-    public function captureScreenshot(int $maxWidth = 1280, int $quality = 75): array
-    {
+    public function captureScreenshot(
+        int $maxWidth = 1280,
+        int $quality = 75,
+        ?string $windowHandle = null,
+        ?string $virtualDisplay = null,
+        bool $takeover = false,
+    ): array {
+        if ($this->virtualBackend->shouldUseVirtual($takeover, $windowHandle, $virtualDisplay)) {
+            return $this->virtualBackend->captureScreenshot($maxWidth, $quality, $windowHandle, $virtualDisplay);
+        }
         $clampedWidth = max(320, min(1920, $maxWidth));
         $clampedQuality = max(30, min(90, $quality));
 
@@ -689,7 +811,7 @@ final class DesktopAgentRuntime
     public function listWindows(): array
     {
         if ($this->osEnv === OsEnvironment::Windows) {
-            $ps = 'Get-Process | Where-Object { $_.MainWindowTitle -ne "" } | Select-Object Id,ProcessName,MainWindowTitle | ConvertTo-Json -Compress';
+            $ps = 'Get-Process | Where-Object { $_.MainWindowTitle -ne "" } | Select-Object Id,ProcessName,MainWindowTitle,@{Name="Hwnd";Expression={"0x"+$_.MainWindowHandle.ToInt64().ToString("X")}} | ConvertTo-Json -Compress';
             $res = $this->runExternal(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $ps], null, 6.0);
             if ($res['exit_code'] !== 0) {
                 return ['ok' => false, 'error' => PrivacySanitizer::sanitizeString($res['stderr'] ?: 'window enumeration failed'), 'windows' => []];
@@ -702,11 +824,15 @@ final class DesktopAgentRuntime
                     if (!is_array($item)) {
                         continue;
                     }
-                    $rows[] = [
+                    $row = [
                         'id' => (string) ($item['Id'] ?? ''),
                         'app' => (string) ($item['ProcessName'] ?? ''),
                         'title' => PrivacySanitizer::sanitizeString((string) ($item['MainWindowTitle'] ?? '')),
                     ];
+                    if (is_string($item['Hwnd'] ?? null) && $item['Hwnd'] !== '' && $item['Hwnd'] !== '0x0') {
+                        $row['hwnd'] = $item['Hwnd'];
+                    }
+                    $rows[] = $row;
                 }
             }
 
