@@ -20,8 +20,9 @@ final class VirtualRemoteControlTest extends TestCase
         $commands = [];
         $runner = static function (array $cmd, ?string $stdin, float $timeout) use (&$commands): array {
             $commands[] = ['cmd' => $cmd, 'stdin' => $stdin];
-            $script = ($cmd[3] ?? '') === '-EncodedCommand'
-                ? mb_convert_encoding((string) base64_decode((string) ($cmd[4] ?? ''), true), 'UTF-8', 'UTF-16LE')
+            $encIdx = array_search('-EncodedCommand', $cmd, true);
+            $script = ($encIdx !== false && isset($cmd[$encIdx + 1]))
+                ? mb_convert_encoding((string) base64_decode((string) $cmd[$encIdx + 1], true), 'UTF-8', 'UTF-16LE')
                 : (string) ($cmd[4] ?? '');
             if ($stdin === null && str_contains($script, 'PrintWindow')) {
                 // Minimal valid JPEG SOI + SOF0 + EOI
@@ -135,9 +136,13 @@ final class VirtualRemoteControlTest extends TestCase
         VirtualInputBackend::normalizeDisplay(':0');
     }
 
-    public function testAgentPolicyAuthorizesVirtualSessionAtOperatorTier(): void
+    public function testAgentPolicyEnforcesLeastPrivilegeTiersForVirtualSession(): void
     {
-        self::assertSame(AgentPolicy::TIER_OPERATOR, AgentPolicy::requiredTierForOp('agent_virtual_session'));
+        self::assertSame(AgentPolicy::TIER_OBSERVE, AgentPolicy::requiredTierForOp('agent_virtual_session', ['action' => 'status']));
+        self::assertSame(AgentPolicy::TIER_OBSERVE, AgentPolicy::requiredTierForOp('agent_virtual_session', ['action' => 'uia_list']));
+        self::assertSame(AgentPolicy::TIER_OPERATOR, AgentPolicy::requiredTierForOp('agent_virtual_session', ['action' => 'bind_window']));
+        self::assertSame(AgentPolicy::TIER_OPERATOR, AgentPolicy::requiredTierForOp('agent_virtual_session', ['action' => 'uia_set_text']));
+        self::assertSame(AgentPolicy::TIER_FULL, AgentPolicy::requiredTierForOp('agent_virtual_session', ['action' => 'cdp_eval']));
     }
 
     public function testWindowsUiaAndLoopbackCdpVirtualActions(): void
@@ -190,5 +195,16 @@ final class VirtualRemoteControlTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         VirtualInputBackend::normalizeLoopbackCdpUrl('http://192.168.1.50:9222');
+    }
+
+    public function testCdpEvalRejectsNulBytes(): void
+    {
+        $backend = new VirtualInputBackend(
+            OsEnvironment::Windows,
+            static fn (): array => ['exit_code' => 0, 'stdout' => '', 'stderr' => '', 'timed_out' => false],
+        );
+        $backend->bindCdp('http://127.0.0.1:9222');
+        $this->expectException(InvalidArgumentException::class);
+        $backend->cdpEval("1 + 1\0");
     }
 }

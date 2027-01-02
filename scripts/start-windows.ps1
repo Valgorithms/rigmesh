@@ -12,10 +12,31 @@ param(
     [int]$StreamBitrate = 4000,
     [switch]$NoAutoUpdate,
     [int]$UpdateIntervalSeconds = 300,
-    [switch]$SkipStartupUpdate
+    [switch]$SkipStartupUpdate,
+    [switch]$NoElevate
 )
 
 $ErrorActionPreference = 'Stop'
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin -and -not $NoElevate) {
+    $fwdArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+    foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+        if ($kv.Value -is [switch]) {
+            if ($kv.Value.IsPresent) { $fwdArgs += "-$($kv.Key)" }
+        } else {
+            $fwdArgs += "-$($kv.Key)"
+            $fwdArgs += [string]$kv.Value
+        }
+    }
+    try {
+        Write-Host 'Requesting Administrator privileges via UAC so Rigmesh can run elevated background operations...'
+        $elev = Start-Process -FilePath 'powershell.exe' -ArgumentList $fwdArgs -Verb RunAs -PassThru -Wait
+        exit $elev.ExitCode
+    } catch {
+        Write-Host "Warning: UAC elevation was cancelled or unavailable ($($_.Exception.Message)); continuing without Administrator privileges."
+    }
+}
 
 function Resolve-Php86 {
     foreach ($candidate in @(

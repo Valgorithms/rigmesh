@@ -4,6 +4,8 @@ param(
     [string]$RepoUrl = 'https://github.com/Valgorithms/rigmesh.git',
     [switch]$EnableAutoUpdateTask,
     [switch]$DisableAutoUpdateTask,
+    [switch]$DisableElevatedWorkerTask,
+    [switch]$NoElevate,
     [int]$UpdateIntervalMinutes = 15,
     [int]$UpdateIntervalHours = 0,
     [switch]$IncludeVgpuIcd,
@@ -271,6 +273,55 @@ if (-not $DisableAutoUpdateTask) {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName 'RigmeshAutoUpdate' -Action $action -Trigger @($triggerLogon, $triggerRepeat) -Settings $settings -Force | Out-Null
     Write-Host "Registered per-user scheduled task 'RigmeshAutoUpdate' (logon + every $effectiveMinutes minute(s))."
+}
+
+if (-not $DisableElevatedWorkerTask) {
+    $workerLauncher = Join-Path $InstallDir 'scripts\launch-worker.vbs'
+    if (Test-Path $workerLauncher) {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $registerCmd = {
+            param([string]$Launcher, [string]$WorkDir, [string]$User)
+            $wAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$Launcher`" -NoAutoUpdate -SkipStartupUpdate -NoElevate" -WorkingDirectory $WorkDir
+            $wTrigger = New-ScheduledTaskTrigger -AtLogOn -User $User
+            $wPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
+            $wSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+            Register-ScheduledTask -TaskName 'RigmeshWorker' -Action $wAction -Trigger $wTrigger -Principal $wPrincipal -Settings $wSettings -Force | Out-Null
+        }
+        if ($isAdmin) {
+            & $registerCmd $workerLauncher $InstallDir $env:USERNAME
+            Write-Host "Registered elevated scheduled task 'RigmeshWorker' (AtLogOn, RunLevel=Highest, hidden background)."
+        } elseif (-not $NoElevate) {
+            try {
+                Write-Host 'Requesting Administrator approval via UAC to register elevated background RigmeshWorker task...'
+                $tmpReg = Join-Path $env:TEMP ('rigmesh-reg-worker-' + [guid]::NewGuid().ToString('N') + '.ps1')
+                $safeLauncher = $workerLauncher.Replace("'", "''")
+                $safeDir = $InstallDir.Replace("'", "''")
+                $safeUser = $env:USERNAME.Replace("'", "''")
+                @"
+`$ErrorActionPreference = 'Stop'
+`$wAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '"$safeLauncher" -NoAutoUpdate -SkipStartupUpdate -NoElevate' -WorkingDirectory '$safeDir'
+`$wTrigger = New-ScheduledTaskTrigger -AtLogOn -User '$safeUser'
+`$wPrincipal = New-ScheduledTaskPrincipal -UserId '$safeUser' -LogonType Interactive -RunLevel Highest
+`$wSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'RigmeshWorker' -Action `$wAction -Trigger `$wTrigger -Principal `$wPrincipal -Settings `$wSettings -Force | Out-Null
+"@ | Set-Content -Path $tmpReg -Encoding UTF8
+                try {
+                    $elevProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmpReg) -Verb RunAs -PassThru -Wait
+                    if ($elevProc.ExitCode -eq 0) {
+                        Write-Host "Registered elevated scheduled task 'RigmeshWorker' (AtLogOn, RunLevel=Highest, hidden background)."
+                    } else {
+                        Write-Host "Warning: elevated RigmeshWorker task registration exited with code $($elevProc.ExitCode)."
+                    }
+                } finally {
+                    Remove-Item -Force -ErrorAction SilentlyContinue $tmpReg
+                }
+            } catch {
+                Write-Host "Warning: UAC elevation cancelled or unavailable; RigmeshWorker elevated task not registered ($($_.Exception.Message))."
+            }
+        } else {
+            Write-Host 'Skipped elevated RigmeshWorker task registration (-NoElevate specified).'
+        }
+    }
 }
 
 if ($VerifyCapabilities -or $installedFfmpeg) {

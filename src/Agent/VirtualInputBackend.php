@@ -221,10 +221,21 @@ final class VirtualInputBackend
             throw new InvalidArgumentException('Provide a valid window_handle or title (1-200 chars).');
         }
 
-        $safe = str_replace("'", "''", $needle);
-        $ps = "\$p=Get-Process | Where-Object { \$_.MainWindowHandle -ne 0 -and \$_.MainWindowTitle -like '*{$safe}*' } | Select-Object -First 1 Id,ProcessName,MainWindowTitle,MainWindowHandle;"
-            . 'if($p){[pscustomobject]@{hwnd=("0x"+$p.MainWindowHandle.ToInt64().ToString("X"));title=$p.MainWindowTitle;pid=$p.Id} | ConvertTo-Json -Compress}';
-        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $ps], null, 6.0);
+        $payload = json_encode(['title' => $needle], JSON_THROW_ON_ERROR);
+        $ps = <<<'PS'
+$ErrorActionPreference='Stop'
+$p = ([Console]::In.ReadToEnd()) | ConvertFrom-Json
+$needle = [string]$p.title
+$proc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$needle*" } | Select-Object -First 1 Id,ProcessName,MainWindowTitle,MainWindowHandle
+if ($proc) {
+    [pscustomobject]@{
+        hwnd = ("0x" + $proc.MainWindowHandle.ToInt64().ToString("X"))
+        title = $proc.MainWindowTitle
+        pid = $proc.Id
+    } | ConvertTo-Json -Compress
+}
+PS;
+        $res = ($this->commandRunner)(self::psCommand($ps), $payload, 6.0);
         if ($res['exit_code'] !== 0 || trim($res['stdout']) === '') {
             return [
                 'ok' => false,
@@ -320,7 +331,7 @@ foreach (\$el in \$all) {
 }
 \$rows | ConvertTo-Json -Compress
 PS;
-        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], null, 8.0);
+        $res = ($this->commandRunner)(self::psCommand($ps), null, 8.0);
         if ($res['exit_code'] !== 0) {
             return ['ok' => false, 'window_handle' => $hwnd, 'controls' => [], 'error' => PrivacySanitizer::sanitizeString(trim($res['stderr']) ?: 'UIA enumeration failed.'), 'provenance' => Provenance::Measured->value];
         }
@@ -379,7 +390,7 @@ if ($p.action -eq 'set_text') {
     }
 }
 PS;
-        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], $payload, 8.0);
+        $res = ($this->commandRunner)(self::psCommand($ps), $payload, 8.0);
         if ($res['exit_code'] !== 0) {
             return ['ok' => false, 'window_handle' => $hwnd, 'input_mode' => 'virtual-uia', 'error' => PrivacySanitizer::sanitizeString(trim($res['stderr']) ?: "UIA {$act} failed."), 'provenance' => Provenance::Measured->value];
         }
@@ -395,6 +406,9 @@ PS;
      */
     public function cdpEval(string $expression, ?string $overrideCdpUrl = null): array
     {
+        if (trim($expression) === '' || strlen($expression) > 8192 || str_contains($expression, "\0")) {
+            throw new InvalidArgumentException('CDP expression must be 1-8192 bytes and contain no NUL bytes.');
+        }
         $baseUrl = $overrideCdpUrl !== null && trim($overrideCdpUrl) !== ''
             ? self::normalizeLoopbackCdpUrl($overrideCdpUrl)
             : $this->cdpUrl;
@@ -403,8 +417,19 @@ PS;
         }
         $payload = json_encode(['base_url' => $baseUrl, 'expression' => $expression], JSON_THROW_ON_ERROR);
         $py = <<<'PY'
-import json, sys, urllib.request, socket, hashlib, base64, struct
+import json, sys, urllib.request, socket, base64, struct
 from urllib.parse import urlparse
+
+MAX_FRAME_BYTES = 524288
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError("Unexpected EOF reading CDP frame.")
+        buf.extend(chunk)
+    return bytes(buf)
 
 req = json.loads(sys.stdin.read())
 with urllib.request.urlopen(req["base_url"] + "/json/list", timeout=4) as r:
@@ -413,36 +438,57 @@ ws_url = next((t.get("webSocketDebuggerUrl") for t in targets if t.get("type") =
 if not ws_url:
     raise SystemExit("No debuggable CDP page target found.")
 u = urlparse(ws_url)
+if u.hostname not in ("127.0.0.1", "localhost", "::1"):
+    raise SystemExit("Refusing non-loopback CDP WebSocket target.")
 s = socket.create_connection((u.hostname, u.port), timeout=5)
-key = base64.b64encode(b"rigmesh-cdp-key!").decode()
-hs = f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-s.sendall(hs.encode())
-resp = b""
-while b"\r\n\r\n" not in resp:
-    resp += s.recv(4096)
-msg = json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": req["expression"], "returnByValue": True, "awaitPromise": True}}).encode()
-mask = b"\x12\x34\x56\x78"
-hdr = bytearray([0x81])
-n = len(msg)
-if n < 126:
-    hdr.append(0x80 | n)
-elif n < 65536:
-    hdr.append(0x80 | 126); hdr.extend(struct.pack("!H", n))
-else:
-    hdr.append(0x80 | 127); hdr.extend(struct.pack("!Q", n))
-hdr.extend(mask)
-masked = bytes(b ^ mask[i % 4] for i, b in enumerate(msg))
-s.sendall(bytes(hdr) + masked)
-raw = s.recv(65536)
-s.close()
-ln = raw[1] & 0x7F
-off = 2
-if ln == 126:
-    ln = struct.unpack("!H", raw[2:4])[0]; off = 4
-elif ln == 127:
-    ln = struct.unpack("!Q", raw[2:10])[0]; off = 10
-data = json.loads(raw[off:off+ln].decode("utf-8"))
-print(json.dumps(data.get("result", {}).get("result", {})))
+s.settimeout(5)
+try:
+    key = base64.b64encode(b"rigmesh-cdp-key!").decode()
+    hs = f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    s.sendall(hs.encode())
+    resp = b""
+    while b"\r\n\r\n" not in resp:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise RuntimeError("CDP WebSocket handshake closed.")
+        resp += chunk
+        if len(resp) > 16384:
+            raise RuntimeError("CDP handshake header too large.")
+    if not resp.startswith(b"HTTP/1.1 101"):
+        raise RuntimeError("CDP WebSocket upgrade rejected.")
+    msg = json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": req["expression"], "returnByValue": True, "awaitPromise": True}}).encode()
+    mask = b"\x12\x34\x56\x78"
+    hdr = bytearray([0x81])
+    n = len(msg)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr.append(0x80 | 126); hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(0x80 | 127); hdr.extend(struct.pack("!Q", n))
+    hdr.extend(mask)
+    s.sendall(bytes(hdr) + bytes(b ^ mask[i % 4] for i, b in enumerate(msg)))
+    while True:
+        h2 = recv_exact(s, 2)
+        opcode = h2[0] & 0x0F
+        ln = h2[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack("!H", recv_exact(s, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack("!Q", recv_exact(s, 8))[0]
+        if ln > MAX_FRAME_BYTES:
+            raise RuntimeError("CDP response exceeds 512 KiB limit.")
+        body = recv_exact(s, ln) if ln > 0 else b""
+        if opcode == 0x8:
+            raise RuntimeError("CDP WebSocket closed before reply.")
+        if opcode == 0x9:
+            continue
+        data = json.loads(body.decode("utf-8"))
+        if data.get("id") == 1:
+            print(json.dumps(data.get("result", {}).get("result", {})))
+            break
+finally:
+    s.close()
 PY;
         $cmd = $this->osEnv === OsEnvironment::Windows ? ['py', '-c', $py] : ['python3', '-c', $py];
         $res = ($this->commandRunner)($cmd, $payload, 8.0);
@@ -508,7 +554,7 @@ PY;
      */
     public function stopVirtualDisplay(): array
     {
-        if ($this->xvfbPid !== null && $this->xvfbPid > 0) {
+        if ($this->xvfbPid !== null && $this->xvfbPid > 1) {
             ($this->commandRunner)(['kill', (string) $this->xvfbPid], null, 3.0);
         }
         $this->virtualDisplay = null;
@@ -769,7 +815,7 @@ PY;
             $hwnd = $this->resolveHwnd($overrideHwnd);
             $hwndInt = hexdec(substr($hwnd, 2));
             $ps = self::buildWin32PrintWindowScript((int) $hwndInt, $clampedWidth);
-            $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], null, 8.0);
+            $res = ($this->commandRunner)(self::psCommand($ps), null, 8.0);
             if ($res['exit_code'] !== 0 || trim($res['stdout']) === '') {
                 return [
                     'ok' => false,
@@ -787,6 +833,15 @@ PY;
                     'input_mode' => 'virtual-hwnd',
                     'window_handle' => $hwnd,
                     'provenance' => Provenance::Untested->value,
+                ];
+            }
+            if (strlen($raw) > DesktopAgentRuntime::MAX_SCREENSHOT_BYTES) {
+                return [
+                    'ok' => false,
+                    'error' => 'Captured screenshot exceeds 1.5 MB limit; retry with smaller max_width or quality.',
+                    'input_mode' => 'virtual-hwnd',
+                    'window_handle' => $hwnd,
+                    'provenance' => Provenance::Measured->value,
                 ];
             }
             $dims = DesktopAgentRuntime::parseJpegDimensions($raw);
@@ -826,6 +881,15 @@ PY;
             ];
         }
         $raw = $res['stdout'];
+        if (strlen($raw) > DesktopAgentRuntime::MAX_SCREENSHOT_BYTES) {
+            return [
+                'ok' => false,
+                'error' => 'Captured screenshot exceeds 1.5 MB limit; retry with smaller max_width or quality.',
+                'input_mode' => 'virtual-xvfb',
+                'display' => $display,
+                'provenance' => Provenance::Measured->value,
+            ];
+        }
         $dims = DesktopAgentRuntime::parseJpegDimensions($raw);
 
         return [
@@ -925,7 +989,7 @@ PY;
         $payload['action'] = $action;
         $json = json_encode($payload, JSON_THROW_ON_ERROR);
         $ps = self::buildWin32PostMessageScript();
-        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], $json, 8.0);
+        $res = ($this->commandRunner)(self::psCommand($ps), $json, 8.0);
 
         if ($res['exit_code'] !== 0) {
             return [
@@ -946,28 +1010,64 @@ PY;
         ];
     }
 
+    /**
+     * @return list<string>
+     */
+    private static function psCommand(string $script): array
+    {
+        return ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', self::encodePsCommand($script)];
+    }
+
     private static function encodePsCommand(string $script): string
     {
         return base64_encode(mb_convert_encoding($script, 'UTF-16LE', 'UTF-8'));
     }
 
-    private static function buildWin32PostMessageScript(): string
+    /**
+     * PowerShell snippet that loads a cached compiled Win32 helper assembly
+     * (avoiding per-call csc.exe compilation overhead) or compiles it once
+     * atomically into %LOCALAPPDATA%\Rigmesh\cache\RmVirtHelper_v1.dll.
+     */
+    private static function win32HelperLoaderPs(): string
     {
         return <<<'PS'
-$ErrorActionPreference='Stop'
-$raw=[Console]::In.ReadToEnd()
-$p=$raw | ConvertFrom-Json
-Add-Type -TypeDefinition @"
+$cacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Rigmesh\cache' } else { $env:TEMP }
+$dllPath = Join-Path $cacheDir 'RmVirtHelper_v1.dll'
+if (Test-Path $dllPath) {
+    try { Add-Type -Path $dllPath } catch { Remove-Item -Force -ErrorAction SilentlyContinue $dllPath }
+}
+if (-not ([System.Management.Automation.PSTypeName]'RmVirtWin').Type) {
+    $src = @"
 using System;
 using System.Runtime.InteropServices;
 public static class RmVirtWin {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     public static IntPtr MakeLParam(int x, int y) { return (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF)); }
 }
 "@
+    try {
+        if (-not (Test-Path $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+        $tmpDll = Join-Path $cacheDir ('RmVirtHelper_v1_' + [guid]::NewGuid().ToString('N') + '.dll')
+        Add-Type -TypeDefinition $src -OutputAssembly $tmpDll -OutputType Library
+        try { Move-Item -Path $tmpDll -Destination $dllPath -Force } catch { Remove-Item -Force -ErrorAction SilentlyContinue $tmpDll }
+        Add-Type -Path $dllPath
+    } catch {
+        Add-Type -TypeDefinition $src
+    }
+}
+PS;
+    }
+
+    private static function buildWin32PostMessageScript(): string
+    {
+        $loader = self::win32HelperLoaderPs();
+
+        return "\$ErrorActionPreference='Stop'\n\$raw=[Console]::In.ReadToEnd()\n\$p=\$raw | ConvertFrom-Json\n{$loader}\n" . <<<'PS'
 $h=[IntPtr][long]$p.hwnd
 if (-not [RmVirtWin]::IsWindow($h)) { throw "Target HWND is no longer valid." }
 $rc = New-Object RmVirtWin+RECT
@@ -1042,27 +1142,21 @@ PS;
 
     private static function buildWin32PrintWindowScript(int $hwndInt, int $maxWidth): string
     {
+        $loader = self::win32HelperLoaderPs();
+
         return <<<PS
 \$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class RmCap {
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
-}
-"@
+{$loader}
 \$h = [IntPtr][long]{$hwndInt}
-\$r = New-Object RmCap+RECT
-if (-not [RmCap]::GetWindowRect(\$h, [ref]\$r)) { exit 1 }
-\$w = [Math]::Max(1, \$r.R - \$r.L)
-\$hh = [Math]::Max(1, \$r.B - \$r.T)
+\$r = New-Object RmVirtWin+RECT
+if (-not [RmVirtWin]::GetWindowRect(\$h, [ref]\$r)) { exit 1 }
+\$w = [Math]::Max(1, \$r.Right - \$r.Left)
+\$hh = [Math]::Max(1, \$r.Bottom - \$r.Top)
 \$bmp = New-Object System.Drawing.Bitmap(\$w, \$hh)
 \$g = [System.Drawing.Graphics]::FromImage(\$bmp)
 \$hdc = \$g.GetHdc()
-[void][RmCap]::PrintWindow(\$h, \$hdc, 2)
+[void][RmVirtWin]::PrintWindow(\$h, \$hdc, 2)
 \$g.ReleaseHdc(\$hdc)
 \$nw = [Math]::Min({$maxWidth}, \$w)
 \$nh = [Math]::Max(1, [int][Math]::Round(\$hh * (\$nw / [double]\$w)))
