@@ -396,10 +396,10 @@ final class AgentControlAndMcpTest extends TestCase
         $baseList = json_decode((string) $baseline->handleLine('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'), true);
         self::assertCount(8, $baseList['result']['tools']);
 
-        // Agent-enabled MCP server exposes 8 + 30 = 38 tools.
+        // Agent-enabled MCP server exposes 8 + 31 = 39 tools.
         $mcp = RigmeshMcpServer::fromNode($node, null, $ctrlState, null, null, null, $meshClient);
         $agentList = json_decode((string) $mcp->handleLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}'), true);
-        self::assertCount(38, $agentList['result']['tools']);
+        self::assertCount(39, $agentList['result']['tools']);
 
         try {
             // Probe mesh over encrypted RM01 TCP.
