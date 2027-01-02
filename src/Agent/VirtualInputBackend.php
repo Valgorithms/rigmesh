@@ -27,6 +27,7 @@ final class VirtualInputBackend
     private string $mode = self::MODE_VIRTUAL;
     private ?string $targetHwnd = null;
     private ?string $targetTitle = null;
+    private ?string $cdpUrl = null;
     private ?string $virtualDisplay = null;
     private int $virtualWidth = 1280;
     private int $virtualHeight = 720;
@@ -156,6 +157,7 @@ final class VirtualInputBackend
             'active' => $this->hasActiveVirtualTarget(),
             'target_hwnd' => $this->targetHwnd,
             'target_title' => $this->targetTitle,
+            'cdp_url' => $this->cdpUrl,
             'virtual_display' => $this->virtualDisplay,
             'virtual_width' => $this->virtualWidth,
             'virtual_height' => $this->virtualHeight,
@@ -252,6 +254,204 @@ final class VirtualInputBackend
         $this->targetTitle = null;
 
         return $this->status();
+    }
+
+    /**
+     * Bind a local loopback Chrome DevTools Protocol (CDP) endpoint for
+     * background Electron/Chromium automation (e.g. http://127.0.0.1:9222).
+     *
+     * @return array<string, mixed>
+     */
+    public function bindCdp(string $cdpUrl): array
+    {
+        $norm = self::normalizeLoopbackCdpUrl($cdpUrl);
+        $this->cdpUrl = $norm;
+        $this->mode = self::MODE_VIRTUAL;
+
+        return $this->status();
+    }
+
+    public static function normalizeLoopbackCdpUrl(string $url): string
+    {
+        $trimmed = rtrim(trim($url), '/');
+        $parts = parse_url($trimmed);
+        if (!is_array($parts) || !in_array(strtolower((string) ($parts['scheme'] ?? '')), ['http', 'https'], true)) {
+            throw new InvalidArgumentException("Invalid CDP URL '{$url}'; expected http://127.0.0.1:<port>.");
+        }
+        $host = strtolower((string) ($parts['host'] ?? ''));
+        if (!in_array($host, ['127.0.0.1', 'localhost', '::1'], true)) {
+            throw new InvalidArgumentException("CDP URL must target loopback (127.0.0.1/localhost), got '{$host}'.");
+        }
+        $port = (int) ($parts['port'] ?? 0);
+        if ($port < 1024 || $port > 65535) {
+            throw new InvalidArgumentException("CDP URL must specify a port between 1024 and 65535.");
+        }
+
+        return strtolower((string) $parts['scheme']) . "://{$host}:{$port}";
+    }
+
+    /**
+     * List interactive Windows UI Automation controls on the bound HWND
+     * without focusing the window or moving the mouse cursor.
+     *
+     * @return array<string, mixed>
+     */
+    public function uiaListControls(?string $overrideHwnd = null): array
+    {
+        if ($this->osEnv !== OsEnvironment::Windows) {
+            return ['ok' => false, 'error' => 'UI Automation is only supported on Windows.', 'controls' => [], 'provenance' => Provenance::Untested->value];
+        }
+        $hwnd = $this->resolveHwnd($overrideHwnd);
+        $hwndInt = (int) hexdec(substr($hwnd, 2));
+        $ps = <<<PS
+\$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+\$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]{$hwndInt})
+\$all = \$root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+\$rows = @()
+foreach (\$el in \$all) {
+    \$c = \$el.Current
+    \$t = \$c.ControlType.ProgrammaticName -replace 'ControlType\.',''
+    if (\$t -match 'Edit|Button|TabItem|Document') {
+        \$pats = (\$el.GetSupportedPatterns() | ForEach-Object { \$_.ProgrammaticName -replace 'PatternIdentifiers\.Pattern','' }) -join ','
+        \$rows += [pscustomobject]@{type=\$t; name=\$c.Name; patterns=\$pats}
+    }
+    if (\$rows.Count -ge 40) { break }
+}
+\$rows | ConvertTo-Json -Compress
+PS;
+        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], null, 8.0);
+        if ($res['exit_code'] !== 0) {
+            return ['ok' => false, 'window_handle' => $hwnd, 'controls' => [], 'error' => PrivacySanitizer::sanitizeString(trim($res['stderr']) ?: 'UIA enumeration failed.'), 'provenance' => Provenance::Measured->value];
+        }
+        $decoded = json_decode(trim($res['stdout']), true);
+        $controls = is_array($decoded) ? (array_is_list($decoded) ? $decoded : [$decoded]) : [];
+
+        return ['ok' => true, 'window_handle' => $hwnd, 'input_mode' => 'virtual-uia', 'controls' => $controls, 'count' => count($controls), 'provenance' => Provenance::Measured->value];
+    }
+
+    /**
+     * Invoke a button/tab or set text on an edit control via Windows UI
+     * Automation (InvokePattern / SelectionItemPattern / ValuePattern) without
+     * stealing focus or moving the mouse cursor.
+     *
+     * @return array<string, mixed>
+     */
+    public function uiaAction(string $action, string $name = '', string $text = '', ?string $overrideHwnd = null): array
+    {
+        if ($this->osEnv !== OsEnvironment::Windows) {
+            return ['ok' => false, 'error' => 'UI Automation is only supported on Windows.', 'provenance' => Provenance::Untested->value];
+        }
+        $act = strtolower(trim($action));
+        if (!in_array($act, ['invoke', 'set_text'], true)) {
+            throw new InvalidArgumentException("Unsupported uiaAction '{$action}'; expected 'invoke' or 'set_text'.");
+        }
+        $hwnd = $this->resolveHwnd($overrideHwnd);
+        $payload = json_encode(['hwnd' => (int) hexdec(substr($hwnd, 2)), 'action' => $act, 'name' => $name, 'text' => $text], JSON_THROW_ON_ERROR);
+        $ps = <<<'PS'
+$ErrorActionPreference='Stop'
+$p = ([Console]::In.ReadToEnd()) | ConvertFrom-Json
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p.hwnd)
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$target = $null
+foreach ($el in $all) {
+    $c = $el.Current
+    $t = $c.ControlType.ProgrammaticName -replace 'ControlType\.',''
+    $matchName = ([string]::IsNullOrEmpty($p.name) -or $c.Name -like "*$($p.name)*" -or $c.AutomationId -like "*$($p.name)*")
+    if ($p.action -eq 'set_text' -and $t -match 'Edit|Document' -and $matchName) {
+        $target = $el; break
+    } elseif ($p.action -eq 'invoke' -and -not [string]::IsNullOrEmpty($p.name) -and $t -match 'Button|TabItem|MenuItem|ListItem|Hyperlink' -and $matchName) {
+        $target = $el; break
+    }
+}
+if ($null -eq $target) { throw "Matching UIA control not found." }
+if ($p.action -eq 'set_text') {
+    $vp = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $vp.SetValue([string]$p.text)
+} else {
+    try {
+        $ip = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $ip.Invoke()
+    } catch {
+        $sp = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        $sp.Select()
+    }
+}
+PS;
+        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], $payload, 8.0);
+        if ($res['exit_code'] !== 0) {
+            return ['ok' => false, 'window_handle' => $hwnd, 'input_mode' => 'virtual-uia', 'error' => PrivacySanitizer::sanitizeString(trim($res['stderr']) ?: "UIA {$act} failed."), 'provenance' => Provenance::Measured->value];
+        }
+
+        return ['ok' => true, 'window_handle' => $hwnd, 'action' => $act, 'name' => $name, 'input_mode' => 'virtual-uia', 'provenance' => Provenance::Measured->value];
+    }
+
+    /**
+     * Evaluate a JS expression in the first page target of a bound loopback
+     * Electron/Chromium CDP endpoint without touching the user's cursor/focus.
+     *
+     * @return array<string, mixed>
+     */
+    public function cdpEval(string $expression, ?string $overrideCdpUrl = null): array
+    {
+        $baseUrl = $overrideCdpUrl !== null && trim($overrideCdpUrl) !== ''
+            ? self::normalizeLoopbackCdpUrl($overrideCdpUrl)
+            : $this->cdpUrl;
+        if ($baseUrl === null) {
+            throw new InvalidArgumentException('No CDP URL is bound. Call device_virtual_session(action="bind_cdp", cdp_url="http://127.0.0.1:9222").');
+        }
+        $payload = json_encode(['base_url' => $baseUrl, 'expression' => $expression], JSON_THROW_ON_ERROR);
+        $py = <<<'PY'
+import json, sys, urllib.request, socket, hashlib, base64, struct
+from urllib.parse import urlparse
+
+req = json.loads(sys.stdin.read())
+with urllib.request.urlopen(req["base_url"] + "/json/list", timeout=4) as r:
+    targets = json.loads(r.read().decode("utf-8"))
+ws_url = next((t.get("webSocketDebuggerUrl") for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
+if not ws_url:
+    raise SystemExit("No debuggable CDP page target found.")
+u = urlparse(ws_url)
+s = socket.create_connection((u.hostname, u.port), timeout=5)
+key = base64.b64encode(b"rigmesh-cdp-key!").decode()
+hs = f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+s.sendall(hs.encode())
+resp = b""
+while b"\r\n\r\n" not in resp:
+    resp += s.recv(4096)
+msg = json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": req["expression"], "returnByValue": True, "awaitPromise": True}}).encode()
+mask = b"\x12\x34\x56\x78"
+hdr = bytearray([0x81])
+n = len(msg)
+if n < 126:
+    hdr.append(0x80 | n)
+elif n < 65536:
+    hdr.append(0x80 | 126); hdr.extend(struct.pack("!H", n))
+else:
+    hdr.append(0x80 | 127); hdr.extend(struct.pack("!Q", n))
+hdr.extend(mask)
+masked = bytes(b ^ mask[i % 4] for i, b in enumerate(msg))
+s.sendall(bytes(hdr) + masked)
+raw = s.recv(65536)
+s.close()
+ln = raw[1] & 0x7F
+off = 2
+if ln == 126:
+    ln = struct.unpack("!H", raw[2:4])[0]; off = 4
+elif ln == 127:
+    ln = struct.unpack("!Q", raw[2:10])[0]; off = 10
+data = json.loads(raw[off:off+ln].decode("utf-8"))
+print(json.dumps(data.get("result", {}).get("result", {})))
+PY;
+        $cmd = $this->osEnv === OsEnvironment::Windows ? ['py', '-c', $py] : ['python3', '-c', $py];
+        $res = ($this->commandRunner)($cmd, $payload, 8.0);
+        if ($res['exit_code'] !== 0) {
+            return ['ok' => false, 'cdp_url' => $baseUrl, 'input_mode' => 'virtual-cdp', 'error' => PrivacySanitizer::sanitizeString(trim($res['stderr']) ?: 'CDP evaluate failed.'), 'provenance' => Provenance::Measured->value];
+        }
+        $decoded = json_decode(trim($res['stdout']), true);
+
+        return ['ok' => true, 'cdp_url' => $baseUrl, 'input_mode' => 'virtual-cdp', 'result' => $decoded, 'provenance' => Provenance::Measured->value];
     }
 
     /**
@@ -569,7 +769,7 @@ final class VirtualInputBackend
             $hwnd = $this->resolveHwnd($overrideHwnd);
             $hwndInt = hexdec(substr($hwnd, 2));
             $ps = self::buildWin32PrintWindowScript((int) $hwndInt, $clampedWidth);
-            $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $ps], null, 8.0);
+            $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], null, 8.0);
             if ($res['exit_code'] !== 0 || trim($res['stdout']) === '') {
                 return [
                     'ok' => false,
@@ -725,7 +925,7 @@ final class VirtualInputBackend
         $payload['action'] = $action;
         $json = json_encode($payload, JSON_THROW_ON_ERROR);
         $ps = self::buildWin32PostMessageScript();
-        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $ps], $json, 8.0);
+        $res = ($this->commandRunner)(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', self::encodePsCommand($ps)], $json, 8.0);
 
         if ($res['exit_code'] !== 0) {
             return [
@@ -744,6 +944,11 @@ final class VirtualInputBackend
             'input_mode' => 'virtual-hwnd',
             'provenance' => Provenance::Measured->value,
         ];
+    }
+
+    private static function encodePsCommand(string $script): string
+    {
+        return base64_encode(mb_convert_encoding($script, 'UTF-16LE', 'UTF-8'));
     }
 
     private static function buildWin32PostMessageScript(): string

@@ -455,16 +455,20 @@ final class RigmeshMcpServer
             ],
         ],
         'device_virtual_session' => [
-            'description' => 'Configure non-intrusive virtual remote control (Windows HWND background input or Linux Xvfb virtual display) so the user mouse and keyboard are not interrupted.',
-            'allowed_args' => ['target', 'action', 'window_handle', 'title', 'display', 'width', 'height', 'mode'],
+            'description' => 'Configure non-intrusive virtual remote control (Windows HWND/UIA background input, loopback Electron/Chromium CDP, or Linux Xvfb virtual display) so the user mouse and keyboard are not interrupted.',
+            'allowed_args' => ['target', 'action', 'window_handle', 'title', 'cdp_url', 'expression', 'name', 'text', 'display', 'width', 'height', 'mode'],
             'required_args' => ['action'],
             'schema' => [
                 'type' => 'object',
                 'properties' => [
                     'target' => ['type' => 'string'],
-                    'action' => ['type' => 'string', 'enum' => ['status', 'bind_window', 'unbind_window', 'start_display', 'stop_display', 'set_mode']],
+                    'action' => ['type' => 'string', 'enum' => ['status', 'bind_window', 'unbind_window', 'bind_cdp', 'cdp_eval', 'uia_list', 'uia_invoke', 'uia_set_text', 'start_display', 'stop_display', 'set_mode']],
                     'window_handle' => ['type' => 'string'],
                     'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
+                    'cdp_url' => ['type' => 'string'],
+                    'expression' => ['type' => 'string', 'maxLength' => 8192],
+                    'name' => ['type' => 'string', 'maxLength' => 200],
+                    'text' => ['type' => 'string', 'maxLength' => 4096],
                     'display' => ['type' => 'string'],
                     'width' => ['type' => 'integer', 'minimum' => 640, 'maximum' => 3840],
                     'height' => ['type' => 'integer', 'minimum' => 480, 'maximum' => 2160],

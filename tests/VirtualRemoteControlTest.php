@@ -20,7 +20,10 @@ final class VirtualRemoteControlTest extends TestCase
         $commands = [];
         $runner = static function (array $cmd, ?string $stdin, float $timeout) use (&$commands): array {
             $commands[] = ['cmd' => $cmd, 'stdin' => $stdin];
-            if ($stdin === null && str_contains((string) ($cmd[4] ?? ''), 'PrintWindow')) {
+            $script = ($cmd[3] ?? '') === '-EncodedCommand'
+                ? mb_convert_encoding((string) base64_decode((string) ($cmd[4] ?? ''), true), 'UTF-8', 'UTF-16LE')
+                : (string) ($cmd[4] ?? '');
+            if ($stdin === null && str_contains($script, 'PrintWindow')) {
                 // Minimal valid JPEG SOI + SOF0 + EOI
                 $jpeg = "\xFF\xD8\xFF\xC0\x00\x11\x08\x02\xD0\x05\x00\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xFF\xD9";
 
@@ -135,5 +138,57 @@ final class VirtualRemoteControlTest extends TestCase
     public function testAgentPolicyAuthorizesVirtualSessionAtOperatorTier(): void
     {
         self::assertSame(AgentPolicy::TIER_OPERATOR, AgentPolicy::requiredTierForOp('agent_virtual_session'));
+    }
+
+    public function testWindowsUiaAndLoopbackCdpVirtualActions(): void
+    {
+        $runner = static function (array $cmd, ?string $stdin, float $timeout): array {
+            if (($cmd[0] ?? '') === 'py') {
+                return ['exit_code' => 0, 'stdout' => '{"type":"string","value":"VIRTUAL_INPUT_OK"}', 'stderr' => '', 'timed_out' => false];
+            }
+            if ($stdin === null) {
+                return ['exit_code' => 0, 'stdout' => '[{"type":"Edit","name":"Prompt","patterns":"Value"},{"type":"Button","name":"Send","patterns":"Invoke"}]', 'stderr' => '', 'timed_out' => false];
+            }
+
+            return ['exit_code' => 0, 'stdout' => '', 'stderr' => '', 'timed_out' => false];
+        };
+
+        $injector = new VirtualInputInjector();
+        $runtime = new DesktopAgentRuntime(
+            stateDir: sys_get_temp_dir(),
+            osEnv: OsEnvironment::Windows,
+            peerId: 'win-peer',
+            label: 'WinNode',
+            policy: new SharePolicy(),
+            injector: $injector,
+            commandRunner: $runner,
+        );
+
+        $runtime->virtualSession(['action' => 'bind_window', 'window_handle' => '0x001F0EF8']);
+        $list = $runtime->virtualSession(['action' => 'uia_list']);
+        self::assertTrue($list['ok']);
+        self::assertSame(2, $list['count']);
+
+        $setText = $runtime->virtualSession(['action' => 'uia_set_text', 'name' => 'Prompt', 'text' => 'hello']);
+        self::assertTrue($setText['ok']);
+        self::assertSame('virtual-uia', $setText['input_mode']);
+
+        $invoke = $runtime->virtualSession(['action' => 'uia_invoke', 'name' => 'Send']);
+        self::assertTrue($invoke['ok']);
+
+        $cdpBind = $runtime->virtualSession(['action' => 'bind_cdp', 'cdp_url' => 'http://127.0.0.1:9222']);
+        self::assertTrue($cdpBind['ok']);
+        self::assertSame('http://127.0.0.1:9222', $cdpBind['cdp_url']);
+
+        $eval = $runtime->virtualSession(['action' => 'cdp_eval', 'expression' => '"VIRTUAL_INPUT_OK"']);
+        self::assertTrue($eval['ok']);
+        self::assertSame('VIRTUAL_INPUT_OK', $eval['result']['value']);
+        self::assertCount(0, $injector->injectedEvents());
+    }
+
+    public function testNonLoopbackCdpUrlIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        VirtualInputBackend::normalizeLoopbackCdpUrl('http://192.168.1.50:9222');
     }
 }

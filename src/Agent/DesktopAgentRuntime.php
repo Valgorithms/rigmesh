@@ -150,6 +150,25 @@ final class DesktopAgentRuntime
                 title: isset($args['title']) && is_string($args['title']) ? $args['title'] : null,
             ),
             'unbind_window' => $this->virtualBackend->unbindWindow(),
+            'bind_cdp' => $this->virtualBackend->bindCdp((string) ($args['cdp_url'] ?? '')),
+            'cdp_eval' => $this->virtualBackend->cdpEval(
+                expression: (string) ($args['expression'] ?? ''),
+                overrideCdpUrl: isset($args['cdp_url']) && is_string($args['cdp_url']) ? $args['cdp_url'] : null,
+            ),
+            'uia_list' => $this->virtualBackend->uiaListControls(
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
+            'uia_invoke' => $this->virtualBackend->uiaAction(
+                action: 'invoke',
+                name: (string) ($args['name'] ?? ''),
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
+            'uia_set_text' => $this->virtualBackend->uiaAction(
+                action: 'set_text',
+                name: (string) ($args['name'] ?? ''),
+                text: (string) ($args['text'] ?? ''),
+                overrideHwnd: isset($args['window_handle']) && is_string($args['window_handle']) ? $args['window_handle'] : null,
+            ),
             'start_display' => $this->virtualBackend->startVirtualDisplay(
                 display: (string) ($args['display'] ?? ':99'),
                 width: (int) ($args['width'] ?? 1280),
