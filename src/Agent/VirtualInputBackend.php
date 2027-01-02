@@ -837,16 +837,37 @@ PS;
 
     private static function buildWin32PrintWindowScript(int $hwndInt, int $maxWidth): string
     {
-        return "Add-Type -AssemblyName System.Drawing;"
-            . 'Add-Type -TypeDefinition "using System;using System.Runtime.InteropServices;public static class RmCap{[StructLayout(LayoutKind.Sequential)]public struct RECT{public int L,T,R,B;}[DllImport(\"user32.dll\")]public static extern bool GetWindowRect(IntPtr h,out RECT r);[DllImport(\"user32.dll\")]public static extern bool PrintWindow(IntPtr h,IntPtr hdc,uint f);}";'
-            . "\$h=[IntPtr][long]{$hwndInt};\$r=New-Object RmCap+RECT;if(-not [RmCap]::GetWindowRect(\$h,[ref]\$r)){exit 1};"
-            . '$w=[Math]::Max(1,$r.R-$r.L);$hh=[Math]::Max(1,$r.B-$r.T);'
-            . '$bmp=New-Object System.Drawing.Bitmap($w,$hh);$g=[System.Drawing.Graphics]::FromImage($bmp);$hdc=$g.GetHdc();'
-            . '[void][RmCap]::PrintWindow($h,$hdc,2);$g.ReleaseHdc($hdc);'
-            . "\$nw=[Math]::Min({$maxWidth},\$w);\$nh=[int][Math]::Round(\$hh*(\$nw/\$w));"
-            . '$dst=New-Object System.Drawing.Bitmap($nw,$nh);$g2=[System.Drawing.Graphics]::FromImage($dst);$g2.DrawImage($bmp,0,0,$nw,$nh);'
-            . '$ms=New-Object System.IO.MemoryStream;$dst.Save($ms,[System.Drawing.Imaging.ImageFormat]::Jpeg);'
-            . '[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()));'
-            . '$g2.Dispose();$dst.Dispose();$g.Dispose();$bmp.Dispose();$ms.Dispose();';
+        return <<<PS
+\$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class RmCap {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
+}
+"@
+\$h = [IntPtr][long]{$hwndInt}
+\$r = New-Object RmCap+RECT
+if (-not [RmCap]::GetWindowRect(\$h, [ref]\$r)) { exit 1 }
+\$w = [Math]::Max(1, \$r.R - \$r.L)
+\$hh = [Math]::Max(1, \$r.B - \$r.T)
+\$bmp = New-Object System.Drawing.Bitmap(\$w, \$hh)
+\$g = [System.Drawing.Graphics]::FromImage(\$bmp)
+\$hdc = \$g.GetHdc()
+[void][RmCap]::PrintWindow(\$h, \$hdc, 2)
+\$g.ReleaseHdc(\$hdc)
+\$nw = [Math]::Min({$maxWidth}, \$w)
+\$nh = [Math]::Max(1, [int][Math]::Round(\$hh * (\$nw / [double]\$w)))
+\$dst = New-Object System.Drawing.Bitmap(\$nw, \$nh)
+\$g2 = [System.Drawing.Graphics]::FromImage(\$dst)
+\$g2.DrawImage(\$bmp, 0, 0, \$nw, \$nh)
+\$ms = New-Object System.IO.MemoryStream
+\$dst.Save(\$ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+[Console]::Out.Write([Convert]::ToBase64String(\$ms.ToArray()))
+\$g2.Dispose(); \$dst.Dispose(); \$g.Dispose(); \$bmp.Dispose(); \$ms.Dispose()
+PS;
     }
 }
